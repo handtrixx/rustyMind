@@ -3,6 +3,11 @@
 All notable changes to rustyMind are listed here, newest first. Versions follow Cargo
 (`0.x`: the interface may still change between minor versions).
 
+## 0.9.1
+
+- The client activity list ("last seen") is ordered by instant, not by the text of the timestamp: after a
+  `TZ` change, rows written with different offsets no longer sort wrongly within the hour of the switch.
+
 ## 0.9.0
 
 - Container identity and clock: set the numeric user and group (`PUID`, `PGID`, default 1000:1000),

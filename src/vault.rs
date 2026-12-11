@@ -440,7 +440,7 @@ impl Vault {
         let db = self.db.lock().unwrap();
         let mut stmt = match db.prepare(
             "SELECT principal, first_seen, last_seen, requests, last_ip, last_agent
-             FROM client_activity ORDER BY last_seen DESC",
+             FROM client_activity ORDER BY strftime('%s', last_seen) DESC, last_seen DESC",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
@@ -2585,6 +2585,28 @@ mod user_removal_tests {
         assert!(vault.audit_query(50, Some("nobody"), None).is_empty());
         let flat = format!("{all:?}");
         assert!(!flat.contains("TOPSECRET"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn client_activity_orders_by_instant_not_by_text() {
+        let (vault, _reg, dir) = temp_vault_pub("clientorder");
+        {
+            let db = vault.db.lock().unwrap();
+            // 18:30+01:00 is 17:30Z, which is EARLIER than 17:45Z although it sorts later as text
+            for (who, ts) in [
+                ("older", "2026-12-11T18:30:00+01:00"),
+                ("newer", "2026-12-11T17:45:00Z"),
+            ] {
+                db.execute(
+                    "INSERT INTO client_activity (principal, first_seen, last_seen, requests, last_ip, last_agent) VALUES (?1, ?2, ?2, 1, '', '')",
+                    rusqlite::params![who, ts],
+                )
+                .unwrap();
+            }
+        }
+        let order: Vec<String> = vault.client_activity().into_iter().map(|r| r.0).collect();
+        assert_eq!(order, ["newer", "older"]);
         std::fs::remove_dir_all(&dir).ok();
     }
 
