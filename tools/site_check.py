@@ -270,7 +270,7 @@ def parse_modules(root):
     return names, routes
 
 
-CONSUMER_PAGES = ("modules", "clients", "ci", "users", "gui", "oidc", "settings")
+CONSUMER_PAGES = ("modules", "clients", "ci", "users", "gui", "oidc", "settings", "admin")
 
 
 def check_consumers(root, pages, rep):
@@ -281,7 +281,7 @@ def check_consumers(root, pages, rep):
         rep.add("C8", "src/modules.rs", "no MODULES table found - modules cannot be checked against the docs")
     for pg in CONSUMER_PAGES:
         if f"{pg}.html" not in pages:
-            rep.add("C8", f"docs/{pg}.html", "consumer page is missing (modules, clients, ci, users, gui, oidc, settings)")
+            rep.add("C8", f"docs/{pg}.html", "consumer page is missing (modules, clients, ci, users, gui, oidc, settings, admin)")
     for n in names:
         for fn in ("modules.html", "reference-tools.html"):
             if n not in plain.get(fn, ""):

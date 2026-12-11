@@ -40,6 +40,11 @@ pub struct UserEntry {
     /// OIDC identities allowed to sign in as this user: `sub:<subject>` or `email:<address>`.
     #[serde(default)]
     pub oidc: Vec<String>,
+    /// An operator may use the admin module's operational tools (never as an admin: no vault
+    /// bypass, no full read scope). With `ADMIN_REQUIRE_SESSION` it can change things only
+    /// while an administrator has granted it a time-boxed elevation.
+    #[serde(default)]
+    pub operator: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +57,7 @@ pub struct Principal {
     pub modules: Vec<Module>,
     /// Empty = every configured `dist` bundle.
     pub bundles: Vec<String>,
+    pub operator: bool,
 }
 
 impl Principal {
@@ -72,7 +78,13 @@ impl Principal {
 
     /// May this principal use `module` (user allow-list and the admin requirement)?
     pub fn may_use(&self, module: Module) -> bool {
-        if module.requires_admin() && !self.admin {
+        // The admin module is open to operators as well; the mirrors stay admin-only.
+        let allowed = if module == Module::Admin {
+            self.admin || self.operator
+        } else {
+            !module.requires_admin() || self.admin
+        };
+        if !allowed {
             return false;
         }
         self.modules.is_empty() || self.modules.contains(&module)
@@ -87,6 +99,7 @@ fn principal_of_entry(entry: &UserEntry) -> Principal {
         write_repos: entry.write_repos.clone(),
         modules: modules::parse_list(&entry.modules).unwrap_or_default(),
         bundles: entry.bundles.clone(),
+        operator: entry.operator,
     }
 }
 
@@ -101,6 +114,7 @@ pub struct UserView {
     pub modules: Vec<String>,
     pub bundles: Vec<String>,
     pub oidc: Vec<String>,
+    pub operator: bool,
     pub token_fp: String,
 }
 
@@ -121,6 +135,8 @@ pub struct UserSpec {
     pub bundles: Option<Vec<String>>,
     #[serde(default)]
     pub oidc: Option<Vec<String>>,
+    #[serde(default)]
+    pub operator: Option<bool>,
 }
 
 pub fn token_fingerprint(token: &str) -> String {
@@ -253,6 +269,7 @@ impl Registry {
                 modules: u.modules,
                 bundles: u.bundles,
                 oidc: u.oidc,
+                operator: u.operator,
             })
             .collect()
     }
@@ -332,6 +349,9 @@ impl Registry {
                 if let Some(o) = spec.oidc {
                     u.oidc = o;
                 }
+                if let Some(op) = spec.operator {
+                    u.operator = op;
+                }
             }
             None => {
                 created = true;
@@ -346,6 +366,7 @@ impl Registry {
                     modules: spec.modules.unwrap_or_default(),
                     bundles: spec.bundles.unwrap_or_default(),
                     oidc: spec.oidc.unwrap_or_default(),
+                    operator: spec.operator.unwrap_or(false),
                 });
             }
         }
@@ -495,6 +516,7 @@ mod tests {
             write_repos: writes.iter().map(|s| s.to_string()).collect(),
             modules: vec![],
             bundles: vec![],
+            operator: false,
         }
     }
 

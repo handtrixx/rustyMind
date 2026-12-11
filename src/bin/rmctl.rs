@@ -28,8 +28,9 @@
 //!   archive <id> --superseded-by X [--repo R]
 //!   scan [--body T | --body-file F | stdin]
 //!   cleanup | grep <pattern> [--collection C] [-i] [--max N] [--include-archived]
-//!   users | users set <name> [--admin|--no-admin] [--collections a,b] [--write-repos a,b] [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y]
+//!   users | users set <name> [--admin|--no-admin] [--operator|--no-operator] [--collections a,b] [--write-repos a,b] [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y]
 //!   users rotate <name> | users delete <name>
+//!   elevate list | elevate <user> --minutes N [--note T] | elevate end [<user>]   (time-boxed change rights for an operator)
 //!   audit [--limit N] [--user U] [--action A] | config
 //!   config list | config get <KEY> | config set <KEY> <VALUE> | config unset <KEY>   (run-time settings, kept in the settings file)
 //!   vault history <ns> <key> | vault restore <ns> <key> <version> | vault rewrap stage|commit|abort <user>
@@ -67,9 +68,10 @@ mirror: mirror vault [--dry-run] | mirror kb [--dry-run] [--repo R]
 files:  bundles [<bundle>] | sync <bundle> --to DIR [--dry-run] [--delete]
 more:   me | modules | tools [--module M] | grep <pattern> [-i] [--collection C] [--max N]
         call <tool> [--json OBJ | --arg key=value ...] [--module M]  (any tool)
-        users | users set <name> [--admin|--no-admin] [--collections a,b] [--write-repos a,b]
+        users | users set <name> [--admin|--no-admin] [--operator|--no-operator] [--collections a,b] [--write-repos a,b]
         [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y] | users rotate <name> | users delete <name> | audit [--limit N]
         [--user U] [--action A] | config | config list|get <KEY>|set <KEY> <VALUE>|unset <KEY>
+        | elevate list | elevate <user> --minutes N [--note T] | elevate end [<user>]
         | vault history <ns> <key> | vault restore <ns> <key> <version> | vault rewrap stage|commit|abort <user>
 
 env:    RUSTYMIND_URL (default http://127.0.0.1:8000), RUSTYMIND_TOKEN (required)
@@ -602,7 +604,13 @@ async fn run(
                         println!(
                             "{:<20} {:<6} fp={}  modules={}  read={}  write={}  bundles={}  oidc={}",
                             u["name"].as_str().unwrap_or(""),
-                            if u["admin"] == true { "admin" } else { "-" },
+                            if u["admin"] == true {
+                                "admin"
+                            } else if u["operator"] == true {
+                                "oper"
+                            } else {
+                                "-"
+                            },
                             u["token_fp"].as_str().unwrap_or(""),
                             list("modules", "all"),
                             list("collections", "all"),
@@ -622,6 +630,12 @@ async fn run(
                     }
                     if has_flag(&mut args, "--no-admin") {
                         body["admin"] = json!(false);
+                    }
+                    if has_flag(&mut args, "--operator") {
+                        body["operator"] = json!(true);
+                    }
+                    if has_flag(&mut args, "--no-operator") {
+                        body["operator"] = json!(false);
                     }
                     for (flag, key) in [
                         ("--collections", "collections"),
@@ -659,6 +673,54 @@ async fn run(
                 other => Err(format!(
                     "unknown users subcommand {other:?} (list|set|rotate|delete)"
                 )),
+            }
+        }
+        "elevate" => {
+            let first = args.first().cloned().unwrap_or_else(|| "list".into());
+            match first.as_str() {
+                "list" => {
+                    positional(&mut args);
+                    finish(&args)?;
+                    let v = call!("admin_elevations", json!({})).await?;
+                    let rows = v["elevations"].as_array().cloned().unwrap_or_default();
+                    if rows.is_empty() {
+                        println!("no elevations in force");
+                    }
+                    for r in rows {
+                        println!(
+                            "{:<20} until {}  granted by {}  {}",
+                            r["user"].as_str().unwrap_or(""),
+                            r["until_iso"].as_str().unwrap_or(""),
+                            r["granted_by"].as_str().unwrap_or(""),
+                            r["note"].as_str().unwrap_or("")
+                        );
+                    }
+                    Ok(())
+                }
+                "end" => {
+                    positional(&mut args);
+                    let user = positional(&mut args);
+                    finish(&args)?;
+                    emit(&call!("admin_elevate_end", json!({"user": user})).await?);
+                    Ok(())
+                }
+                _ => {
+                    let user = positional(&mut args)
+                        .ok_or("usage: rmctl elevate <user> --minutes N [--note T]")?;
+                    let minutes = extract(&mut args, "--minutes")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .ok_or("elevate needs --minutes N (1-720)")?;
+                    let note = extract(&mut args, "--note");
+                    finish(&args)?;
+                    emit(
+                        &call!(
+                            "admin_elevate",
+                            json!({"user": user, "minutes": minutes, "note": note})
+                        )
+                        .await?,
+                    );
+                    Ok(())
+                }
             }
         }
         "audit" => {

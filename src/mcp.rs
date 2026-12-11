@@ -888,6 +888,9 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
+        if !principal.admin {
+            return error_json("requires admin");
+        }
         let out = match p.action.as_str() {
             "stage" => match p.new_token.as_deref() {
                 Some(t) => self
@@ -1088,6 +1091,9 @@ impl RustyMind {
             "admin_settings" => run!(admin_settings, none),
             "admin_setting_set" => run!(admin_setting_set),
             "admin_setting_unset" => run!(admin_setting_unset),
+            "admin_elevate" => run!(admin_elevate),
+            "admin_elevate_end" => run!(admin_elevate_end),
+            "admin_elevations" => run!(admin_elevations, none),
             other => Err(format!("unknown tool {other:?}")),
         }
     }
@@ -1221,6 +1227,7 @@ mod module_tests {
             write_repos: repos.iter().map(|r| r.to_string()).collect(),
             modules: vec![],
             bundles: vec![],
+            operator: false,
         }
     }
 

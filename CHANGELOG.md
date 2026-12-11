@@ -3,6 +3,18 @@
 All notable changes to rustyMind are listed here, newest first. Versions follow Cargo
 (`0.x`: the interface may still change between minor versions).
 
+## 0.8.0
+
+- Administering without an admin token: a user can be an **operator** (`"operator": true`,
+  `rmctl users set --operator`, the Operator box in the GUI). With `ADMIN_REQUIRE_SESSION` on, tokens
+  may now read the admin module (`admin_users`, `admin_audit`, `admin_config`, `admin_settings`), and
+  changing things needs a signed-in session or a time-boxed **elevation** that an admin grants in the GUI
+  (`admin_elevate`, 1 to 720 minutes, with a note; `admin_elevate_end`, `admin_elevations`,
+  `rmctl elevate list|end`). An elevation grants operations, not authority: it cannot change admin or
+  operator flags, OIDC identities, the settings that decide who gets in (now marked **session only**),
+  rotate or delete users, re-wrap vault keys or grant elevations. Grants and every change made under them
+  are audited. New page "Administering rustyMind".
+
 ## 0.7.0
 
 - Run-time settings: the choices an operator makes (modules, write repositories, bundles, host rules,

@@ -301,6 +301,13 @@ impl Vault {
                  requests   INTEGER NOT NULL DEFAULT 0,
                  last_ip    TEXT NOT NULL DEFAULT '',
                  last_agent TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE IF NOT EXISTS admin_grants (
+                 user    TEXT PRIMARY KEY,
+                 until   INTEGER NOT NULL,
+                 by      TEXT NOT NULL,
+                 note    TEXT NOT NULL DEFAULT '',
+                 created INTEGER NOT NULL
              );",
         )
         .context("vault schema")?;
@@ -1246,6 +1253,65 @@ impl Vault {
         Ok(taken)
     }
 
+    // --- time-boxed administration grants ("elevations") ----------------------------------
+
+    /// Let `user` change things through the admin module until `now + minutes`. Replaces an
+    /// earlier grant for the same user. Returns the expiry (unix seconds).
+    pub fn elevate(&self, user: &str, minutes: u64, by: &str, note: &str) -> i64 {
+        let now = chrono::Utc::now().timestamp();
+        let until = now + (minutes as i64) * 60;
+        let db = self.db.lock().unwrap();
+        let _ = db.execute(
+            "INSERT INTO admin_grants (user, until, by, note, created) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(user) DO UPDATE SET until=?2, by=?3, note=?4, created=?5",
+            rusqlite::params![user, until, by, note, now],
+        );
+        until
+    }
+
+    /// When the user's grant ends, if they have one that has not expired.
+    pub fn elevation_until(&self, user: &str) -> Option<i64> {
+        let now = chrono::Utc::now().timestamp();
+        let db = self.db.lock().unwrap();
+        db.query_row(
+            "SELECT until FROM admin_grants WHERE user = ?1 AND until > ?2",
+            rusqlite::params![user, now],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+    }
+
+    /// End a grant now. True when there was one.
+    pub fn end_elevation(&self, user: &str) -> bool {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "DELETE FROM admin_grants WHERE user = ?1",
+            rusqlite::params![user],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    /// The grants that are in force: (user, until, granted by, note, granted at).
+    pub fn elevations(&self) -> Vec<(String, i64, String, String, i64)> {
+        let now = chrono::Utc::now().timestamp();
+        let db = self.db.lock().unwrap();
+        let _ = db.execute(
+            "DELETE FROM admin_grants WHERE until <= ?1",
+            rusqlite::params![now],
+        );
+        let Ok(mut st) =
+            db.prepare("SELECT user, until, by, note, created FROM admin_grants ORDER BY until")
+        else {
+            return vec![];
+        };
+        st.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .map(|rows| rows.filter_map(|x| x.ok()).collect())
+        .unwrap_or_default()
+    }
+
     /// Remove the user's wrapped keys and staged copies. Call AFTER the user is gone
     /// from the registry and `adopt_namespaces` succeeded.
     pub fn drop_user_keys(&self, admin: &str, user: &str) -> usize {
@@ -1692,6 +1758,7 @@ mod tests {
         Principal {
             modules: vec![],
             bundles: vec![],
+            operator: false,
             name: name.into(),
             admin,
             collections: vec![],
@@ -2518,6 +2585,34 @@ mod user_removal_tests {
         assert!(vault.audit_query(50, Some("nobody"), None).is_empty());
         let flat = format!("{all:?}");
         assert!(!flat.contains("TOPSECRET"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn elevations_are_time_boxed_replaceable_and_endable() {
+        let (vault, _reg, dir) = temp_vault_pub("elev");
+        assert!(vault.elevation_until("bob").is_none());
+        let until = vault.elevate("bob", 10, "alice", "deploy");
+        assert_eq!(vault.elevation_until("bob"), Some(until));
+        // a second grant replaces the first
+        let later = vault.elevate("bob", 60, "alice", "longer");
+        assert!(later > until);
+        let list = vault.elevations();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].0.as_str(), list[0].2.as_str()), ("bob", "alice"));
+        assert_eq!(list[0].3, "longer");
+        assert!(vault.end_elevation("bob"));
+        assert!(!vault.end_elevation("bob"));
+        assert!(vault.elevation_until("bob").is_none());
+        // an expired grant is not in force and is swept
+        vault.elevate("carol", 1, "alice", "");
+        {
+            let db = vault.db.lock().unwrap();
+            db.execute("UPDATE admin_grants SET until = 1 WHERE user = 'carol'", [])
+                .unwrap();
+        }
+        assert!(vault.elevation_until("carol").is_none());
+        assert!(vault.elevations().is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

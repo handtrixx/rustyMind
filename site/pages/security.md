@@ -108,7 +108,10 @@ are optional:
   keep working for everything else (knowledge base, vault, files), so agents and deployments are not
   affected. It can be switched on only from a signed-in session on a server where sign-in is
   configured, so you cannot lock yourself out by switching it on; the way out if the identity
-  provider is ever unavailable is to remove the key from the settings file by hand.
+  provider is ever unavailable is to remove the key from the settings file by hand. Tokens may still
+  *read* the admin module (users, audit, settings), and an **operator** token may change things while a
+  signed-in admin has granted it a time-boxed **elevation**: operations, not authority, see
+  [Administering rustyMind](admin.html).
 - **`ADMIN_ALLOWED_CIDRS`** and **`VAULT_ALLOWED_CIDRS`**: the admin module, or the vault and the
   mirrors, are served only to client addresses in these ranges (`203.0.113.0/24`, `2001:db8::/32`, a
   single address). A change that would exclude the address you are making it from is refused.
@@ -127,7 +130,8 @@ not use is not listed to them either.
 ## Run-time settings
 
 - Changing a setting is an admin action (`admin_setting_set`, `admin_setting_unset`). It needs the
-  `admin` module, an admin user, the admin host rules, and for a session a recent authentication
+  `admin` module, an admin user (or an elevated operator, for the settings that do not decide who gets
+  in), the admin host rules, and for a session a recent authentication
   (step-up), like managing users.
 - The whole configuration is validated before a change is saved, so a bad value cannot be stored. A
   change that would remove the admin module from the host it is made on is refused.

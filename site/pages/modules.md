@@ -59,7 +59,10 @@ missing list means every module the instance serves; a list narrows the user to 
 {"name": "research-agent", "token": "<token>", "modules": ["kb-read"]}
 ```
 
-Two modules are **admin only**: even if listed, they work only for a user with `"admin": true`.
+Two modules are **admin only**: even if listed, they work only for a user with `"admin": true`. The
+`admin` module is also open to an **operator** (`"operator": true`), who reads it freely and changes
+things only within the limits of an elevation, see [Administering rustyMind](admin.html); the mirrors
+stay admin only.
 
 ## Where a module is reachable
 

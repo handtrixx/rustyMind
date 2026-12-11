@@ -14,7 +14,8 @@
 //!      vault and mirrors, `ADMIN_HOSTS` for admin),
 //!   6. the client address is inside the module's ranges, when it has any
 //!      (`VAULT_ALLOWED_CIDRS`, `ADMIN_ALLOWED_CIDRS`),
-//!   7. for the admin module, the caller signed in with a session when `ADMIN_REQUIRE_SESSION`.
+//!   7. for the admin module's changing tools, the caller signed in with a session, or holds a
+//!      time-boxed elevation, when `ADMIN_REQUIRE_SESSION`; reading stays open to tokens.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Module {
@@ -101,6 +102,9 @@ pub const TOOL_MODULES: &[(&str, Module)] = &[
     ("admin_settings", Module::Admin),
     ("admin_setting_set", Module::Admin),
     ("admin_setting_unset", Module::Admin),
+    ("admin_elevate", Module::Admin),
+    ("admin_elevate_end", Module::Admin),
+    ("admin_elevations", Module::Admin),
     ("vault_rewrap", Module::Admin),
 ];
 
@@ -169,7 +173,20 @@ pub struct AccessCtx {
     /// out the client address again under the trusted proxies it would introduce.
     pub peer: Option<std::net::IpAddr>,
     pub forwarded_for: Option<String>,
+    /// The token's user has an active elevation (see `admin_elevate`).
+    pub elevated: bool,
 }
+
+/// Admin tools a token may call without a session or an elevation, even when
+/// `ADMIN_REQUIRE_SESSION` is on: they only read, or end the caller's own elevation.
+pub const ADMIN_TOKEN_TOOLS: &[&str] = &[
+    "admin_users",
+    "admin_audit",
+    "admin_config",
+    "admin_settings",
+    "admin_elevations",
+    "admin_elevate_end",
+];
 
 /// The gate behind `tools/list`, MCP calls and the REST door, as a pure function.
 ///
@@ -234,9 +251,14 @@ pub fn check_tool_ctx(
             module.name()
         ));
     }
-    if module == Module::Admin && cfg.live_settings().admin_require_session && !ctx.via_session {
+    if module == Module::Admin
+        && cfg.live_settings().admin_require_session
+        && !ctx.via_session
+        && !ctx.elevated
+        && !ADMIN_TOKEN_TOOLS.contains(&tool)
+    {
         return Err(
-            "the admin module needs a signed-in session on this server; a token is not accepted for it"
+            "changing things in the admin module needs a signed-in session or an active elevation on this server; a token may only read"
                 .to_string(),
         );
     }
@@ -264,6 +286,7 @@ mod tests {
             write_repos: vec![],
             modules: mods.to_vec(),
             bundles: vec![],
+            operator: false,
         }
     }
 
@@ -421,7 +444,7 @@ mod tests {
             None,
             Some(&a),
             None,
-            "admin_users",
+            "admin_user_set",
             &at("203.0.113.9", false)
         )
         .unwrap_err()
@@ -431,7 +454,7 @@ mod tests {
             None,
             Some(&a),
             None,
-            "admin_users",
+            "admin_user_set",
             &at("203.0.113.9", true)
         )
         .is_ok());
@@ -444,6 +467,61 @@ mod tests {
             &at("203.0.113.9", false)
         )
         .is_ok());
+    }
+
+    #[test]
+    fn tokens_read_but_change_only_with_a_session_or_an_elevation() {
+        let strict = Config {
+            modules: Module::all(),
+            ..Config::with_live(|l| l.admin_require_session = true)
+        };
+        let mut op = user(false, &[]);
+        op.operator = true;
+        let admin = user(true, &[]);
+        let ctx = |session: bool, elevated: bool| AccessCtx {
+            via_session: session,
+            elevated,
+            ..Default::default()
+        };
+        let ok = |p: &Principal, tool: &str, c: &AccessCtx| {
+            check_tool_ctx(&strict, None, Some(p), None, tool, c).is_ok()
+        };
+        for tool in ADMIN_TOKEN_TOOLS {
+            assert!(ok(&op, tool, &ctx(false, false)), "{tool} read by token");
+            assert!(
+                ok(&admin, tool, &ctx(false, false)),
+                "{tool} read by admin token"
+            );
+        }
+        let changing = [
+            "admin_user_set",
+            "admin_user_rotate",
+            "admin_user_delete",
+            "admin_setting_set",
+            "admin_setting_unset",
+            "admin_elevate",
+            "vault_rewrap",
+        ];
+        for tool in changing {
+            assert!(!ok(&op, tool, &ctx(false, false)), "{tool}: token refused");
+            assert!(
+                !ok(&admin, tool, &ctx(false, false)),
+                "{tool}: admin token refused"
+            );
+            assert!(
+                ok(&op, tool, &ctx(false, true)),
+                "{tool}: elevated passes the gate"
+            );
+            assert!(
+                ok(&admin, tool, &ctx(true, false)),
+                "{tool}: session passes"
+            );
+        }
+        // an operator is not an admin: the mirrors stay closed to it
+        assert!(!ok(&op, "kb_mirror", &ctx(false, true)));
+        // no flag, no admin module
+        let plain = user(false, &[]);
+        assert!(!ok(&plain, "admin_users", &ctx(true, true)));
     }
 
     #[test]

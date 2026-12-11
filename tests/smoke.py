@@ -371,7 +371,7 @@ def main():
         ok(sorted(mods) == ["admin", "dist", "kb-read", "kb-write", "mirror", "vault"] and all(m["enabled"] for m in mods.values()),
            "six modules, all enabled", sorted(mods))
         all_admin = tool_names("/mcp", admin)
-        ok(len(all_admin) == 34, "admin sees all 34 tools on /mcp", len(all_admin))
+        ok(len(all_admin) == 37, "admin sees all 37 tools on /mcp", len(all_admin))
         bob_tools = tool_names("/mcp", bob)
         ok("vault_get" in bob_tools and "semantic_search" in bob_tools and not any(t.startswith(("admin_", "kb_mirror", "vault_mirror", "vault_rewrap")) for t in bob_tools),
            "a normal user sees kb + vault but no admin/mirror tools", bob_tools)
@@ -396,7 +396,7 @@ def main():
 
         print("-- REST door: same tools, same answers")
         st, r = http("GET", "/v1/tools")
-        ok(st == 200 and len(r["tools"]) == 34 and all("input_schema" in t or "inputSchema" in t for t in r["tools"]), "GET /v1/tools lists tools with schemas", st)
+        ok(st == 200 and len(r["tools"]) == 37 and all("input_schema" in t or "inputSchema" in t for t in r["tools"]), "GET /v1/tools lists tools with schemas", st)
         st, r = http("GET", "/v1/tools?module=vault", token=bob)
         ok(st == 200 and all(t["module"] == "vault" for t in r["tools"]) and len(r["tools"]) == 8, "?module= filters, per user")
         st, r = http("POST", "/v1/tools/vault_put", body={"namespace": "rest", "key": "K", "value": "rest-value"})
@@ -971,15 +971,88 @@ def main():
         st, r, _ = with_session("/v1/tools/admin_setting_set", ck, "POST", {"key": "ADMIN_REQUIRE_SESSION", "value": "true"}, csrf=csrf3)
         ok(st == 200, "...but allowed from a signed-in session", (st, r))
         st, r = http_h("POST", "/v1/tools/admin_users", body={})
-        ok(st == 403 and "signed-in session" in json.dumps(r), "after that a token no longer opens the admin module", (st, r))
+        ok(st == 200 and len(r.get("users", [])) >= 3, "after that a token can still READ the admin module", (st, r))
+        st, r = http_h("POST", "/v1/tools/admin_user_set", body={"name": "bob", "write_repos": []})
+        ok(st == 403 and "signed-in session" in json.dumps(r), "...but no longer change anything with it", (st, r))
         ok(http_h("POST", "/v1/tools/kb_scan", body={"text": "x"})[0] == 200 and http_h("POST", "/v1/tools/vault_list", body={})[0] == 200, "...while the knowledge base and the vault still work with it")
         st, r, _ = with_session("/v1/tools/admin_users", ck, "POST", {}, csrf=csrf3)
         ok(st == 200 and len(r.get("users", [])) >= 3, "the session still administers", (st, r))
         st, mods_doc, _ = with_session("/v1/modules", ck)
-        ok([m["usable"] for m in mods_doc["modules"] if m["name"] == "admin"] == [True] and [m["usable"] for m in http("GET", "/v1/modules")[1]["modules"] if m["name"] == "admin"] == [False],
-           "the module list shows admin usable for the session and not for the token")
+        ok([m["usable"] for m in mods_doc["modules"] if m["name"] == "admin"] == [True], "the module list shows admin usable for the session")
         code, out, err = ctl("config", "list")
-        ok(code != 0, "rmctl, which uses a token, is refused for the admin module", out + err)
+        ok(code == 0 and "WRITE_REPOS" in out, "rmctl, which uses a token, can read the settings", out + err)
+        code, out, err = ctl("config", "set", "WRITE_REPOS", "acme/kbw3")
+        ok(code != 0 and "elevation" in (out + err), "...and is refused when it changes them", out + err)
+
+        print("-- operators and elevations: a token administers only while a human allows it")
+
+        def fresh_session():
+            _st, ck_, _t, _h = browser_login({"sub": "admin-sub"})
+            return ck_, with_session("/auth/status", ck_)[1]["session"]["csrf"]
+
+        def as_admin(tool_name, body):
+            ck_, cs_ = fresh_session()
+            return with_session("/v1/tools/" + tool_name, ck_, "POST", body, csrf=cs_)[:2]
+
+        st, r = as_admin("admin_user_set", {"name": "ops-bot", "operator": True})
+        ok(st == 200 and r.get("token"), "a session creates an operator", (st, r))
+        ops = r["token"]
+        st, r = http_h("POST", "/v1/tools/admin_settings", token=ops, body={})
+        ok(st == 200 and any(s["name"] == "ADMIN_HOSTS" and s["session_only"] for s in r.get("settings", [])), "the operator reads the settings (and sees which are session-only)", st)
+        st, r = http_h("POST", "/v1/tools/admin_users", token=ops, body={})
+        ok(st == 200 and any(u["name"] == "ops-bot" and u["operator"] for u in r.get("users", [])), "...and the users")
+        st, r = http_h("POST", "/v1/tools/admin_setting_set", token=ops, body={"key": "WRITE_REPOS", "value": "acme/kbw3"})
+        ok(st == 403 and "elevation" in json.dumps(r), "without an elevation it cannot change anything", (st, r))
+        st, r = http_h("POST", "/v1/tools/admin_elevate", token=ops, body={"user": "ops-bot", "minutes": 30})
+        ok(st == 403, "it cannot elevate itself", (st, r))
+        ok(http_h("POST", "/v1/tools/admin_elevate", body={"user": "ops-bot", "minutes": 30})[0] == 403, "an admin token cannot elevate either, when sessions are required")
+        st, r = as_admin("admin_elevate", {"user": "ops-bot", "minutes": 0})
+        ok(st == 400, "an elevation needs 1 to 720 minutes", (st, r))
+        st, r = as_admin("admin_elevate", {"user": "bob", "minutes": 5})
+        ok(st == 400 and "operator" in json.dumps(r), "only an operator or admin can be elevated", (st, r))
+        st, r = as_admin("admin_elevate", {"user": "ops-bot", "minutes": 30, "note": "smoke test"})
+        ok(st == 200 and r.get("until_iso"), "a signed-in admin elevates the operator", (st, r))
+        st, r = http_h("POST", "/v1/tools/admin_setting_set", token=ops, body={"key": "WRITE_REPOS", "value": "acme/kbw3"})
+        ok(st == 200, "now the operator's token changes an everyday setting", (st, r))
+        for key in ("ADMIN_HOSTS", "OIDC_ISSUER", "ADMIN_REQUIRE_SESSION", "TRUSTED_PROXIES", "MODULES"):
+            st, r = http_h("POST", "/v1/tools/admin_setting_set", token=ops, body={"key": key, "value": "x" if key != "ADMIN_REQUIRE_SESSION" else "false"})
+            ok(st == 400 and "decides who gets in" in json.dumps(r), "...but not " + key + " (it decides who gets in)", (st, r))
+        st, r = http_h("POST", "/v1/tools/admin_setting_unset", token=ops, body={"key": "ADMIN_REQUIRE_SESSION"})
+        ok(st == 400, "...nor remove the session requirement", (st, r))
+        st, r = http_h("POST", "/v1/tools/admin_user_set", token=ops, body={"name": "ops-peer", "collections": ["acme/kb-main"]})
+        ok(st == 200 and r.get("created"), "it creates an ordinary user", (st, r))
+        for bad, why in (({"name": "ops-peer", "admin": True}, "make an admin"), ({"name": "ops-peer", "operator": True}, "make an operator"),
+                         ({"name": "ops-peer", "oidc": ["sub:x"]}, "map an OIDC identity"), ({"name": "admin", "write_repos": []}, "change an admin"),
+                         ({"name": "ops-bot", "collections": []}, "change an operator")):
+            st, r = http_h("POST", "/v1/tools/admin_user_set", token=ops, body=bad)
+            ok(st == 400, "...but cannot " + why, (st, r))
+        for tool_name, body in (("admin_user_rotate", {"name": "ops-peer"}), ("admin_user_delete", {"name": "ops-peer"}),
+                                ("admin_elevate", {"user": "ops-bot", "minutes": 600}), ("vault_rewrap", {"action": "abort", "user": "ops-peer"})):
+            st, r = http_h("POST", "/v1/tools/" + tool_name, token=ops, body=body)
+            ok(st in (400, 403), "...and cannot " + tool_name, (st, r))
+        ok(http_h("POST", "/v1/tools/kb_mirror", token=ops, body={})[0] in (400, 403), "an operator is not an admin: the mirrors stay closed")
+        st, r = http_h("POST", "/v1/tools/admin_elevations", token=ops, body={})
+        ok(st == 200 and [e["user"] for e in r["elevations"]] == ["ops-bot"] and r["elevations"][0]["note"] == "smoke test", "the elevation is listed with who and why", (st, r))
+        code, out, err = ctl("elevate", "list")
+        ok(code == 0 and "ops-bot" in out and "smoke test" in out, "rmctl elevate list", out + err)
+        st, r = http_h("POST", "/v1/tools/admin_audit", token=ops, body={"limit": 100})
+        acts = {(x["action"], x["principal"]) for x in r.get("rows", [])}
+        ok(("elevate", "admin") in acts and ("setting-set", "ops-bot") in acts and ("user-create", "ops-bot") in acts, "the audit log shows who granted it and what was done with it", sorted(acts)[:8])
+        st, r = http_h("POST", "/v1/tools/admin_elevate_end", token=ops, body={"user": "admin"})
+        ok(st == 403 or (st == 400 and "someone else" in json.dumps(r)), "an operator cannot end someone else's elevation", (st, r))
+        st, r = http_h("POST", "/v1/tools/admin_elevate_end", token=ops, body={})
+        ok(st == 200 and r.get("ended") is True, "it can end its own", (st, r))
+        st, r = http_h("POST", "/v1/tools/admin_setting_set", token=ops, body={"key": "WRITE_REPOS", "value": "acme/kbw4"})
+        ok(st == 403, "and then it is back to reading only", (st, r))
+        as_admin("admin_elevate", {"user": "ops-bot", "minutes": 5})
+        st, r = as_admin("admin_elevate_end", {"user": "ops-bot"})
+        ok(st == 200 and r.get("ended") is True, "an admin session ends anyone's elevation", (st, r))
+        # an elevation grants nothing to a user that is not an operator, and is gone with the user
+        st, r = http_h("POST", "/v1/tools/admin_users", token=ops, body={})
+        ok(st == 200, "the operator can still read")
+        as_admin("admin_setting_unset", {"key": "WRITE_REPOS"})
+        as_admin("admin_user_delete", {"name": "ops-peer"})
+        as_admin("admin_user_delete", {"name": "ops-bot"})
         # the way out: edit the file by hand
         with open(settings_path, "w") as f:
             json.dump({"settings": {}}, f)

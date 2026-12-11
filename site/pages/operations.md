@@ -39,7 +39,9 @@ restart; and `OIDC_STEPUP_SECONDS` so a stolen session cannot show secrets for l
 
 For user management, prefer an identity rule to a network rule: `ADMIN_REQUIRE_SESSION=true` makes the
 admin module available only to a signed-in session (password and second factor at the provider, a
-recent login for each risky action), whatever network the person is on. An address range
+recent login for each risky action), whatever network the person is on. Tokens can still read the admin
+module, and an operator token can change things while an admin has elevated it (see
+[Administering rustyMind](admin.html)). An address range
 (`ADMIN_ALLOWED_CIDRS`) or a private host name (`ADMIN_HOSTS`) can be added on top. See [Who may
 administer, and from where](security.html#who-may-administer-and-from-where).
 

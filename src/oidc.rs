@@ -48,6 +48,7 @@ pub const STEPUP_TOOLS: &[&str] = &[
     "admin_user_delete",
     "admin_setting_set",
     "admin_setting_unset",
+    "admin_elevate",
 ];
 
 pub fn now_secs() -> u64 {
@@ -904,6 +905,7 @@ mod tests {
             modules: vec![],
             bundles: vec![],
             oidc: oidc.iter().map(|s| s.to_string()).collect(),
+            operator: false,
         }
     }
 

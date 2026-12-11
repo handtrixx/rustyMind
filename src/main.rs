@@ -126,9 +126,10 @@ async fn auth_middleware(State(state): State<Arc<AppState>>, req: Request, next:
                 "request"
             );
             state.vault.touch_client(&p.name, &ip, &agent);
+            let elevated = state.vault.elevation_until(&p.name).is_some();
             let mut req = req;
             req.extensions_mut().insert(Arc::new(p));
-            let ctx = access_ctx(&req, false, addr);
+            let ctx = access_ctx(&req, false, addr, elevated);
             req.extensions_mut().insert(ctx);
             next.run(req).await
         }
@@ -244,7 +245,7 @@ async fn session_auth(
     state.vault.touch_client(&principal.name, ip, agent);
     let mut req = req;
     req.extensions_mut().insert(Arc::new(principal));
-    let ctx = access_ctx(&req, true, addr);
+    let ctx = access_ctx(&req, true, addr, false);
     req.extensions_mut().insert(ctx);
     let mut resp = next.run(req).await;
     // Slide the idle timeout: reissue the cookie at most once a minute.
@@ -298,9 +299,11 @@ fn access_ctx(
     req: &Request,
     via_session: bool,
     addr: Option<std::net::IpAddr>,
+    elevated: bool,
 ) -> modules::AccessCtx {
     modules::AccessCtx {
         via_session,
+        elevated,
         client_ip: addr,
         peer: req
             .extensions()

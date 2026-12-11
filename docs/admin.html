@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Administering rustyMind - rustyMind</title>
+<meta name="description" content="Who may change users and settings, how an agent or pipeline administers without holding an admin token, and how to get back in when sign-in is down.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body class="doc">
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <a class="brand" href="index.html" aria-label="rustyMind home"><img src="assets/logo.svg" alt="" width="28" height="28"><span>rustyMind</span></a>
+  <nav class="top-nav" aria-label="Primary"><a href="quickstart.html">Quickstart</a><a href="security.html">Security</a><a href="reference-tools.html">Reference</a><a href="https://github.com/handtrixx/rustyMind">GitHub</a></nav>
+</header>
+<div class="layout">
+<nav class="side" aria-label="Documentation">
+<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="clients.html">Connect a client</a></li><li><a href="modules.html">Modules</a></li><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="vault.html">Vault</a></li><li><a href="ci.html">Use it from CI and scripts</a></li><li><a href="dist.html">Sync files to hosts</a></li><li><a href="gui.html">Web GUI</a></li><li><a href="oidc.html">Sign in with OpenID Connect</a></li><li><a href="settings.html">Change settings at run time</a></li><li><a href="users.html">Users and tokens</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html">Security model</a></li><li><a href="admin.html" aria-current="page">Administering rustyMind</a></li><li><a href="operations.html">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools and modules</a></li><li><a href="reference-cli.html">CLI</a></li><li><a href="reference-settings.html">Settings</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
+</nav>
+<main id="main">
+<h1 id="administering-rustymind">Administering rustyMind</h1>
+<p>Administering means changing who can get in (users, tokens, sign-in) and how the service behaves (settings). That is the most powerful thing a client can do, so rustyMind separates three things: <strong>reading</strong> the administration, <strong>changing</strong> it, and <strong>granting authority</strong>. This page is how they fit together, and how automation fits in without holding a long-lived admin token.</p>
+<h2 id="three-kinds-of-caller"><a class="anchor" href="#three-kinds-of-caller" aria-label="Link to this section">#</a>Three kinds of caller</h2>
+<div class="table-wrap"><table><thead><tr><th scope="col">Caller</th><th scope="col">Can read users, audit, settings</th><th scope="col">Can change users and everyday settings</th><th scope="col">Can change who gets in</th></tr></thead><tbody><tr><td><strong>Admin in a signed-in session</strong> (the web GUI)</td><td>yes</td><td>yes</td><td>yes</td></tr><tr><td><strong>Operator token, with an elevation</strong></td><td>yes</td><td>yes, within limits (below)</td><td>no</td></tr><tr><td><strong>Operator token, no elevation</strong></td><td>yes</td><td>no</td><td>no</td></tr><tr><td><strong>Admin token</strong></td><td>yes</td><td>only when <code>ADMIN_REQUIRE_SESSION</code> is off</td><td>only when it is off</td></tr></tbody></table></div>
+<p><em>Reading</em> is the tools <code>admin_users</code>, <code>admin_audit</code>, <code>admin_config</code>, <code>admin_settings</code> and <code>admin_elevations</code>. They stay open to tokens even with <code>ADMIN_REQUIRE_SESSION</code>, so an agent can look at the system, report on it and prepare a change without being able to make it.</p>
+<h2 id="operators"><a class="anchor" href="#operators" aria-label="Link to this section">#</a>Operators</h2>
+<p>An <strong>operator</strong> is a user with <code>"operator": true</code> (<code>rmctl users set agent-ops --operator</code>, the Operator box in the GUI, or the field in the registry file). It is meant for the agent or pipeline that looks after rustyMind. It is not an admin: no full read scope, no vault grants, no mirrors. Only an admin can make a user an operator.</p>
+<h2 id="elevations"><a class="anchor" href="#elevations" aria-label="Link to this section">#</a>Elevations</h2>
+<p>An <strong>elevation</strong> lets an operator's token change things for a limited time. A human admin grants it from a signed-in session (with <code>ADMIN_REQUIRE_SESSION</code> on, only the GUI can):</p>
+<pre class="lang-bash"><code># in the web GUI: Users, "Elevate" on the operator's row (minutes and a note)
+rmctl elevate list                                                   # who holds one, until when
+rmctl elevate end agent-ops                                          # early; the operator may end its own
+rmctl elevate agent-ops --minutes 30 --note "move the docs repo"    # only with ADMIN_REQUIRE_SESSION off</code></pre>
+<ul><li>It lasts 1 to 720 minutes and ends by itself. A new grant replaces the old one.</li><li>It is bound to the user, not to a token: rotating the token does not end it, deleting the user does.</li><li>It is audited: <code>elevate</code> and <code>elevate-end</code>, with who granted it and the note. Every change made while it was in force carries the operator's name.</li><li>With <code>ADMIN_REQUIRE_SESSION</code> off an operator is not held back at all. Turn the setting on when you want a human in the loop.</li></ul>
+<h3 id="what-an-elevation-grants"><a class="anchor" href="#what-an-elevation-grants" aria-label="Link to this section">#</a>What an elevation grants</h3>
+<p><strong>Operations, not authority.</strong> While elevated, a token may:</p>
+<ul><li>change the everyday settings (write repositories, bundles, limits, and so on);</li><li>create users with ordinary scopes and change the scopes of ordinary users.</li></ul>
+<p>It may not:</p>
+<ul><li>change the <code>admin</code> or <code>operator</code> flag of anyone, change an admin or operator user, or map OIDC identities to a user;</li><li>change the settings that decide who gets in: <code>OIDC_*</code>, <code>AUTH_FAIL_*</code>, <code>MODULES</code>, <code>ADMIN_HOSTS</code>, <code>VAULT_HOSTS</code>, <code>ADMIN_ALLOWED_CIDRS</code>, <code>VAULT_ALLOWED_CIDRS</code>, <code>TRUSTED_PROXIES</code> and <code>ADMIN_REQUIRE_SESSION</code> (the Settings page marks them <strong>session only</strong>);</li><li>rotate tokens or delete users, re-wrap vault keys, or grant an elevation;</li><li>use the mirrors, which stay admin only.</li></ul>
+<p>Those need an admin in a signed-in session, so a stolen operator token can never widen its own power or switch off the rule that protects it.</p>
+<h2 id="a-setup-that-works-for-agents"><a class="anchor" href="#a-setup-that-works-for-agents" aria-label="Link to this section">#</a>A setup that works for agents</h2>
+<ol><li>Keep <code>ADMIN_REQUIRE_SESSION=true</code>. Admins sign in through your identity provider (with its second factor); no admin token is stored anywhere.</li><li>Create one operator per automation, for example <code>agent-ops</code>, and store its token in the place your secrets live (the vault is a good one). It can read everything it needs to answer questions about the system.</li><li>When the agent needs to change something, the human elevates it for as long as the task takes.</li><li>Afterwards, check the audit log: <code>rmctl audit --user agent-ops</code>.</li></ol>
+<h2 id="break-glass-when-sign-in-is-not-available"><a class="anchor" href="#break-glass-when-sign-in-is-not-available" aria-label="Link to this section">#</a>Break-glass: when sign-in is not available</h2>
+<p>If the identity provider is down or the only admin has lost access, edit the files on the host:</p>
+<ul><li>remove <code>ADMIN_REQUIRE_SESSION</code> from the settings file (<code>settings.json</code>, next to the vault database); it is picked up within a few seconds and token administration works again;</li><li>or edit the user registry to add an admin or an operator, or to rotate a token (see <a href="users.html">Users and tokens</a>).</li></ul>
+<p>Anyone who can write those files on the host can do this, which is why they are mode 600 and part of the backup. Switching the rule back on needs a signed-in session, so a break-glass fix cannot be forgotten silently.</p>
+<h2 id="where-each-part-is-described"><a class="anchor" href="#where-each-part-is-described" aria-label="Link to this section">#</a>Where each part is described</h2>
+<ul><li>Users, tokens and the registry file: <a href="users.html">Users and tokens</a>.</li><li>Settings, the settings file and the lock-out check: <a href="settings.html">Change settings at run time</a>.</li><li>Sign-in and step-up: <a href="oidc.html">Sign in with OpenID Connect</a>.</li><li>The reasoning and the limits of the model: <a href="security.html">Security model</a>.</li></ul>
+</main>
+</div>
+<footer class="foot"><p>rustyMind 0.8.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+</body>
+</html>

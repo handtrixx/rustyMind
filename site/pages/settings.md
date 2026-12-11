@@ -35,7 +35,7 @@ From a shell, with an admin token:
 
 ```bash
 rmctl config list                                   # every setting: value, source, restart needed
-rmctl config get WRITE_REPOS
+`rmctl config get WRITE_REPOS`
 rmctl config set WRITE_REPOS acme/kb-main,acme/kb-team
 rmctl config set OIDC_STEPUP_SECONDS 300
 rmctl config set DIST_BUNDLES skills=acme/agent-config:skills
@@ -62,6 +62,10 @@ Values are typed the way you would type them: lists are comma-separated, switche
 - **You cannot lock yourself out.** A change that would stop the host, the address or the kind of
   sign-in you are using from reaching the admin module is refused: a host list without your host, an
   address range without your address, or `ADMIN_REQUIRE_SESSION` switched on from a token.
+- **Who gets in is for a signed-in admin.** The settings that decide who may reach the service
+  (`OIDC_*`, `AUTH_FAIL_*`, `MODULES`, the host and address rules, `TRUSTED_PROXIES`,
+  `ADMIN_REQUIRE_SESSION`) are marked **session only** on the Settings page: an operator's elevated
+  token cannot change them. See [Administering rustyMind](admin.html).
 - **It is audited.** Every change writes `setting-set` or `setting-unset` with the name of the setting
   and who made it, never the value.
 - **It needs a recent sign-in.** With OpenID Connect sessions, changing a setting counts like

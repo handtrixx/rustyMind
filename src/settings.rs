@@ -88,6 +88,23 @@ pub const KEYS: &[KeyDef] = &[
     key("OIDC_ALLOW_INSECURE_ISSUER", Kind::Bool, false, "false", "Allow an http:// issuer that is not localhost (test providers only)."),
 ];
 
+/// Settings that decide who gets in, how, and from where. Changing them is a human decision:
+/// they need a signed-in session even while a token holds an elevation.
+pub fn session_only(name: &str) -> bool {
+    name.starts_with("OIDC_")
+        || name.starts_with("AUTH_FAIL_")
+        || matches!(
+            name,
+            "MODULES"
+                | "VAULT_HOSTS"
+                | "ADMIN_HOSTS"
+                | "ADMIN_ALLOWED_CIDRS"
+                | "VAULT_ALLOWED_CIDRS"
+                | "TRUSTED_PROXIES"
+                | "ADMIN_REQUIRE_SESSION"
+        )
+}
+
 pub fn def(name: &str) -> Option<&'static KeyDef> {
     KEYS.iter().find(|k| k.name == name)
 }
@@ -286,6 +303,8 @@ pub struct SettingView {
     pub default: &'static str,
     pub restart: bool,
     pub pending_restart: bool,
+    /// Changing it needs a signed-in session, even for a token with an elevation.
+    pub session_only: bool,
     pub doc: &'static str,
 }
 
@@ -524,6 +543,7 @@ impl Settings {
                     default: d.default,
                     restart: d.restart,
                     pending_restart: self.restart_needed(d.name),
+                    session_only: session_only(d.name),
                     doc: d.doc,
                 }
             })
@@ -722,6 +742,35 @@ mod tests {
         assert!(!by["UI_ENABLED"].pending_restart);
         set_overlay(HashMap::new());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn who_gets_in_settings_are_session_only() {
+        for k in [
+            "OIDC_ISSUER",
+            "OIDC_CLIENT_ID",
+            "AUTH_FAIL_LIMIT",
+            "ADMIN_HOSTS",
+            "VAULT_HOSTS",
+            "ADMIN_REQUIRE_SESSION",
+            "TRUSTED_PROXIES",
+            "MODULES",
+        ] {
+            assert!(session_only(k), "{k} must be session-only");
+        }
+        assert!(!session_only("WRITE_REPOS"));
+        // every name the rule mentions is a real key, so a rename cannot silently drop it
+        for k in [
+            "MODULES",
+            "VAULT_HOSTS",
+            "ADMIN_HOSTS",
+            "ADMIN_ALLOWED_CIDRS",
+            "VAULT_ALLOWED_CIDRS",
+            "TRUSTED_PROXIES",
+            "ADMIN_REQUIRE_SESSION",
+        ] {
+            assert!(def(k).is_some() || k == "MODULES", "{k} is not a setting");
+        }
     }
 
     #[test]

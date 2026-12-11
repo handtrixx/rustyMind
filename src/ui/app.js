@@ -506,7 +506,8 @@ async function filesView() {
 let pendingToken = null; // a freshly issued token stays on screen until the user says it is stored
 
 async function usersView() {
-  const r = await tool("admin_users");
+  const [r, el] = await Promise.all([tool("admin_users"), tool("admin_elevations")]);
+  const elevByUser = new Map(el.elevations.map((e) => [e.user, e]));
   const out = h("div", {}, h("h1", { text: "Users" }),
     h("p", { class: "sub", text: "Everyone who can call this server: people, agents, servers and pipelines. Each has its own token, scopes and modules." }));
   if (!r.writable) out.append(h("div", { class: "notice warn" }, "The users registry is mounted read-only, so changes made here are refused. Mount the file read-write to manage users from the service, or edit it by hand and use tools/ops/rotate-token.py to rotate."));
@@ -521,11 +522,17 @@ async function usersView() {
         h("button", { on: { click: () => copy(t.token) } }, "Copy"),
         h("button", { on: { click: () => { pendingToken = null; paint(); } } }, "I have stored it"))));
   };
-  out.append(secret, h("div", { class: "row" }, h("button", { class: "primary", on: { click: () => userDialog(null) } }, "New user")),
+  out.append(secret, h("div", { class: "row" }, h("button", { class: "primary", on: { click: () => userDialog(null) } }, "New user")));
+  if (el.elevations.length) out.append(h("div", { class: "notice", role: "status", id: "elevations" },
+    h("strong", { text: "Elevations in force" }),
+    ...el.elevations.map((e) => h("div", { class: "row" },
+      h("span", {}, h("code", { text: e.user }), " until " + e.until_iso.replace("T", " ").slice(0, 16) + " UTC, granted by " + e.granted_by + (e.note ? ": " + e.note : "")),
+      h("button", { on: { click: () => endElevation(e.user) } }, "End now")))));
+  out.append(
     h("div", { class: "tablewrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, ["Name", "Admin", "Modules", "Read scope", "Write scope", "Bundles", "Sign-in", "Token", ""].map((c) => h("th", { scope: "col" }, c)))),
+      h("thead", {}, h("tr", {}, ["Name", "Role", "Modules", "Read scope", "Write scope", "Bundles", "Sign-in", "Token", ""].map((c) => h("th", { scope: "col" }, c)))),
       h("tbody", {}, r.users.map((u) => h("tr", {},
-        h("td", {}, h("strong", { text: u.name })), h("td", {}, u.admin ? h("span", { class: "chip ok" }, "admin") : "-"),
+        h("td", {}, h("strong", { text: u.name })), h("td", {}, u.admin ? h("span", { class: "chip ok" }, "admin") : u.operator ? h("span", { class: "chip" }, "operator") : "-", elevByUser.has(u.name) ? h("span", { class: "chip warn" }, "elevated") : null),
         h("td", {}, u.modules.length ? u.modules.map((m) => h("span", { class: "chip", text: m })) : h("span", { class: "muted small" }, "all")),
         h("td", { class: "small", text: u.collections.length ? u.collections.join(", ") : "all repositories" }),
         h("td", { class: "small", text: u.write_repos.length ? u.write_repos.join(", ") : "none" }),
@@ -533,6 +540,7 @@ async function usersView() {
         h("td", { class: "small", text: u.oidc.length ? u.oidc.join(", ") : "token only" }),
         h("td", {}, h("code", { text: u.token_fp })),
         h("td", { class: "actions" }, h("button", { on: { click: () => userDialog(u) } }, "Edit"), " ",
+          (u.admin || u.operator) ? h("button", { on: { click: () => elevateDialog(u) } }, "Elevate") : null, " ",
           h("button", { on: { click: () => rotate(u.name) } }, "Rotate token"), " ",
           h("button", { class: "danger", on: { click: () => del(u.name) } }, "Delete"))))))));
   paint();
@@ -549,10 +557,30 @@ async function usersView() {
     if (!(await confirmDialog("Delete user?", name + " is removed. You take over their vault namespaces, so nothing is orphaned.", "Delete", true))) return;
     await run("Delete", async () => { const x = await tool("admin_user_delete", { name }); toast("Deleted; took over " + x.namespaces_taken_over.length + " namespace(s)"); render(); });
   }
+  async function endElevation(user) {
+    await run("End elevation", async () => { await tool("admin_elevate_end", { user }); toast("Elevation of " + user + " ended"); render(); });
+  }
+  function elevateDialog(u) {
+    const minutes = h("input", { type: "number", id: "em", min: "1", max: "720", value: "30" });
+    const note = h("input", { type: "text", id: "en", placeholder: "why, for the audit log" });
+    const dlg = h("dialog", {}, h("h2", { text: "Elevate " + u.name }),
+      h("p", { class: "small muted", text: "For this long the user's token may change users, scopes and everyday settings. It may not change admin or operator flags, sign-in settings, rotate or delete users, or grant elevations." }),
+      h("div", { class: "field" }, h("label", { for: "em" }, "Minutes (1 to 720)"), minutes),
+      h("div", { class: "field" }, h("label", { for: "en" }, "Note"), note),
+      h("div", { class: "row" },
+        h("button", { class: "primary", on: { click: async () => {
+          const x = await run("Elevate", () => tool("admin_elevate", { user: u.name, minutes: parseInt(minutes.value, 10), note: note.value.trim() || undefined }));
+          if (x) { dlg.close(); toast(u.name + " elevated until " + x.until_iso.replace("T", " ").slice(0, 16) + " UTC"); render(); }
+        } } }, "Grant"),
+        h("button", { on: { click: () => dlg.close() } }, "Cancel")));
+    dlg.addEventListener("close", () => dlg.remove());
+    document.body.append(dlg); dlg.showModal();
+  }
   function userDialog(u) {
     const f = {
       name: h("input", { type: "text", id: "un", value: u ? u.name : "", disabled: !!u }),
       admin: h("input", { type: "checkbox", id: "ua", checked: u ? u.admin : false }),
+      operator: h("input", { type: "checkbox", id: "uop", checked: u ? u.operator : false }),
       cols: h("input", { type: "text", id: "uc", value: u ? u.collections.join(", ") : "", placeholder: "empty = all repositories" }),
       writes: h("input", { type: "text", id: "uw", value: u ? u.write_repos.join(", ") : "", placeholder: "empty = none" }),
       bundles: h("input", { type: "text", id: "ub", value: u ? u.bundles.join(", ") : "", placeholder: "empty = every bundle" }),
@@ -563,6 +591,7 @@ async function usersView() {
     const dlg = h("dialog", {}, h("h2", { text: u ? "Edit " + u.name : "New user" }),
       h("div", { class: "field" }, h("label", { for: "un" }, "Name"), f.name),
       h("div", { class: "field" }, h("label", { class: "check" }, f.admin, "Admin (full read scope, vault grants, admin tools)")),
+      h("div", { class: "field" }, h("label", { class: "check" }, f.operator, "Operator (reads the admin module; changes only while elevated)")),
       h("div", { class: "field" }, h("label", { for: "uc" }, "Read scope (repositories)"), f.cols),
       h("div", { class: "field" }, h("label", { for: "uw" }, "Write scope (repositories)"), f.writes),
       h("div", { class: "field" }, h("label", { for: "ub" }, "File bundles (dist module)"), f.bundles),
@@ -571,7 +600,7 @@ async function usersView() {
         ...mods.map(({ m, box }) => h("div", { class: "field" }, h("label", { class: "check", for: "um-" + m.name }, box, h("span", {}, h("code", { text: m.name }), " " + m.description))))),
       h("div", { class: "row" },
         h("button", { class: "primary", on: { click: async () => {
-          const body = { name: f.name.value.trim(), admin: f.admin.checked, collections: split(f.cols.value), write_repos: split(f.writes.value), bundles: split(f.bundles.value), oidc: split(f.oidc.value), modules: mods.filter((x) => x.box.checked).map((x) => x.m.name) };
+          const body = { name: f.name.value.trim(), admin: f.admin.checked, operator: f.operator.checked, collections: split(f.cols.value), write_repos: split(f.writes.value), bundles: split(f.bundles.value), oidc: split(f.oidc.value), modules: mods.filter((x) => x.box.checked).map((x) => x.m.name) };
           const x = await run("Save", () => tool("admin_user_set", body));
           if (x) {
             dlg.close();
@@ -638,7 +667,7 @@ async function settingsView() {
       if (r) { toast(x.name + " reset"); render(); }
     };
     return h("tr", {},
-      h("td", {}, h("code", { text: x.name }), x.pending_restart ? h("span", { class: "chip warn" }, "restart pending") : (x.restart ? h("span", { class: "chip" }, "restart") : null), h("div", { class: "small muted", text: x.doc })),
+      h("td", {}, h("code", { text: x.name }), x.session_only ? h("span", { class: "chip", title: "Decides who gets in: changing it needs a signed-in administrator session, an elevation is not enough" }, "session only") : null, x.pending_restart ? h("span", { class: "chip warn" }, "restart pending") : (x.restart ? h("span", { class: "chip" }, "restart") : null), h("div", { class: "small muted", text: x.doc })),
       h("td", {}, input),
       h("td", {}, sourceChip, x.source === "file" ? null : h("div", { class: "small muted", text: "default: " + (x.default || "(empty)") })),
       h("td", { class: "actions" }, h("button", { class: "primary", on: { click: save } }, "Save"), " ",

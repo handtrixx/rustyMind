@@ -37,6 +37,28 @@ pub struct UserSetParams {
     /// OIDC identities that may sign in as this user: `sub:<subject>` or `email:<address>`.
     #[serde(default)]
     pub oidc: Option<Vec<String>>,
+    /// Make the user an operator: it may use the admin module's operational tools, and with
+    /// ADMIN_REQUIRE_SESSION it can change things only while it holds an elevation.
+    #[serde(default)]
+    pub operator: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct ElevateParams {
+    /// The operator (or admin) user who may change things through the admin module for a while.
+    pub user: String,
+    /// How long, in minutes (1 to 720).
+    pub minutes: u64,
+    /// Why (shown in the audit log and the elevation list).
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct ElevateEndParams {
+    /// Whose elevation to end. Leave out to end your own.
+    #[serde(default)]
+    pub user: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -79,10 +101,13 @@ struct Requester {
     peer: Option<std::net::IpAddr>,
     forwarded_for: Option<String>,
     via_session: bool,
+    /// The change is made with a limited power (an elevation); it can never touch the settings
+    /// that decide who gets in, so the session rule below cannot be what it is changing.
+    limited: bool,
 }
 
 impl Requester {
-    fn of(parts: &Parts) -> Requester {
+    fn of(parts: &Parts, power: Power) -> Requester {
         let ctx = parts
             .extensions
             .get::<crate::modules::AccessCtx>()
@@ -97,6 +122,7 @@ impl Requester {
             peer: ctx.peer,
             forwarded_for: ctx.forwarded_for,
             via_session: ctx.via_session,
+            limited: power == Power::Limited,
         }
     }
 }
@@ -131,18 +157,78 @@ fn lockout_check(who: Requester) -> impl Fn(&crate::config::LiveSettings) -> Res
                     .unwrap_or_else(|| "unknown".into())
             ));
         }
-        if l.admin_require_session && !(who.via_session && l.oidc.is_some()) {
+        if l.admin_require_session && !who.limited && !(who.via_session && l.oidc.is_some()) {
             return Err("ADMIN_REQUIRE_SESSION can only be switched on from a signed-in session, on a server where OpenID Connect sign-in is configured; otherwise nobody could administer it".into());
         }
         Ok(())
     }
 }
 
-fn admin_only(principal: &Principal) -> Result<(), String> {
-    if principal.admin {
+/// How much an admin-module caller may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Power {
+    /// An administrator (in a session when `ADMIN_REQUIRE_SESSION`): everything.
+    Full,
+    /// An operator, or a token holding an elevation: operations, not authority. It cannot change
+    /// who is an admin or operator, OIDC mappings or the session-only settings, rotate or delete
+    /// users, or grant elevations.
+    Limited,
+}
+
+/// Reading: any admin or operator the module gate let through.
+fn may_read(principal: &Principal) -> Result<(), String> {
+    if principal.admin || principal.operator {
         Ok(())
     } else {
-        Err("requires admin".to_string())
+        Err("requires admin or operator".to_string())
+    }
+}
+
+/// Changing: what the caller may do, or why nothing.
+fn power(principal: &Principal, parts: &Parts, require_session: bool) -> Result<Power, String> {
+    let ctx = parts
+        .extensions
+        .get::<crate::modules::AccessCtx>()
+        .cloned()
+        .unwrap_or_default();
+    if principal.admin && (!require_session || ctx.via_session) {
+        return Ok(Power::Full);
+    }
+    if !principal.admin && !principal.operator {
+        return Err("requires admin or operator".to_string());
+    }
+    if ctx.elevated || (!require_session && !principal.admin) {
+        return Ok(Power::Limited);
+    }
+    if principal.admin {
+        Err(
+            "changing things needs a signed-in session on this server (or an elevation)"
+                .to_string(),
+        )
+    } else {
+        Err("changing things needs an elevation: an administrator grants one in the web interface (admin_elevate), for a limited time".to_string())
+    }
+}
+
+impl RustyMind {
+    /// What this caller may change (see [`Power`]).
+    fn power_of(&self, principal: &Principal, parts: &Parts) -> Result<Power, String> {
+        power(
+            principal,
+            parts,
+            self.cfg.live_settings().admin_require_session,
+        )
+    }
+
+    /// Only an administrator with full power.
+    fn require_full(&self, principal: &Principal, parts: &Parts) -> Result<(), String> {
+        match self.power_of(principal, parts)? {
+            Power::Full => Ok(()),
+            Power::Limited => Err(
+                "this needs an administrator in a signed-in session; an operator or an elevation is not enough"
+                    .to_string(),
+            ),
+        }
     }
 }
 
@@ -156,7 +242,7 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = admin_only(&principal) {
+        if let Err(e) = may_read(&principal) {
             return error_json(&e);
         }
         json!({
@@ -178,8 +264,25 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = admin_only(&principal) {
-            return error_json(&e);
+        let power = match self.power_of(&principal, &parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if power == Power::Limited {
+            if p.admin.is_some() || p.operator.is_some() || p.oidc.is_some() {
+                return error_json("an operator or an elevation cannot change the admin or operator flag or the OIDC identities of a user; an administrator does that in a signed-in session");
+            }
+            let existing = self
+                .registry
+                .list_users()
+                .await
+                .into_iter()
+                .find(|u| u.name == p.name);
+            if existing.is_some_and(|u| u.admin || u.operator) {
+                return error_json(
+                    "an operator or an elevation cannot change an admin or operator user",
+                );
+            }
         }
         if let Some(wanted) = &p.bundles {
             let live = self.cfg.live_settings();
@@ -206,6 +309,7 @@ impl RustyMind {
             modules: p.modules,
             bundles: p.bundles,
             oidc: p.oidc,
+            operator: p.operator,
         };
         match self.registry.set_user(spec).await {
             Ok(Some(token)) => {
@@ -236,7 +340,7 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = admin_only(&principal) {
+        if let Err(e) = self.require_full(&principal, &parts) {
             return error_json(&e);
         }
         if !self.registry.writable() {
@@ -298,7 +402,7 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = admin_only(&principal) {
+        if let Err(e) = self.require_full(&principal, &parts) {
             return error_json(&e);
         }
         if p.name == principal.name {
@@ -311,6 +415,7 @@ impl RustyMind {
         match self.registry.delete_user(&p.name).await {
             Ok(true) => {
                 let dropped = self.vault.drop_user_keys(&principal.name, &p.name);
+                self.vault.end_elevation(&p.name);
                 self.vault
                     .audit_action(&principal.name, "user-delete", &p.name);
                 json!({"deleted": true, "name": p.name, "namespaces_taken_over": taken,
@@ -334,7 +439,7 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = admin_only(&principal) {
+        if let Err(e) = may_read(&principal) {
             return error_json(&e);
         }
         let limit = p.limit.unwrap_or(50).clamp(1, 500);
@@ -355,7 +460,7 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = admin_only(&principal) {
+        if let Err(e) = may_read(&principal) {
             return error_json(&e);
         }
         let view = self.settings.view(&self.cfg);
@@ -380,13 +485,18 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = admin_only(&principal) {
-            return error_json(&e);
+        let power = match self.power_of(&principal, &parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if power == Power::Limited && crate::settings::session_only(&p.key) {
+            return error_json(&format!("{} decides who gets in, so changing it needs a signed-in administrator session, not an elevation", p.key));
         }
-        match self
-            .settings
-            .set(&p.key, &p.value, &lockout_check(Requester::of(&parts)))
-        {
+        match self.settings.set(
+            &p.key,
+            &p.value,
+            &lockout_check(Requester::of(&parts, power)),
+        ) {
             Ok(c) => {
                 self.vault
                     .audit_action(&principal.name, "setting-set", &p.key);
@@ -409,12 +519,16 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = admin_only(&principal) {
-            return error_json(&e);
+        let power = match self.power_of(&principal, &parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if power == Power::Limited && crate::settings::session_only(&p.key) {
+            return error_json(&format!("{} decides who gets in, so changing it needs a signed-in administrator session, not an elevation", p.key));
         }
         match self
             .settings
-            .unset(&p.key, &lockout_check(Requester::of(&parts)))
+            .unset(&p.key, &lockout_check(Requester::of(&parts, power)))
         {
             Ok(c) => {
                 self.vault
@@ -434,7 +548,7 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = admin_only(&principal) {
+        if let Err(e) = may_read(&principal) {
             return error_json(&e);
         }
         json!({
@@ -445,4 +559,117 @@ impl RustyMind {
         })
         .to_string()
     }
+
+    #[tool(
+        description = "Let an operator (or admin) user change things through the admin module for a limited time, 1 to 720 minutes (admin, signed in). An elevation grants operations, not authority: no admin/operator flags, OIDC identities, session-only settings, rotating or deleting users, or granting elevations. It ends by itself and can be ended early with admin_elevate_end."
+    )]
+    pub(crate) async fn admin_elevate(
+        &self,
+        Parameters(p): Parameters<ElevateParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if let Err(e) = self.require_full(&principal, &parts) {
+            return error_json(&e);
+        }
+        if !(1..=720).contains(&p.minutes) {
+            return error_json("minutes must be between 1 and 720");
+        }
+        let Some(target) = self
+            .registry
+            .list_users()
+            .await
+            .into_iter()
+            .find(|u| u.name == p.user)
+        else {
+            return error_json(&format!("no such user {:?}", p.user));
+        };
+        if !target.admin && !target.operator {
+            return error_json("only an operator or admin user can hold an elevation; mark the user as operator first");
+        }
+        let note: String = p
+            .note
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(200)
+            .collect();
+        let until = self
+            .vault
+            .elevate(&target.name, p.minutes, &principal.name, &note);
+        self.vault.audit_action(
+            &principal.name,
+            "elevate",
+            &format!(
+                "{} for {} min{}",
+                target.name,
+                p.minutes,
+                if note.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {note}")
+                }
+            ),
+        );
+        json!({"ok": true, "user": target.name, "until": until, "until_iso": iso(until)})
+            .to_string()
+    }
+
+    #[tool(
+        description = "End an elevation now. An operator ends its own (leave user out); an admin in a signed-in session can end anyone's."
+    )]
+    pub(crate) async fn admin_elevate_end(
+        &self,
+        Parameters(p): Parameters<ElevateEndParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if let Err(e) = may_read(&principal) {
+            return error_json(&e);
+        }
+        let who = p.user.unwrap_or_else(|| principal.name.clone());
+        if who != principal.name {
+            if let Err(e) = self.require_full(&principal, &parts) {
+                return error_json(&format!("ending someone else's elevation: {e}"));
+            }
+        }
+        let ended = self.vault.end_elevation(&who);
+        if ended {
+            self.vault
+                .audit_action(&principal.name, "elevate-end", &who);
+        }
+        json!({"ended": ended, "user": who}).to_string()
+    }
+
+    #[tool(
+        description = "The elevations in force: who holds one, until when, who granted it and why (admin or operator)."
+    )]
+    pub(crate) async fn admin_elevations(
+        &self,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if let Err(e) = may_read(&principal) {
+            return error_json(&e);
+        }
+        json!({"elevations": self.vault.elevations().into_iter().map(|(user, until, by, note, created)| json!({
+            "user": user, "until": until, "until_iso": iso(until), "granted_by": by,
+            "note": note, "granted_at": created})).collect::<Vec<_>>()})
+        .to_string()
+    }
+}
+
+fn iso(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|d| d.to_rfc3339())
+        .unwrap_or_default()
 }

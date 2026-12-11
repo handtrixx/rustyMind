@@ -31,6 +31,7 @@ JSON file named by `USERS_FILE`.
 | `modules` | the modules the user may use; empty means all that are enabled |
 | `bundles` | the [file bundles](dist.html) the user may sync; empty means all configured bundles |
 | `oidc` | identities that may [sign in](oidc.html) as this user: `sub:<subject>` or `email:<address>` |
+| `operator` | may read the admin module and, while an [elevation](admin.html) is in force, change users and everyday settings; not an admin |
 
 The file is a secret: it holds every token, and the vault keys are derived from them (see
 [Security model](security.html)). Keep it mode 600, back it up to encrypted storage only,
@@ -49,13 +50,15 @@ All of them end in the same code, so the same rules apply.
 | editing the file | the first admin, and recovery | file access |
 
 Create the first admin by hand (see the [quickstart](quickstart.html)); everything after that can
-be done through the service.
+be done through the service. How an agent or pipeline administers without an admin token (operators
+and elevations) is on [Administering rustyMind](admin.html).
 
 ### With rmctl
 
 ```bash
 rmctl users                                   # list: name, admin, token fingerprint, scopes
 rmctl users set research-agent --modules kb-read --collections acme/kb-main
+rmctl users set agent-ops --operator          # an operator: reads administration, changes it only while elevated
 rmctl users set deploy-app --modules vault
 rmctl users rotate research-agent             # new token on standard output, once
 rmctl users delete research-agent
