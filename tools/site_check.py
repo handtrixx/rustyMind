@@ -266,11 +266,11 @@ def parse_modules(root):
     block = re.search(r"pub const MODULES:[^=]*=\s*&\[(.*?)\n\];", mod, re.S)
     names = re.findall(r'Module::\w+,\s*"([a-z-]+)"', block.group(1)) if block else []
     main = read_text(root, "src/main.rs") or ""
-    routes = sorted(set(re.findall(r'\.route\(\s*"(/v1/[^"]+)"', main)))
+    routes = sorted(set(re.findall(r'\.route\(\s*"(/(?:v1|auth)/[^"]+)"', main)))
     return names, routes
 
 
-CONSUMER_PAGES = ("modules", "clients", "ci", "users", "gui")
+CONSUMER_PAGES = ("modules", "clients", "ci", "users", "gui", "oidc")
 
 
 def check_consumers(root, pages, rep):
@@ -281,7 +281,7 @@ def check_consumers(root, pages, rep):
         rep.add("C8", "src/modules.rs", "no MODULES table found - modules cannot be checked against the docs")
     for pg in CONSUMER_PAGES:
         if f"{pg}.html" not in pages:
-            rep.add("C8", f"docs/{pg}.html", "consumer page is missing (modules, clients, ci, users, gui)")
+            rep.add("C8", f"docs/{pg}.html", "consumer page is missing (modules, clients, ci, users, gui, oidc)")
     for n in names:
         for fn in ("modules.html", "reference-tools.html"):
             if n not in plain.get(fn, ""):

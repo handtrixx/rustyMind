@@ -21,6 +21,7 @@ mod kbmirror;
 mod mcp;
 mod mirror;
 mod modules;
+mod oidc;
 mod scan;
 mod search;
 mod store;
@@ -45,10 +46,14 @@ use serde::Deserialize;
 use std::sync::Arc;
 use vault::Vault;
 
-struct AppState {
+pub(crate) struct AppState {
     registry: Arc<Registry>,
     hosts: Vec<String>,
     vault: Arc<Vault>,
+    /// OpenID Connect login for the GUI, when configured.
+    oidc: Option<Arc<oidc::Oidc>>,
+    /// Failed-authentication limiter, keyed by client address.
+    limiter: Arc<oidc::AuthLimiter>,
     /// The all-modules server: the shared gate and the REST tool door use it.
     server: mcp::RustyMind,
 }
@@ -74,9 +79,10 @@ fn bearer(req: &Request) -> &str {
         .unwrap_or("")
 }
 
-/// Auth for everything except /healthz: host allowlist, then the users registry.
-/// On success the principal goes into the request extensions (REST handlers) AND
-/// into a task-local scope (MCP tool handlers, which cannot see request parts).
+/// Auth for everything except /healthz and /auth/*: host allowlist, the failed-auth limiter,
+/// then a bearer token from the users registry or - on `/v1/*` only - an OIDC session cookie.
+/// On success the principal goes into the request extensions (REST handlers and the MCP
+/// service, which reads it from the request parts).
 async fn auth_middleware(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     if !host_allowed(&req, &state.hosts) {
         return (
@@ -89,6 +95,16 @@ async fn auth_middleware(State(state): State<Arc<AppState>>, req: Request, next:
     let presented = bearer(&req).to_string();
     let ip = client_ip(&req);
     let agent = user_agent(&req);
+    if let Some(wait) = state.limiter.blocked(&ip) {
+        tracing::warn!(target: "access", ip = %ip, retry_after = wait, "throttled after repeated failed authentication");
+        return throttled(wait);
+    }
+    if presented.is_empty() {
+        if let Some(resp) = session_auth(&state, req, &ip, &agent, next).await {
+            return resp;
+        }
+        return unauthorized_response();
+    }
     match state.registry.resolve(&presented).await {
         Some(p) => {
             // One access line per authenticated request (principal name, never the
@@ -109,6 +125,7 @@ async fn auth_middleware(State(state): State<Arc<AppState>>, req: Request, next:
             next.run(req).await
         }
         None => {
+            state.limiter.record(&ip);
             tracing::warn!(
                 target: "access",
                 token_fp = %token_fingerprint(&presented),
@@ -118,17 +135,137 @@ async fn auth_middleware(State(state): State<Arc<AppState>>, req: Request, next:
                 agent = %agent,
                 "unauthorized"
             );
-            (
-                StatusCode::UNAUTHORIZED,
-                [(
-                    axum::http::header::WWW_AUTHENTICATE,
-                    HeaderValue::from_static("Bearer"),
-                )],
-                "unauthorized",
-            )
-                .into_response()
+            unauthorized_response()
         }
     }
+}
+
+fn unauthorized_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(
+            axum::http::header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer"),
+        )],
+        "unauthorized",
+    )
+        .into_response()
+}
+
+fn throttled(wait: u64) -> Response {
+    let mut r = json_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        serde_json::json!({"error": "too many failed authentications from this address; try again later", "retry_after": wait}),
+    );
+    if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
+        r.headers_mut().insert(axum::http::header::RETRY_AFTER, v);
+    }
+    r
+}
+
+/// The session-cookie half of authentication. None = no valid session (the caller answers
+/// 401); Some = the request was handled (served, or refused with a specific answer).
+async fn session_auth(
+    state: &Arc<AppState>,
+    req: Request,
+    ip: &str,
+    agent: &str,
+    next: Next,
+) -> Option<Response> {
+    let oidc = state.oidc.as_ref()?;
+    // Sessions are for the GUI: the REST door only, never the MCP endpoints.
+    if !req.uri().path().starts_with("/v1/") {
+        return None;
+    }
+    let cookies = req
+        .headers()
+        .get(axum::http::header::COOKIE)?
+        .to_str()
+        .ok()?
+        .to_string();
+    let value = oidc::cookie_value(&cookies, oidc::session_cookie_name(oidc.secure()))?;
+    let sess = oidc::Session::decode(oidc.key(), value)?;
+    let now = oidc::now_secs();
+    if !sess.alive(now, &oidc.settings) {
+        return None;
+    }
+    let principal = state.registry.resolve_name(&sess.user).await?;
+    let method = req.method().clone();
+    if !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+        let csrf_ok = req
+            .headers()
+            .get("x-rm-csrf")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                use subtle::ConstantTimeEq;
+                bool::from(v.as_bytes().ct_eq(sess.csrf.as_bytes()))
+            });
+        let origin_ok = req
+            .headers()
+            .get(axum::http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .is_none_or(|o| origin_matches_host(o, req.headers()));
+        if !csrf_ok || !origin_ok {
+            tracing::warn!(target: "access", principal = %sess.user, ip = %ip, "session request refused: missing or wrong CSRF proof");
+            return Some(json_response(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({"error": "CSRF check failed: send the session's X-RM-CSRF header from the same origin"}),
+            ));
+        }
+    }
+    if oidc::needs_stepup(req.uri().path()) && !sess.stepup_ok(now, &oidc.settings) {
+        state
+            .vault
+            .audit_action(&sess.user, "stepup-required", req.uri().path());
+        return Some(json_response(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({"error": "reauthentication required for this action", "reauth": true}),
+        ));
+    }
+    tracing::info!(
+        target: "access",
+        principal = %principal.name,
+        method = %method,
+        path = %req.uri().path(),
+        ip = %ip,
+        agent = %agent,
+        auth = "oidc-session",
+        "request"
+    );
+    state.vault.touch_client(&principal.name, ip, agent);
+    let mut req = req;
+    req.extensions_mut().insert(Arc::new(principal));
+    let mut resp = next.run(req).await;
+    // Slide the idle timeout: reissue the cookie at most once a minute.
+    if now.saturating_sub(sess.last) >= 60 {
+        let mut renewed = sess.clone();
+        renewed.last = now;
+        let remaining = sess
+            .iat
+            .saturating_add(oidc.settings.session_secs)
+            .saturating_sub(now);
+        let c = oidc::set_cookie(
+            oidc::session_cookie_name(oidc.secure()),
+            &renewed.encode(oidc.key()),
+            remaining,
+            oidc.secure(),
+        );
+        if let Ok(v) = HeaderValue::from_str(&c) {
+            resp.headers_mut().append(axum::http::header::SET_COOKIE, v);
+        }
+    }
+    Some(resp)
+}
+
+/// Is the `Origin` header the same host the request was addressed to?
+fn origin_matches_host(origin: &str, headers: &axum::http::HeaderMap) -> bool {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    origin
+        .split_once("://")
+        .is_some_and(|(_, rest)| rest.trim_end_matches('/') == host)
 }
 
 /// Client address for logging only: the first X-Forwarded-For hop (Traefik sets it),
@@ -250,6 +387,222 @@ async fn vault_gate(State(state): State<Arc<AppState>>, req: Request, next: Next
 
 async fn rewrap_gate(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     gate(&state, "vault_rewrap", req, next).await
+}
+
+// --- /auth: OpenID Connect login for the web GUI (no token needed, host rules apply) ----------
+
+async fn auth_host_gate(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    if !host_allowed(&req, &state.hosts) {
+        return (StatusCode::FORBIDDEN, "host not allowed").into_response();
+    }
+    next.run(req).await
+}
+
+fn html_page(status: StatusCode, title: &str, message: &str) -> Response {
+    let esc = |t: &str| {
+        t.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    (
+        status,
+        [
+            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        format!(
+            "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>{t}</title><body style=\"font-family:sans-serif;max-width:40em;margin:3em auto\"><h1>{t}</h1><p>{m}</p><p><a href=\"/ui/\">Back to rustyMind</a></p></body></html>",
+            t = esc(title),
+            m = esc(message)
+        ),
+    )
+        .into_response()
+}
+
+fn redirect_with_cookies(location: &str, cookies: &[String]) -> Response {
+    let mut r = (
+        StatusCode::FOUND,
+        [(axum::http::header::LOCATION, location.to_string())],
+    )
+        .into_response();
+    r.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    for c in cookies {
+        if let Ok(v) = HeaderValue::from_str(c) {
+            r.headers_mut().append(axum::http::header::SET_COOKIE, v);
+        }
+    }
+    r
+}
+
+fn session_from(req_headers: &axum::http::HeaderMap, oidc: &oidc::Oidc) -> Option<oidc::Session> {
+    let cookies = req_headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
+    let v = oidc::cookie_value(cookies, oidc::session_cookie_name(oidc.secure()))?;
+    let sess = oidc::Session::decode(oidc.key(), v)?;
+    sess.alive(oidc::now_secs(), &oidc.settings).then_some(sess)
+}
+
+/// `GET /auth/status`: is OIDC login available, and is there a session? The GUI decides what
+/// to show from this. The CSRF value is only handed to the session's own browser.
+async fn auth_status(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let Some(oidc) = &state.oidc else {
+        return json_response(
+            StatusCode::OK,
+            serde_json::json!({"oidc": false, "session": null}),
+        );
+    };
+    let session = session_from(req.headers(), oidc).map(|s| {
+        serde_json::json!({
+            "user": s.user,
+            "csrf": s.csrf,
+            "stepup_until": s.auth_time + oidc.settings.stepup_secs,
+        })
+    });
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({"oidc": true, "session": session}),
+    )
+}
+
+/// `GET /auth/login?return=/ui/&reauth=1`: send the browser to the identity provider.
+async fn auth_login(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(oidc) = &state.oidc else {
+        return html_page(
+            StatusCode::NOT_FOUND,
+            "Not available",
+            "OpenID Connect login is not configured on this server.",
+        );
+    };
+    let ret = q.get("return").map(String::as_str).unwrap_or("/ui/");
+    let reauth = q.get("reauth").is_some_and(|v| v == "1");
+    match oidc.login_redirect(ret, reauth).await {
+        Ok((url, cookie)) => redirect_with_cookies(&url, &[cookie]),
+        Err(e) => {
+            tracing::warn!("oidc login: {e}");
+            html_page(
+                StatusCode::BAD_GATEWAY,
+                "Sign-in unavailable",
+                "The identity provider could not be reached. Try again in a moment.",
+            )
+        }
+    }
+}
+
+/// `GET /auth/callback`: the identity provider sends the browser back here with a code.
+async fn auth_callback(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    let Some(oidc) = &state.oidc else {
+        return html_page(
+            StatusCode::NOT_FOUND,
+            "Not available",
+            "OpenID Connect login is not configured on this server.",
+        );
+    };
+    let ip = client_ip(&req);
+    if let Some(wait) = state.limiter.blocked(&ip) {
+        return throttled(wait);
+    }
+    let fail = |status: StatusCode, why: &str| {
+        state.limiter.record(&ip);
+        tracing::warn!(target: "access", ip = %ip, reason = %why, "oidc login refused");
+        state.vault.audit_action("-", "oidc-denied", why);
+        let mut r = html_page(status, "Sign-in refused", why);
+        if let Ok(v) = HeaderValue::from_str(&oidc::clear_cookie(
+            oidc::login_cookie_name(oidc.secure()),
+            oidc.secure(),
+        )) {
+            r.headers_mut().append(axum::http::header::SET_COOKIE, v);
+        }
+        r
+    };
+    if q.contains_key("error") {
+        return fail(
+            StatusCode::FORBIDDEN,
+            "the identity provider reported an error",
+        );
+    }
+    let (Some(code), Some(st)) = (q.get("code"), q.get("state")) else {
+        return fail(StatusCode::BAD_REQUEST, "the callback has no code or state");
+    };
+    let login_cookie = req
+        .headers()
+        .get(axum::http::header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|c| oidc::cookie_value(c, oidc::login_cookie_name(oidc.secure())))
+        .map(str::to_string);
+    let (claims, login) = match oidc.callback(code, st, login_cookie.as_deref()).await {
+        Ok(x) => x,
+        Err(e) => return fail(StatusCode::FORBIDDEN, &e),
+    };
+    let user = match oidc::map_identity(&state.registry.snapshot().await, &claims) {
+        Ok(u) => u,
+        Err(e) => return fail(StatusCode::FORBIDDEN, &e),
+    };
+    let now = oidc::now_secs();
+    let auth_time = claims.auth_time.unwrap_or(now);
+    if login.reauth && auth_time + 120 < now {
+        return fail(
+            StatusCode::FORBIDDEN,
+            "the identity provider did not ask you to authenticate again",
+        );
+    }
+    let sess = oidc::Session::new(&user, auth_time.min(now), now);
+    state.vault.audit_action(
+        &user,
+        "oidc-login",
+        &format!("amr={}", claims.amr.join("+")),
+    );
+    tracing::info!(target: "access", principal = %user, ip = %ip, "oidc login");
+    redirect_with_cookies(
+        &login.ret,
+        &[
+            oidc::set_cookie(
+                oidc::session_cookie_name(oidc.secure()),
+                &sess.encode(oidc.key()),
+                oidc.settings.session_secs,
+                oidc.secure(),
+            ),
+            oidc::clear_cookie(oidc::login_cookie_name(oidc.secure()), oidc.secure()),
+        ],
+    )
+}
+
+/// `POST /auth/logout`: forget the session. Needs the CSRF header like any state change.
+async fn auth_logout(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let Some(oidc) = &state.oidc else {
+        return json_response(StatusCode::OK, serde_json::json!({"ok": true}));
+    };
+    if let Some(sess) = session_from(req.headers(), oidc) {
+        let given = req
+            .headers()
+            .get("x-rm-csrf")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        use subtle::ConstantTimeEq;
+        if !bool::from(given.as_bytes().ct_eq(sess.csrf.as_bytes())) {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({"error": "CSRF check failed"}),
+            );
+        }
+        state.vault.audit_action(&sess.user, "oidc-logout", "-");
+    }
+    let mut r = json_response(StatusCode::OK, serde_json::json!({"ok": true}));
+    if let Ok(v) = HeaderValue::from_str(&oidc::clear_cookie(
+        oidc::session_cookie_name(oidc.secure()),
+        oidc.secure(),
+    )) {
+        r.headers_mut().append(axum::http::header::SET_COOKIE, v);
+    }
+    r
 }
 
 // --- REST tool door: every tool, same code as MCP ---------------------------------
@@ -692,10 +1045,24 @@ async fn main() -> anyhow::Result<()> {
         router: Arc::new(mcp::RustyMind::build_router()),
     };
 
+    let oidc = cfg.oidc.clone().map(|settings| {
+        if cfg.session_secret.is_none() {
+            tracing::warn!(
+                "SESSION_SECRET is unset: sessions are signed with a key made at start and end when the service restarts"
+            );
+        }
+        tracing::info!("oidc login enabled (issuer {})", settings.issuer);
+        Arc::new(oidc::Oidc::new(settings, cfg.session_secret.clone()))
+    });
     let state = Arc::new(AppState {
         registry,
         hosts: cfg.allowed_hosts.clone(),
         vault,
+        oidc,
+        limiter: Arc::new(oidc::AuthLimiter::new(
+            cfg.auth_fail_limit,
+            cfg.auth_fail_window_secs,
+        )),
         server: server.clone(),
     });
 
@@ -759,6 +1126,16 @@ async fn main() -> anyhow::Result<()> {
         );
         protected = protected.route_service(&format!("{}/{}", cfg.mcp_path, m.name()), svc);
     }
+    let auth_routes = Router::new()
+        .route("/auth/status", get(auth_status))
+        .route("/auth/login", get(auth_login))
+        .route("/auth/callback", get(auth_callback))
+        .route("/auth/logout", post(auth_logout))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_host_gate,
+        ))
+        .with_state(state.clone());
     let protected = protected
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -768,6 +1145,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut app = Router::new()
         .route("/healthz", get(healthz))
+        .merge(auth_routes)
         .merge(protected);
     if cfg.ui_enabled {
         app = app.merge(ui::router());

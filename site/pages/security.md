@@ -44,7 +44,8 @@ Practical consequences:
 
 ## Network exposure
 
-- Every request needs a bearer token; `/healthz` is the only unauthenticated route.
+- Every request needs a bearer token, or on `/v1/*` a session from [OpenID Connect sign-in](oidc.html).
+  `/healthz`, the static web GUI files and the sign-in routes `/auth/*` need none.
 - `ALLOWED_HOSTS` lists the host names the service answers to; other `Host` headers get a 403.
 - `VAULT_HOSTS` additionally restricts the vault (the REST routes and the `vault_*` tools) to a
   subset of those hosts. Serve the knowledge base on a public host if you must, and the vault
@@ -53,8 +54,14 @@ Practical consequences:
   and falls back to `VAULT_HOSTS` when it is empty.
 - Terminate TLS in front of the service. Tokens and secret values travel in request bodies and
   headers, so never expose it over plain HTTP outside localhost.
-- The server does not rate-limit login attempts; put a proxy with limits in front if it is
-  reachable from the internet.
+- Failed authentications (a wrong token, a refused sign-in) are counted per client address.
+  After `AUTH_FAIL_LIMIT` of them within `AUTH_FAIL_WINDOW_SECONDS` the address gets 429 with a
+  `Retry-After` header, even with a valid token. The address is the first `X-Forwarded-For` hop,
+  so the reverse proxy must set that header itself and not pass on one a client sent. A limit at
+  the proxy in addition is still sensible; this one is a second line.
+- A vault that is reachable from the internet is protected by the token (a 64-character random
+  value), the throttle above, TLS, and, for people, an identity provider's sign-in with MFA. See
+  [Sign in with OpenID Connect](oidc.html) for what that adds and what it does not.
 
 ## Modules and administration
 
@@ -87,6 +94,29 @@ Practical consequences:
   wrote itself in an earlier sync.
 - A bundle is code and instructions that your hosts and agents will act on. Whoever can push to the
   repository decides what they receive, so protect the branch like a deployment branch.
+
+## OpenID Connect sign-in
+
+- The flow is the authorization code flow with PKCE (S256), `state` and `nonce`. The ID token is
+  verified for signature (RS256, ES256 or PS256, against the issuer's published keys), issuer,
+  audience, expiry and nonce. Other algorithms, including `none` and HMAC, are refused.
+- A login never creates anyone. The identity must be listed in a registry user's `oidc` field
+  (`sub:<subject>`, or `email:<address>` when the provider marked it verified); otherwise it is
+  refused and audited. The session then acts as that user and has that user's modules, scopes and
+  vault access.
+- The session cookie is signed with `SESSION_SECRET`, HttpOnly, SameSite=Lax and, behind HTTPS,
+  `Secure` with the `__Host-` prefix. A session works on `/v1/*` only, never on the MCP endpoints.
+  A state-changing request must carry the session's CSRF value and, when the browser sends an
+  `Origin`, the origin must be the host that was addressed.
+- Showing a secret, changing who can read one, rotating a token and managing users need a recent
+  authentication (`OIDC_STEPUP_SECONDS`): after that window the GUI sends you back to the provider
+  with `prompt=login`. Token clients are not affected.
+- The server still holds every token (see the trust caveat above), so a session acts through the
+  registry user's token. OpenID Connect changes how a person proves who they are, not how the
+  vault is encrypted.
+- Multi-factor authentication is the provider's job. `OIDC_REQUIRE_AMR` and `OIDC_REQUIRE_ACR` let
+  the server refuse a login whose ID token does not say it used one; they only help when your
+  provider puts those claims in the token.
 
 ## The web GUI
 

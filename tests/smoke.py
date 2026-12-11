@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -137,6 +138,80 @@ def main():
     fake = ThreadingHTTPServer(("0.0.0.0", 0), FakeGit)
     threading.Thread(target=fake.serve_forever, daemon=True).start()
     fake_port = fake.server_address[1]
+
+    # A stand-in OpenID Connect provider: discovery, authorize, token (PKCE + client secret
+    # checked), JWKS. Tokens are RS256, signed with the host's openssl, like a real IdP's.
+    if not shutil.which("openssl"):
+        sys.exit("the OIDC checks need the openssl command line tool")
+    idp_dir = tempfile.mkdtemp(prefix="rm-smoke-idp-")
+    idp_key = os.path.join(idp_dir, "key.pem")
+    sh("openssl", "genrsa", "-out", idp_key, "2048")
+    modulus = sh("openssl", "rsa", "-in", idp_key, "-noout", "-modulus").stdout.strip().split("=")[1]
+    b64u = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode()  # noqa: E731
+    jwk_n = b64u(bytes.fromhex(modulus))
+    idp = {"codes": {}, "identity": {}, "tamper": None}
+
+    def make_jwt(claims):
+        head = b64u(json.dumps({"alg": "RS256", "kid": "k1", "typ": "JWT"}).encode())
+        body = b64u(json.dumps(claims).encode())
+        sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", idp_key], input=f"{head}.{body}".encode(), capture_output=True).stdout
+        return f"{head}.{body}.{b64u(sig)}"
+
+    class FakeIdp(BaseHTTPRequestHandler):
+        issuer = ""
+
+        def _send(self, code, obj=None, headers=None):
+            raw = json.dumps(obj if obj is not None else {}).encode()
+            self.send_response(code)
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):  # noqa: N802
+            u = urllib.parse.urlparse(self.path)
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+            if u.path.endswith("/.well-known/openid-configuration"):
+                return self._send(200, {"issuer": FakeIdp.issuer, "authorization_endpoint": FakeIdp.issuer + "/auth",
+                                        "token_endpoint": FakeIdp.issuer + "/token", "jwks_uri": FakeIdp.issuer + "/certs"})
+            if u.path.endswith("/certs"):
+                return self._send(200, {"keys": [{"kty": "RSA", "kid": "k1", "alg": "RS256", "use": "sig", "n": jwk_n, "e": "AQAB"}]})
+            if u.path.endswith("/auth"):
+                code = "code-" + hashlib.sha256(os.urandom(8)).hexdigest()[:16]
+                idp["codes"][code] = {"challenge": q["code_challenge"], "method": q["code_challenge_method"], "nonce": q["nonce"],
+                                      "client_id": q["client_id"], "redirect_uri": q["redirect_uri"], "prompt": q.get("prompt"), "max_age": q.get("max_age")}
+                state = q["state"] if idp["tamper"] != "state" else "forged"
+                return self._send(302, headers={"Location": f"{q['redirect_uri']}?code={code}&state={state}"})
+            self._send(404)
+
+        def do_POST(self):  # noqa: N802
+            form = {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()).items()}
+            entry = idp["codes"].pop(form.get("code", ""), None)
+            if not self.path.endswith("/token") or not entry or form.get("client_secret") != "idp-secret" or form.get("client_id") != entry["client_id"] \
+                    or form.get("redirect_uri") != entry["redirect_uri"] or b64u(hashlib.sha256(form.get("code_verifier", "").encode()).digest()) != entry["challenge"]:
+                return self._send(400, {"error": "invalid_grant"})
+            now = int(time.time())
+            ident = dict(idp["identity"])
+            claims = {"iss": FakeIdp.issuer, "aud": "rustymind", "sub": ident.get("sub", "nobody"), "iat": now, "exp": now + 300,
+                      "auth_time": now, "nonce": entry["nonce"], "amr": ident.get("amr", ["pwd", "otp"])}
+            if "email" in ident:
+                claims["email"], claims["email_verified"] = ident["email"], ident.get("email_verified", True)
+            if idp["tamper"] == "nonce":
+                claims["nonce"] = "someone-elses"
+            if idp["tamper"] == "aud":
+                claims["aud"] = "another-client"
+            if idp["tamper"] == "expired":
+                claims["exp"] = now - 3600
+            self._send(200, {"id_token": make_jwt(claims), "access_token": "unused", "token_type": "Bearer"})
+
+        def log_message(self, *a):  # silence
+            pass
+
+    idp_server = ThreadingHTTPServer(("0.0.0.0", 0), FakeIdp)
+    threading.Thread(target=idp_server.serve_forever, daemon=True).start()
+    idp_port = idp_server.server_address[1]
+    FakeIdp.issuer = f"http://host.docker.internal:{idp_port}/realms/main"
     name = f"rm-smoke-{os.getpid()}"
     net = name + "-net"
     admin = "admin-" + hashlib.sha256(os.urandom(8)).hexdigest()
@@ -150,8 +225,8 @@ def main():
         os.chmod(os.path.join(work, "data"), 0o777)
         users = os.path.join(work, "users.json")
         json.dump({"users": [
-            {"name": "admin", "token": admin, "admin": True},
-            {"name": "bob", "token": bob},
+            {"name": "admin", "token": admin, "admin": True, "oidc": ["sub:admin-sub"]},
+            {"name": "bob", "token": bob, "oidc": ["email:Bob@Example.com"]},
             {"name": "reader", "token": reader, "modules": ["kb-read"]},
             {"name": "syncer", "token": syncer, "modules": ["dist"], "bundles": ["skills"]},
             {"name": "scribe", "token": scribe, "write_repos": ["acme/kbw"]},
@@ -166,6 +241,10 @@ def main():
                "-e", "DIST_BUNDLES=skills=acme/cfg:skills,rules=acme/cfg:rules,whole=acme/cfg",
                "-e", "DIST_MAX_FILE_BYTES=100000", "-e", "DIST_MAX_BUNDLE_BYTES=1000000",
                "-e", "WRITE_GITEA_TOKEN=writer-token", "-e", "WRITE_REPOS=acme/kbw,acme/kbw2",
+               "-e", f"OIDC_ISSUER={FakeIdp.issuer}", "-e", "OIDC_ALLOW_INSECURE_ISSUER=true", "-e", "OIDC_CLIENT_ID=rustymind",
+               "-e", "OIDC_CLIENT_SECRET=idp-secret", "-e", "OIDC_REDIRECT_URL=http://127.0.0.1/auth/callback",
+               "-e", "OIDC_REQUIRE_AMR=otp,mfa", "-e", "OIDC_STEPUP_SECONDS=4", "-e", "SESSION_SECRET=smoke-session-secret-0123456789",
+               "-e", "AUTH_FAIL_LIMIT=40", "-e", "AUTH_FAIL_WINDOW_SECONDS=300",
                "-e", "GITEA_TOKEN=dummy", "-e", "GIT_REPOS=acme/none", "-e", "EMBED_URL=http://127.0.0.1:1/v1/embeddings",
                "-e", "REDIS_URL=redis://redis:6379/0", "-e", "USERS_FILE=/run/users.json",
                "-e", "VAULT_DB=/data/vault.sqlite3", "-e", "ALLOWED_HOSTS=127.0.0.1,localhost",
@@ -601,6 +680,156 @@ def main():
         base = base_main
         sh("docker", "rm", "-f", name2)
 
+        print("-- OIDC login: sessions, CSRF, step-up, mapping, assurance, throttling")
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):  # the "browser" is driven by hand
+                return None
+
+        opener = urllib.request.build_opener(NoRedirect)
+
+        def raw(method, url, headers=None, data=None):
+            req = urllib.request.Request(url, method=method, headers=headers or {}, data=data)
+            try:
+                with opener.open(req, timeout=30) as resp:
+                    return resp.status, resp.headers, resp.read().decode(errors="replace")
+            except urllib.error.HTTPError as e:
+                return e.code, e.headers, e.read().decode(errors="replace")
+
+        def cookie_of(headers, cname):
+            for c in headers.get_all("Set-Cookie") or []:
+                if c.startswith(cname + "="):
+                    return c
+            return None
+
+        def cookie_val(setcookie):
+            return setcookie.split(";")[0].split("=", 1)[1]
+
+        def browser_login(identity, reauth=False, tamper=None, drop_login_cookie=False):
+            """Walk the authorization code flow like a browser would. Returns (callback status, session Set-Cookie or None, body)."""
+            idp["identity"], idp["tamper"] = identity, tamper
+            st, h, _ = raw("GET", base + "/auth/login?return=/ui/%23vault" + ("&reauth=1" if reauth else ""))
+            assert st == 302, st
+            login_cookie = cookie_of(h, "rm_login")
+            st2, h2, _ = raw("GET", h["Location"].replace("host.docker.internal", "127.0.0.1"))
+            assert st2 == 302, st2
+            query = h2["Location"].split("?", 1)[1]
+            hdrs = {} if drop_login_cookie else {"Cookie": "rm_login=" + cookie_val(login_cookie)}
+            st3, h3, body = raw("GET", base + "/auth/callback?" + query, headers=hdrs)
+            return st3, cookie_of(h3, "rm_session"), body, h
+
+        def with_session(path, setcookie, method="GET", body=None, csrf=None, extra=None):
+            hdrs = {"Cookie": "rm_session=" + cookie_val(setcookie)}
+            if csrf:
+                hdrs["X-RM-CSRF"] = csrf
+            hdrs.update(extra or {})
+            data = None
+            if body is not None:
+                hdrs["Content-Type"] = "application/json"
+                data = json.dumps(body).encode()
+            st, h, text = raw(method, base + path, headers=hdrs, data=data)
+            try:
+                return st, json.loads(text or "{}"), h
+            except ValueError:
+                return st, {"raw": text}, h
+
+        st, h, text = raw("GET", base + "/auth/status")
+        ok(st == 200 and json.loads(text) == {"oidc": True, "session": None}, "/auth/status reports OIDC and no session", text)
+        st, sess_cookie, text, login_headers = browser_login({"sub": "admin-sub", "email": "admin@example.com"})
+        loc = login_headers["Location"]
+        ok("code_challenge_method=S256" in loc and "state=" in loc and "nonce=" in loc and "scope=openid" in loc and "prompt=" not in loc,
+           "the login redirect uses PKCE (S256), state and nonce", loc)
+        lc = cookie_of(login_headers, "rm_login")
+        ok("HttpOnly" in lc and "SameSite=Lax" in lc and "Max-Age=600" in lc, "the login cookie is HttpOnly, SameSite=Lax and short-lived", lc)
+        ok(st == 302 and sess_cookie is not None, "a mapped identity with the required method signs in", (st, text[:200]))
+        ok("HttpOnly" in sess_cookie and "SameSite=Lax" in sess_cookie, "the session cookie is HttpOnly and SameSite=Lax", sess_cookie)
+        ok(cookie_val(sess_cookie).count(".") == 1 and "admin" not in cookie_val(sess_cookie).split(".")[1], "the session cookie is signed", cookie_val(sess_cookie)[:40])
+        st, status_doc, _ = with_session("/auth/status", sess_cookie)
+        csrf = status_doc["session"]["csrf"]
+        ok(status_doc["oidc"] and status_doc["session"]["user"] == "admin" and len(csrf) >= 24, "/auth/status shows the session's user and CSRF value", status_doc)
+        st, me, _ = with_session("/v1/me", sess_cookie)
+        ok(st == 200 and me["name"] == "admin" and me["admin"] is True, "the session acts as the mapped registry user", me)
+        # CSRF and origin
+        st, r, _ = with_session("/v1/tools/kb_scan", sess_cookie, "POST", {"text": "hello"})
+        ok(st == 403 and "CSRF" in json.dumps(r), "a state-changing request without the CSRF header is refused", (st, r))
+        st, r, _ = with_session("/v1/tools/kb_scan", sess_cookie, "POST", {"text": "hello"}, csrf="wrong")
+        ok(st == 403, "a wrong CSRF value is refused")
+        st, r, _ = with_session("/v1/tools/kb_scan", sess_cookie, "POST", {"text": "hello"}, csrf=csrf, extra={"Origin": "https://evil.example.com"})
+        ok(st == 403, "a cross-origin request is refused even with the CSRF value")
+        st, r, _ = with_session("/v1/tools/kb_scan", sess_cookie, "POST", {"text": "hello"}, csrf=csrf, extra={"Origin": base})
+        ok(st == 200, "with the CSRF header and the same origin it works", (st, r))
+        # sessions are for the GUI: REST door only
+        st, hh, text = raw("POST", base + "/mcp", headers={"Cookie": "rm_session=" + cookie_val(sess_cookie), "Content-Type": "application/json",
+                                                           "Accept": "application/json, text/event-stream"}, data=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
+        ok(st == 401, "a session cookie is not accepted on the MCP endpoint")
+        # forged and tampered cookies
+        payload, sig = cookie_val(sess_cookie).split(".")
+        forged_payload = base64.urlsafe_b64encode(base64.urlsafe_b64decode(payload + "==").replace(b"admin", b"bobby")).rstrip(b"=").decode()
+        for label, c in (("tampered payload", f"x={forged_payload}.{sig}"), ("no signature", f"x={payload}"), ("garbage", "x=garbage")):
+            ok(with_session("/v1/me", c)[0] == 401, f"a {label} session cookie is rejected")
+        # step-up: a secret can be shown right after signing in, not minutes later
+        http("POST", "/v1/tools/vault_put", body={"namespace": "admin", "key": "STEP", "value": "stepval"})
+        st, r, _ = with_session("/v1/tools/vault_get", sess_cookie, "POST", {"namespace": "admin", "key": "STEP"}, csrf=csrf)
+        ok(st == 200 and r.get("value") == "stepval", "a fresh session may show a secret", (st, r))
+        st, r, _ = with_session("/v1/tools/vault_list", sess_cookie, "POST", {"namespace": "admin"}, csrf=csrf)
+        ok(st == 200, "listing does not need a recent login")
+        time.sleep(5)
+        st, r, _ = with_session("/v1/tools/vault_get", sess_cookie, "POST", {"namespace": "admin", "key": "STEP"}, csrf=csrf)
+        ok(st == 401 and r.get("reauth") is True and "stepval" not in json.dumps(r), "after the step-up window, showing a secret asks for reauthentication", (st, r))
+        ok(with_session("/v1/tools/admin_user_rotate", sess_cookie, "POST", {"name": "bob"}, csrf=csrf)[0] == 401, "so does rotating a token")
+        ok(with_session("/v1/tools/vault_list", sess_cookie, "POST", {"namespace": "admin"}, csrf=csrf)[0] == 200, "non-risky calls keep working")
+        st, sess2, text, hdrs2 = browser_login({"sub": "admin-sub"}, reauth=True)
+        ok("prompt=login" in hdrs2["Location"] and "max_age=0" in hdrs2["Location"], "reauthentication asks the IdP to prompt (prompt=login, max_age=0)", hdrs2["Location"])
+        csrf2 = with_session("/auth/status", sess2)[1]["session"]["csrf"]
+        st, r, _ = with_session("/v1/tools/vault_get", sess2, "POST", {"namespace": "admin", "key": "STEP"}, csrf=csrf2)
+        ok(st == 200 and r.get("value") == "stepval", "after reauthenticating the secret can be shown again", (st, r))
+        # mapping and refusal
+        st, none_cookie, text, _ = browser_login({"sub": "stranger", "email": "stranger@example.com"})
+        ok(st == 403 and none_cookie is None and "no registry user is mapped" in text, "an identity that maps to no registry user is refused", (st, text[:120]))
+        st, ck, text, _ = browser_login({"sub": "b1", "email": "bob@example.com", "email_verified": True})
+        ok(st == 302 and with_session("/v1/me", ck)[1].get("name") == "bob", "a verified e-mail maps (case-insensitively) to its user")
+        st, ck, text, _ = browser_login({"sub": "b2", "email": "bob@example.com", "email_verified": False})
+        ok(st == 403 and ck is None, "an unverified e-mail never maps")
+        st, ck, text, _ = browser_login({"sub": "admin-sub", "amr": ["pwd"]})
+        ok(st == 403 and ck is None and "amr" in text, "a login without the required method (MFA) is refused", text[:160])
+        for label, tamper in (("a wrong nonce", "nonce"), ("a wrong audience", "aud"), ("an expired token", "expired"), ("a tampered state", "state")):
+            st, ck, text, _ = browser_login({"sub": "admin-sub"}, tamper=tamper)
+            ok(st in (400, 403) and ck is None, f"{label} is refused", (st, text[:120]))
+        idp["tamper"] = None
+        st, ck, text, _ = browser_login({"sub": "admin-sub"}, drop_login_cookie=True)
+        ok(st == 403 and ck is None, "a callback without the login cookie is refused")
+        st, _, text = raw("GET", base + "/auth/callback?code=x&state=y")
+        ok(st == 403, "a callback that did not start here is refused")
+        # logout
+        st, r, hh = with_session("/auth/logout", sess_cookie, "POST", {}, csrf=csrf)
+        ok(st == 200 and "Max-Age=0" in (cookie_of(hh, "rm_session") or ""), "logout clears the cookie")
+        # audit and config
+        st, r = http("POST", "/v1/tools/admin_audit", body={"limit": 500})
+        acts = {x["action"] for x in r.get("rows", [])}
+        ok({"oidc-login", "oidc-denied", "stepup-required"} <= acts, "logins, refusals and step-up demands are in the audit log", sorted(acts))
+        st, r = http("POST", "/v1/tools/admin_config", body={})
+        cv = {v["name"]: v for v in r.get("variables", [])}
+        ok(cv["OIDC_CLIENT_SECRET"]["value"] == "(set)" and cv["SESSION_SECRET"]["value"] == "(set)" and "idp-secret" not in json.dumps(r) and "smoke-session" not in json.dumps(r),
+           "admin_config shows the OIDC settings and never the secrets")
+        # failed-authentication throttling (an address of its own, so the other checks are unaffected)
+        spoof = {"X-Forwarded-For": "203.0.113.77"}
+        codes = []
+        for i in range(42):
+            req = urllib.request.Request(base + "/v1/me", headers={"Authorization": f"Bearer wrong-{i}", **spoof})
+            try:
+                urllib.request.urlopen(req, timeout=10)
+            except urllib.error.HTTPError as e:
+                codes.append(e.code)
+        ok(codes[:40] == [401] * 40 and codes[40:] == [429, 429], "40 wrong tokens from one address are answered 401, then the address is throttled (429)", codes[-4:])
+        req = urllib.request.Request(base + "/v1/me", headers={"Authorization": "Bearer " + admin, **spoof})
+        try:
+            urllib.request.urlopen(req, timeout=10)
+            st, ra = 200, None
+        except urllib.error.HTTPError as e:
+            st, ra = e.code, e.headers.get("Retry-After")
+        ok(st == 429 and ra and int(ra) > 0, "a throttled address is refused even with a valid token, with Retry-After", (st, ra))
+        ok(http("GET", "/v1/me")[0] == 200, "other addresses are not affected")
+
         print("-- token rotation")
         http("POST", "/v1/vault/entry", token=bob, body={"key": "mine", "value": "bobs-secret"})
         script = os.path.join(ROOT, "tools", "ops", "rotate-token.py")
@@ -617,6 +846,9 @@ def main():
         sh("docker", "rm", "-f", name, name + "-redis")
         sh("docker", "network", "rm", net)
         shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(idp_dir, ignore_errors=True)
+        fake.shutdown()
+        idp_server.shutdown()
 
     print("smoke: " + ("ALL PASS" if FAILS == 0 else f"{FAILS} FAILURE(S)"))
     sys.exit(1 if FAILS else 0)

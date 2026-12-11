@@ -37,6 +37,9 @@ pub struct UserEntry {
     /// `dist` bundles this user may sync (see `dist.rs`). Empty = every configured bundle.
     #[serde(default)]
     pub bundles: Vec<String>,
+    /// OIDC identities allowed to sign in as this user: `sub:<subject>` or `email:<address>`.
+    #[serde(default)]
+    pub oidc: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +79,17 @@ impl Principal {
     }
 }
 
+fn principal_of_entry(entry: &UserEntry) -> Principal {
+    Principal {
+        name: entry.name.clone(),
+        admin: entry.admin,
+        collections: entry.collections.clone(),
+        write_repos: entry.write_repos.clone(),
+        modules: modules::parse_list(&entry.modules).unwrap_or_default(),
+        bundles: entry.bundles.clone(),
+    }
+}
+
 /// A registry entry without its token (for listings): the token fingerprint is the
 /// first 8 hex characters of its SHA-256, enough to tell tokens apart, useless to use.
 #[derive(Debug, Clone, Serialize)]
@@ -86,6 +100,7 @@ pub struct UserView {
     pub write_repos: Vec<String>,
     pub modules: Vec<String>,
     pub bundles: Vec<String>,
+    pub oidc: Vec<String>,
     pub token_fp: String,
 }
 
@@ -104,6 +119,8 @@ pub struct UserSpec {
     pub modules: Option<Vec<String>>,
     #[serde(default)]
     pub bundles: Option<Vec<String>>,
+    #[serde(default)]
+    pub oidc: Option<Vec<String>>,
 }
 
 pub fn token_fingerprint(token: &str) -> String {
@@ -235,6 +252,7 @@ impl Registry {
                 write_repos: u.write_repos,
                 modules: u.modules,
                 bundles: u.bundles,
+                oidc: u.oidc,
             })
             .collect()
     }
@@ -280,6 +298,13 @@ impl Registry {
         if let Some(m) = &spec.modules {
             modules::parse_list(m)?;
         }
+        if let Some(o) = &spec.oidc {
+            if let Some(bad) = o.iter().find(|m| !crate::oidc::valid_mapping(m)) {
+                return Err(format!(
+                    "oidc entry {bad:?} must be sub:<subject> or email:<address>"
+                ));
+            }
+        }
         self.entries().await; // make sure the state is current
         let mut state = self.state.lock().await;
         let mut users = state.1.clone();
@@ -304,6 +329,9 @@ impl Registry {
                 if let Some(b) = spec.bundles {
                     u.bundles = b;
                 }
+                if let Some(o) = spec.oidc {
+                    u.oidc = o;
+                }
             }
             None => {
                 created = true;
@@ -317,6 +345,7 @@ impl Registry {
                     admin: spec.admin.unwrap_or(false),
                     modules: spec.modules.unwrap_or_default(),
                     bundles: spec.bundles.unwrap_or_default(),
+                    oidc: spec.oidc.unwrap_or_default(),
                 });
             }
         }
@@ -368,17 +397,24 @@ impl Registry {
         for entry in self.entries().await {
             let matched = bool::from(entry.token.as_bytes().ct_eq(presented_bytes));
             if matched {
-                return Some(Principal {
-                    name: entry.name.clone(),
-                    admin: entry.admin,
-                    collections: entry.collections.clone(),
-                    write_repos: entry.write_repos.clone(),
-                    modules: modules::parse_list(&entry.modules).unwrap_or_default(),
-                    bundles: entry.bundles.clone(),
-                });
+                return Some(principal_of_entry(&entry));
             }
         }
         None
+    }
+
+    /// The principal of a registry user by name: what an OIDC session acts as.
+    pub async fn resolve_name(&self, name: &str) -> Option<Principal> {
+        self.entries()
+            .await
+            .iter()
+            .find(|u| u.name == name)
+            .map(principal_of_entry)
+    }
+
+    /// A copy of the registry entries (for OIDC identity mapping).
+    pub async fn snapshot(&self) -> Vec<UserEntry> {
+        self.entries().await
     }
 
     /// The raw token of a user by name - needed only for vault grants (wrapping the

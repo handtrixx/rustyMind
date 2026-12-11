@@ -28,6 +28,15 @@ It falls back to `VAULT_HOSTS` when empty, so the line above already protects bo
 at `/ui` is served on every allowed host, but the calls it makes follow these rules, so on the
 public name it shows the knowledge base and nothing else.
 
+## Reaching the vault from anywhere
+
+A private route (`VAULT_HOSTS`, `ADMIN_HOSTS`) is one option, not a requirement. To serve the vault
+and the web GUI on a public name, combine these: TLS at the reverse proxy; [OpenID Connect
+sign-in](oidc.html) with multi-factor authentication at your identity provider for people; tokens for
+machines; the failed-authentication throttle (`AUTH_FAIL_LIMIT`); a proxy that sets
+`X-Forwarded-For` itself; a `SESSION_SECRET` so sessions survive a restart; and `OIDC_STEPUP_SECONDS`
+so a stolen session cannot show secrets for long. Keep `ADMIN_HOSTS` on a private name if you can.
+
 ## Choosing what an instance serves
 
 `MODULES` limits the instance to some [modules](modules.html), for example `MODULES=kb-read` for a

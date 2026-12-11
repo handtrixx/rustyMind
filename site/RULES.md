@@ -84,7 +84,7 @@ has to name what it protects:
   the `MODULES` table and its `/mcp/<module>` endpoint appear on the modules page and in the
   tool reference; every REST route in `src/main.rs` is named somewhere on the site; every page of
   the web interface (the `PAGES` table in `src/ui/app.js`) is described on the GUI page; the
-  pages for modules, connecting clients, CI use, users and the GUI exist; the variables that
+  pages for modules, connecting clients, CI use, users, the GUI and OpenID Connect sign-in exist; the variables that
   select features (`MODULES`, `ADMIN_HOSTS`, `UI_ENABLED`) are explained. Every `rmctl` and
   `rmvault` command is covered by C2.
 - **C7 One term per thing.** namespace, entry, version, token, user registry, knowledge

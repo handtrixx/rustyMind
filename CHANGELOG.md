@@ -18,7 +18,17 @@ All notable changes to rustyMind are listed here, newest first. Versions follow 
   the write tools take an optional `repo`, and the user's `write_repos` is checked per repository.
 - Knowledge-base write point: every commit ends with a `Written-by: <user>` trailer, because the git
   author is the shared writer account.
-- Web GUI: a Files page and a bundles field on the Users page.
+- OpenID Connect sign-in for the web GUI (`OIDC_ISSUER` and friends): authorization code flow with
+  PKCE, `state` and `nonce`, ID token verification (RS256, ES256, PS256), and no auto-provisioning: an
+  identity must be listed in a user's `oidc` field (`sub:` or verified `email:`). Signed HttpOnly
+  session cookies (`SESSION_SECRET`), CSRF header and origin check, sessions valid on `/v1/*` only, and
+  step-up: showing a secret, changing access or managing users needs a recent authentication
+  (`OIDC_STEPUP_SECONDS`). Optional `OIDC_REQUIRE_AMR` / `OIDC_REQUIRE_ACR`. `rmctl users set --oidc`.
+- Throttle for failed authentication per client address (`AUTH_FAIL_LIMIT`,
+  `AUTH_FAIL_WINDOW_SECONDS`): 429 with `Retry-After`. New audit actions `oidc-login`, `oidc-denied`,
+  `oidc-logout`, `stepup-required`.
+- Web GUI: a Files page, a bundles field and an OIDC identities field on the Users page, and the
+  sign-in button.
 - Documentation: a page for syncing files to hosts; modules, users, security and GUI pages updated.
 
 ## 0.5.0

@@ -28,7 +28,7 @@
 //!   archive <id> --superseded-by X [--repo R]
 //!   scan [--body T | --body-file F | stdin]
 //!   cleanup | grep <pattern> [--collection C] [-i] [--max N] [--include-archived]
-//!   users | users set <name> [--admin|--no-admin] [--collections a,b] [--write-repos a,b] [--modules m,n] [--bundles b,c]
+//!   users | users set <name> [--admin|--no-admin] [--collections a,b] [--write-repos a,b] [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y]
 //!   users rotate <name> | users delete <name>
 //!   audit [--limit N] [--user U] [--action A] | config
 //!   vault history <ns> <key> | vault restore <ns> <key> <version> | vault rewrap stage|commit|abort <user>
@@ -67,7 +67,7 @@ files:  bundles [<bundle>] | sync <bundle> --to DIR [--dry-run] [--delete]
 more:   me | modules | tools [--module M] | grep <pattern> [-i] [--collection C] [--max N]
         call <tool> [--json OBJ | --arg key=value ...] [--module M]  (any tool)
         users | users set <name> [--admin|--no-admin] [--collections a,b] [--write-repos a,b]
-        [--modules m,n] [--bundles b,c] | users rotate <name> | users delete <name> | audit [--limit N]
+        [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y] | users rotate <name> | users delete <name> | audit [--limit N]
         [--user U] [--action A] | config | vault history <ns> <key> | vault restore <ns>
         <key> <version> | vault rewrap stage|commit|abort <user>
 
@@ -599,14 +599,15 @@ async fn run(
                             }
                         };
                         println!(
-                            "{:<20} {:<6} fp={}  modules={}  read={}  write={}  bundles={}",
+                            "{:<20} {:<6} fp={}  modules={}  read={}  write={}  bundles={}  oidc={}",
                             u["name"].as_str().unwrap_or(""),
                             if u["admin"] == true { "admin" } else { "-" },
                             u["token_fp"].as_str().unwrap_or(""),
                             list("modules", "all"),
                             list("collections", "all"),
                             list("write_repos", "none"),
-                            list("bundles", "all")
+                            list("bundles", "all"),
+                            list("oidc", "-")
                         );
                     }
                     Ok(())
@@ -626,6 +627,7 @@ async fn run(
                         ("--write-repos", "write_repos"),
                         ("--modules", "modules"),
                         ("--bundles", "bundles"),
+                        ("--oidc", "oidc"),
                     ] {
                         if let Some(v) = extract(&mut args, flag) {
                             body[key] = json!(v

@@ -55,6 +55,51 @@ fn env_f32(key: &str, default: f32) -> f32 {
     env_str(key, "").parse().unwrap_or(default)
 }
 
+/// The OIDC settings, or None when `OIDC_ISSUER` is unset. Half a configuration is an error.
+fn oidc_from_env() -> anyhow::Result<Option<crate::oidc::OidcSettings>> {
+    let issuer = env_str("OIDC_ISSUER", "");
+    if issuer.is_empty() {
+        return Ok(None);
+    }
+    let client_id = env_str("OIDC_CLIENT_ID", "");
+    let redirect_url = env_str("OIDC_REDIRECT_URL", "");
+    if client_id.is_empty() || redirect_url.is_empty() {
+        anyhow::bail!("OIDC_ISSUER is set: OIDC_CLIENT_ID and OIDC_REDIRECT_URL are required too");
+    }
+    let allow_insecure_issuer = env_bool("OIDC_ALLOW_INSECURE_ISSUER", false);
+    if !(issuer.starts_with("https://")
+        || issuer.starts_with("http://localhost")
+        || issuer.starts_with("http://127.0.0.1")
+        || allow_insecure_issuer)
+    {
+        anyhow::bail!(
+            "OIDC_ISSUER must be https (set OIDC_ALLOW_INSECURE_ISSUER=true only for a test IdP)"
+        );
+    }
+    let secret = env_str("OIDC_CLIENT_SECRET", "");
+    let mut scopes = env_list("OIDC_SCOPES", "openid,email");
+    if !scopes.iter().any(|s| s == "openid") {
+        scopes.insert(0, "openid".to_string());
+    }
+    Ok(Some(crate::oidc::OidcSettings {
+        issuer: issuer.trim_end_matches('/').to_string(),
+        client_id,
+        client_secret: if secret.is_empty() {
+            None
+        } else {
+            Some(secret)
+        },
+        redirect_url,
+        scopes,
+        require_amr: env_list("OIDC_REQUIRE_AMR", ""),
+        require_acr: env_list("OIDC_REQUIRE_ACR", ""),
+        session_secs: env_u64("OIDC_SESSION_SECONDS", 8 * 3600),
+        idle_secs: env_u64("OIDC_IDLE_SECONDS", 1800),
+        stepup_secs: env_u64("OIDC_STEPUP_SECONDS", 600),
+        allow_insecure_issuer,
+    }))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     // --- Git source (Gitea) ---
@@ -100,6 +145,13 @@ pub struct Config {
     /// the same hosts as the vault (`VAULT_HOSTS`), and when that is empty too, every
     /// allowed host.
     pub admin_hosts: Vec<String>,
+    /// OpenID Connect login for the web GUI (`OIDC_ISSUER` switches it on).
+    pub oidc: Option<crate::oidc::OidcSettings>,
+    /// Key that signs session cookies (`SESSION_SECRET`); random per start when unset.
+    pub session_secret: Option<String>,
+    /// Failed authentications per client address before it is blocked for the window.
+    pub auth_fail_limit: usize,
+    pub auth_fail_window_secs: u64,
     /// File bundles the `dist` module serves (`name=owner/repo[:path]`).
     pub dist_bundles: Vec<crate::dist::Bundle>,
     /// Largest single file, and largest bundle, the `dist` module serves.
@@ -210,6 +262,17 @@ impl Config {
             vault_hosts: env_list("VAULT_HOSTS", ""),
             admin_hosts: env_list("ADMIN_HOSTS", ""),
             ui_enabled: env_bool("UI_ENABLED", true),
+            oidc: oidc_from_env()?,
+            session_secret: {
+                let v = env_str("SESSION_SECRET", "");
+                if v.is_empty() {
+                    None
+                } else {
+                    Some(v)
+                }
+            },
+            auth_fail_limit: env_usize("AUTH_FAIL_LIMIT", 20),
+            auth_fail_window_secs: env_u64("AUTH_FAIL_WINDOW_SECONDS", 300),
             dist_bundles: crate::dist::parse_bundles(&env_list("DIST_BUNDLES", ""))
                 .map_err(|e| anyhow::anyhow!("DIST_BUNDLES: {e}"))?,
             dist_max_file_bytes: env_u64("DIST_MAX_FILE_BYTES", 2 * 1024 * 1024),
@@ -378,6 +441,88 @@ impl Config {
             ),
             plain("ADMIN_HOSTS", list(&self.admin_hosts)),
             plain("UI_ENABLED", self.ui_enabled.to_string()),
+            plain(
+                "OIDC_ISSUER",
+                self.oidc
+                    .as_ref()
+                    .map(|o| o.issuer.clone())
+                    .unwrap_or_default(),
+            ),
+            plain(
+                "OIDC_CLIENT_ID",
+                self.oidc
+                    .as_ref()
+                    .map(|o| o.client_id.clone())
+                    .unwrap_or_default(),
+            ),
+            secret(
+                "OIDC_CLIENT_SECRET",
+                self.oidc
+                    .as_ref()
+                    .is_some_and(|o| o.client_secret.is_some()),
+            ),
+            plain(
+                "OIDC_REDIRECT_URL",
+                self.oidc
+                    .as_ref()
+                    .map(|o| o.redirect_url.clone())
+                    .unwrap_or_default(),
+            ),
+            plain(
+                "OIDC_SCOPES",
+                self.oidc
+                    .as_ref()
+                    .map(|o| o.scopes.join(","))
+                    .unwrap_or_default(),
+            ),
+            plain(
+                "OIDC_REQUIRE_AMR",
+                self.oidc
+                    .as_ref()
+                    .map(|o| o.require_amr.join(","))
+                    .unwrap_or_default(),
+            ),
+            plain(
+                "OIDC_REQUIRE_ACR",
+                self.oidc
+                    .as_ref()
+                    .map(|o| o.require_acr.join(","))
+                    .unwrap_or_default(),
+            ),
+            plain(
+                "OIDC_SESSION_SECONDS",
+                self.oidc
+                    .as_ref()
+                    .map(|o| o.session_secs.to_string())
+                    .unwrap_or_default(),
+            ),
+            plain(
+                "OIDC_IDLE_SECONDS",
+                self.oidc
+                    .as_ref()
+                    .map(|o| o.idle_secs.to_string())
+                    .unwrap_or_default(),
+            ),
+            plain(
+                "OIDC_STEPUP_SECONDS",
+                self.oidc
+                    .as_ref()
+                    .map(|o| o.stepup_secs.to_string())
+                    .unwrap_or_default(),
+            ),
+            plain(
+                "OIDC_ALLOW_INSECURE_ISSUER",
+                self.oidc
+                    .as_ref()
+                    .map(|o| o.allow_insecure_issuer.to_string())
+                    .unwrap_or_default(),
+            ),
+            secret("SESSION_SECRET", self.session_secret.is_some()),
+            plain("AUTH_FAIL_LIMIT", self.auth_fail_limit.to_string()),
+            plain(
+                "AUTH_FAIL_WINDOW_SECONDS",
+                self.auth_fail_window_secs.to_string(),
+            ),
             plain(
                 "DIST_BUNDLES",
                 self.dist_bundles

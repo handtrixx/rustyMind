@@ -16,6 +16,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 flate2 = "1"
 hex = "0.4"
 hkdf = "0.12"
+hmac = "0.12"
+jsonwebtoken = "9"
 rand = "0.8"
 redis = { version = "0.32", features = ["tokio-comp", "aio"] }
 regex = "1"
@@ -30,7 +32,11 @@ subtle = "2"
 tar = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
 tracing = "0.1"
+url = "2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+ring = "0.17"
 
 [[bin]]
 name = "rustymind"

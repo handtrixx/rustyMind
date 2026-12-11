@@ -57,6 +57,9 @@ button { cursor: pointer; background: var(--paper-2); border: 1px solid var(--li
 button:hover { border-color: var(--link); }
 button.primary { background: var(--ink); color: var(--paper); border-color: var(--ink); font-weight: 600; }
 button.primary:hover { background: var(--link); border-color: var(--link); }
+a.button { display: inline-block; text-decoration: none; background: var(--paper-2); border: 1px solid var(--line); border-radius: 4px; padding: .42rem .85rem; color: var(--ink); }
+a.button.primary { background: var(--ink); color: var(--paper); border-color: var(--ink); font-weight: 600; }
+a.button.primary:hover { background: var(--link); border-color: var(--link); }
 button.danger { color: var(--bad); }
 button.link { background: none; border: 0; padding: 0; color: var(--link); text-decoration: underline; }
 button[disabled] { opacity: .5; cursor: not-allowed; }

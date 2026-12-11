@@ -34,6 +34,9 @@ pub struct UserSetParams {
     /// File bundles of the dist module the user may sync. Empty list = all configured bundles.
     #[serde(default)]
     pub bundles: Option<Vec<String>>,
+    /// OIDC identities that may sign in as this user: `sub:<subject>` or `email:<address>`.
+    #[serde(default)]
+    pub oidc: Option<Vec<String>>,
 }
 
 #[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -122,6 +125,7 @@ impl RustyMind {
             write_repos: p.write_repos,
             modules: p.modules,
             bundles: p.bundles,
+            oidc: p.oidc,
         };
         match self.registry.set_user(spec).await {
             Ok(Some(token)) => {

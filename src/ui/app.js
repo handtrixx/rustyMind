@@ -9,7 +9,8 @@
 "use strict";
 
 const TOKEN_KEY = "rustymind.token";
-const state = { token: null, modules: [], me: null, route: "dashboard" };
+const state = { token: null, session: null, oidc: false, modules: [], me: null, route: "dashboard" };
+const signedInNow = () => !!(state.token || state.session);
 
 // ---------------------------------------------------------------- DOM helpers
 
@@ -70,13 +71,25 @@ function download(name, bytes, type) {
 class ApiError extends Error { constructor(status, message, body) { super(message); this.status = status; this.body = body; } }
 
 async function api(path, body, method) {
-  const opts = { method: method || (body === undefined ? "GET" : "POST"), headers: { Authorization: "Bearer " + state.token } };
+  const verb = method || (body === undefined ? "GET" : "POST");
+  const opts = { method: verb, headers: {} };
+  if (state.token) opts.headers.Authorization = "Bearer " + state.token;
+  else if (state.session && verb !== "GET") opts.headers["X-RM-CSRF"] = state.session.csrf;
   if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
   let res;
   try { res = await fetch(path, opts); }
   catch (e) { throw new ApiError(0, "Cannot reach the server: " + e.message); }
   const text = await res.text();
   let data; try { data = text ? JSON.parse(text) : {}; } catch { data = { text }; }
+  if (res.status === 401 && data.reauth && state.session) {
+    // A risky action after the step-up window: authenticate again at the identity provider.
+    location.href = "/auth/login?reauth=1&return=" + encodeURIComponent("/ui/" + (location.hash || ""));
+    throw new ApiError(401, "Please sign in again to do this; redirecting to your identity provider.");
+  }
+  if (res.status === 401 && state.session) {
+    state.session = null; state.signedIn = false; state.modules = []; render();
+    throw new ApiError(401, "Your session ended. Sign in again.");
+  }
   if (res.status === 401) {
     // During sign-in the form reports the failure itself; a 401 later means the token
     // stopped working (rotated or removed), so return to the sign-in page.
@@ -135,11 +148,14 @@ function shell(content) {
     h("main", { id: "main" }, content));
 }
 
-function signOut() { sessionStorage.removeItem(TOKEN_KEY); state.token = null; state.signedIn = false; state.modules = []; render(); }
+async function signOut() {
+  if (state.session) { try { await api("/auth/logout", {}); } catch { /* the session is gone either way */ } }
+  sessionStorage.removeItem(TOKEN_KEY); state.token = null; state.session = null; state.signedIn = false; state.modules = []; render();
+}
 
 async function render() {
   const app = clear($("#app"));
-  if (!state.token) { app.append(loginView()); return; }
+  if (!signedInNow()) { app.append(loginView()); return; }
   state.route = routeFromHash();
   const holder = h("div", {}, h("p", { class: "muted", text: "Loading..." }));
   clear(app).append(shell(holder));
@@ -171,10 +187,13 @@ function loginView() {
     } catch (e) { state.token = null; clear(err).append(h("p", { class: "notice error", text: e.message })); }
   } } },
     h("h1", { text: "rustyMind" }),
-    h("p", { class: "sub" }, "Sign in with an API token from the users registry. It stays in this browser tab only and is sent as a bearer header."),
+    state.oidc
+      ? h("p", { class: "sub" }, "Sign in with your identity provider. An API token also works.")
+      : h("p", { class: "sub" }, "Sign in with an API token from the users registry. It stays in this browser tab only and is sent as a bearer header."),
+    state.oidc ? h("p", {}, h("a", { class: "button primary", id: "oidc-login", href: "/auth/login?return=" + encodeURIComponent("/ui/") }, "Sign in with your identity provider")) : null,
     err,
     h("div", { class: "field" }, h("label", { for: "tok" }, "API token"), input),
-    h("button", { class: "primary", type: "submit" }, "Sign in"));
+    h("button", { class: state.oidc ? "" : "primary", type: "submit" }, "Sign in with a token"));
   setTimeout(() => input.focus(), 0);
   return form;
 }
@@ -504,13 +523,14 @@ async function usersView() {
   };
   out.append(secret, h("div", { class: "row" }, h("button", { class: "primary", on: { click: () => userDialog(null) } }, "New user")),
     h("div", { class: "tablewrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, ["Name", "Admin", "Modules", "Read scope", "Write scope", "Bundles", "Token", ""].map((c) => h("th", { scope: "col" }, c)))),
+      h("thead", {}, h("tr", {}, ["Name", "Admin", "Modules", "Read scope", "Write scope", "Bundles", "Sign-in", "Token", ""].map((c) => h("th", { scope: "col" }, c)))),
       h("tbody", {}, r.users.map((u) => h("tr", {},
         h("td", {}, h("strong", { text: u.name })), h("td", {}, u.admin ? h("span", { class: "chip ok" }, "admin") : "-"),
         h("td", {}, u.modules.length ? u.modules.map((m) => h("span", { class: "chip", text: m })) : h("span", { class: "muted small" }, "all")),
         h("td", { class: "small", text: u.collections.length ? u.collections.join(", ") : "all repositories" }),
         h("td", { class: "small", text: u.write_repos.length ? u.write_repos.join(", ") : "none" }),
         h("td", { class: "small", text: u.bundles.length ? u.bundles.join(", ") : "all" }),
+        h("td", { class: "small", text: u.oidc.length ? u.oidc.join(", ") : "token only" }),
         h("td", {}, h("code", { text: u.token_fp })),
         h("td", { class: "actions" }, h("button", { on: { click: () => userDialog(u) } }, "Edit"), " ",
           h("button", { on: { click: () => rotate(u.name) } }, "Rotate token"), " ",
@@ -536,6 +556,7 @@ async function usersView() {
       cols: h("input", { type: "text", id: "uc", value: u ? u.collections.join(", ") : "", placeholder: "empty = all repositories" }),
       writes: h("input", { type: "text", id: "uw", value: u ? u.write_repos.join(", ") : "", placeholder: "empty = none" }),
       bundles: h("input", { type: "text", id: "ub", value: u ? u.bundles.join(", ") : "", placeholder: "empty = every bundle" }),
+      oidc: h("input", { type: "text", id: "uo", value: u ? u.oidc.join(", ") : "", placeholder: "sub:<subject>, email:<address>" }),
     };
     const mods = state.modules.map((m) => ({ m, box: h("input", { type: "checkbox", id: "um-" + m.name, checked: u ? u.modules.includes(m.name) : false }) }));
     const split = (s) => s.split(",").map((x) => x.trim()).filter(Boolean);
@@ -545,11 +566,12 @@ async function usersView() {
       h("div", { class: "field" }, h("label", { for: "uc" }, "Read scope (repositories)"), f.cols),
       h("div", { class: "field" }, h("label", { for: "uw" }, "Write scope (repositories)"), f.writes),
       h("div", { class: "field" }, h("label", { for: "ub" }, "File bundles (dist module)"), f.bundles),
+      h("div", { class: "field" }, h("label", { for: "uo" }, "OIDC identities that may sign in as this user"), f.oidc),
       h("fieldset", {}, h("legend", { text: "Modules" }), h("p", { class: "small muted" }, "Tick the modules this user may use. Nothing ticked means every enabled module."),
         ...mods.map(({ m, box }) => h("div", { class: "field" }, h("label", { class: "check", for: "um-" + m.name }, box, h("span", {}, h("code", { text: m.name }), " " + m.description))))),
       h("div", { class: "row" },
         h("button", { class: "primary", on: { click: async () => {
-          const body = { name: f.name.value.trim(), admin: f.admin.checked, collections: split(f.cols.value), write_repos: split(f.writes.value), bundles: split(f.bundles.value), modules: mods.filter((x) => x.box.checked).map((x) => x.m.name) };
+          const body = { name: f.name.value.trim(), admin: f.admin.checked, collections: split(f.cols.value), write_repos: split(f.writes.value), bundles: split(f.bundles.value), oidc: split(f.oidc.value), modules: mods.filter((x) => x.box.checked).map((x) => x.m.name) };
           const x = await run("Save", () => tool("admin_user_set", body));
           if (x) {
             dlg.close();
@@ -664,10 +686,19 @@ const VIEWS = { dashboard: dashboardView, kb: kbView, vault: vaultView, files: f
 
 // ---------------------------------------------------------------- start
 
-window.addEventListener("hashchange", () => { if (state.token) render(); });
+window.addEventListener("hashchange", () => { if (signedInNow()) render(); });
 (async function start() {
+  try {
+    const st = await (await fetch("/auth/status")).json();
+    state.oidc = !!st.oidc;
+    if (st.session) {
+      state.session = st.session;
+      try { const r = await api("/v1/modules"); state.modules = r.modules; state.signedIn = true; await loadMe(); }
+      catch { state.session = null; state.signedIn = false; }
+    }
+  } catch { /* no OIDC endpoint: token sign-in only */ }
   const saved = sessionStorage.getItem(TOKEN_KEY);
-  if (saved) {
+  if (saved && !state.session) {
     state.token = saved;
     try { const r = await api("/v1/modules"); state.modules = r.modules; state.signedIn = true; await loadMe(); }
     catch { state.token = null; state.signedIn = false; sessionStorage.removeItem(TOKEN_KEY); }

@@ -16,10 +16,17 @@ Open `https://kb.example.com/ui` (or `http://127.0.0.1:8000/ui/` on the host its
 
 ## Sign in
 
-Paste a token from the [user registry](users.html). There is no password and no session on the
-server: the token is kept in the browser tab only (session storage, gone when the tab closes)
-and is sent as an `Authorization` header with each call. Sign out clears it. A wrong token
-shows the reason and does not clear what you typed.
+There are two ways in. When the server has [OpenID Connect sign-in](oidc.html) configured, the page
+offers **Sign in with your identity provider**; you authenticate there (with whatever it requires,
+such as a second factor) and come back signed in as the registry user your identity is mapped to.
+The session is a cookie that the page cannot read, and it ends after the configured lifetime or
+idle time. Showing a secret, rotating a token or managing users after a while sends you to the
+provider again.
+
+The other way is to paste a token from the [user registry](users.html). The token is kept in the
+browser tab only (session storage, gone when the tab closes) and is sent as an `Authorization`
+header with each call. Sign out clears it. A wrong token shows the reason and does not clear what
+you typed.
 
 The pages that appear depend on you. The sidebar lists only the sections your user may use, and
 a section whose module is off on the server is not shown at all.
@@ -51,7 +58,8 @@ command line. It also offers "Copy as curl", which gives the equivalent REST req
 - A strict Content-Security-Policy allows only the service's own scripts and styles, forbids
   framing and external connections, and the code builds the page without inserting markup from
   data, so a value cannot inject script.
-- The token never goes into a URL, a cookie or local storage.
+- A pasted token never goes into a URL, a cookie or local storage. An OpenID Connect session lives in a
+  signed HttpOnly cookie that scripts cannot read.
 - A vault value is displayed only after you press Show, and is wiped when the box closes, which it does by itself after 30 seconds.
 - Put the GUI on the same hosts as the rest of the service. To keep the vault and the user
   management off a public route, set `VAULT_HOSTS` and `ADMIN_HOSTS`; the GUI's calls are
