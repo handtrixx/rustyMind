@@ -6,7 +6,7 @@
 #   json.dump({"users": [{"name": "admin", "token": secrets.token_hex(32), "admin": True}]},
 #             open("users.json", "w"))
 #   PY
-#   chmod 600 users.json && mkdir -p data && sudo chown 1000:1000 data
+#   chmod 600 users.json && mkdir -p data      # the data directory is handed to PUID:PGID on start
 #   docker compose up -d --build
 #   curl -s http://127.0.0.1:8000/healthz       # -> ok
 #
@@ -32,7 +32,11 @@ services:
       USERS_FILE: /run/users.json
       VAULT_DB: /data/vault.sqlite3
       ALLOWED_HOSTS: localhost,127.0.0.1
-    user: "1000:1000"
+      # who the service runs as and owns ./data as, and the time zone; set them in .env (see .env.example).
+      # users.json (mode 600) must belong to PUID, or be readable by it.
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-UTC}
     volumes:
       - ./users.json:/run/users.json:ro
       - ./data:/data

@@ -17,6 +17,30 @@ fn env_str(key: &str, default: &str) -> String {
     }
 }
 
+/// What the process is running as: user and group ids (from `/proc`), the time zone in force and the
+/// resulting UTC offset. Set by the container entrypoint (`PUID`, `PGID`, `TZ`), shown in the admin
+/// configuration and logged at start, so a wrong mapping or time zone is visible, not silent.
+pub fn runtime_info() -> serde_json::Value {
+    let ids = |field: &str| -> Option<u32> {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()?
+            .lines()
+            .find(|l| l.starts_with(field))?
+            .split_whitespace()
+            .nth(2)? // the effective id
+            .parse()
+            .ok()
+    };
+    let now = chrono::Local::now();
+    serde_json::json!({
+        "uid": ids("Uid:"),
+        "gid": ids("Gid:"),
+        "tz": std::env::var("TZ").unwrap_or_default(),
+        "utc_offset": now.offset().to_string(),
+        "local_time": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    })
+}
+
 /// Does a `Host` header value match one of `allowed` ("host" or "host:port" entries,
 /// case-insensitive; a port-less entry matches any port)?
 pub fn host_matches(host_header: &str, allowed: &[String]) -> bool {
@@ -713,6 +737,18 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn runtime_info_names_the_ids_and_the_offset() {
+        let r = runtime_info();
+        assert!(r["uid"].is_number() && r["gid"].is_number(), "{r}");
+        let off = r["utc_offset"].as_str().unwrap();
+        assert!(
+            off == "+00:00" || off.starts_with('+') || off.starts_with('-'),
+            "{off}"
+        );
+        assert!(r["local_time"].as_str().unwrap().contains('T'));
+    }
+
     use super::*;
 
     #[test]

@@ -3,6 +3,16 @@
 All notable changes to rustyMind are listed here, newest first. Versions follow Cargo
 (`0.x`: the interface may still change between minor versions).
 
+## 0.9.0
+
+- Container identity and clock: set the numeric user and group (`PUID`, `PGID`, default 1000:1000),
+  the file mode of new files (`UMASK`, default 022) and the time zone (`TZ`, an IANA name, default UTC;
+  the image now ships tzdata). The entrypoint starts as root only to give the data directory to
+  `PUID:PGID` (`CHOWN_DATA=false` to skip), then runs the service as that user. It refuses `PUID=0`, an
+  unknown time zone and a malformed `UMASK` at start. A container started with `user:` / `--user` runs as
+  that user as before. `admin_config` shows `runtime` (user id, group id, time zone, UTC offset) and the
+  log says it at start.
+
 ## 0.8.1
 
 - The tool list of an operator (or of an admin token while `ADMIN_REQUIRE_SESSION` is on) now includes the

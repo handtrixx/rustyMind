@@ -41,7 +41,7 @@ python3 - <<'PY'
 import json, secrets
 json.dump({"users": [{"name": "admin", "token": secrets.token_hex(32), "admin": True}]}, open("users.json", "w"))
 PY
-chmod 600 users.json && mkdir -p data && sudo chown 1000:1000 data
+chmod 600 users.json && mkdir -p data          # PUID/PGID/TZ in .env if you are not uid 1000 (see Operations)
 docker compose up -d --build
 curl -s http://127.0.0.1:8000/healthz        # ok
 ```

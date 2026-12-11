@@ -1061,6 +1061,78 @@ def main():
         time.sleep(8)
         ok(http_h("POST", "/v1/tools/admin_users", body={})[0] == 200, "removing the key from the settings file by hand restores token access (break-glass)")
 
+        print("-- container identity: PUID, PGID, UMASK and TZ")
+        ident_env = ["-e", f"GITEA_URL=http://host.docker.internal:{fake_port}", "-e", "GITEA_TOKEN=dummy", "-e", "GIT_REPOS=acme/none",
+                     "-e", "EMBED_URL=http://127.0.0.1:1/v1/embeddings", "-e", "REDIS_URL=redis://redis:6379/0", "-e", "USERS_FILE=/run/users.json",
+                     "-e", "VAULT_DB=/data/vault.sqlite3", "-e", "ALLOWED_HOSTS=127.0.0.1,localhost", "-e", "POLL_SECONDS=3600"]
+
+        def variant(vname, env, data_dir, extra=()):
+            sh("docker", "rm", "-f", vname)
+            return sh("docker", "run", "-d", "--name", vname, "--network", net, "-p", "127.0.0.1::8000", "--add-host", "host.docker.internal:host-gateway",
+                      *ident_env, *env, *extra, "-v", f"{users}:/run/users.json", "-v", f"{data_dir}:/data", image)
+
+        def variant_base(vname):
+            port_ = sh("docker", "port", vname, "8000/tcp").stdout.strip().split(":")[-1]
+            return f"http://127.0.0.1:{port_}"
+
+        def variant_call(vbase, tool_name, body):
+            req = urllib.request.Request(vbase + "/v1/tools/" + tool_name, data=json.dumps(body).encode(), method="POST",
+                                         headers={"Authorization": "Bearer " + admin, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as resp_:
+                return json.loads(resp_.read())
+
+        def variant_up(vbase):
+            for _ in range(60):
+                try:
+                    if urllib.request.urlopen(vbase + "/healthz", timeout=2).status == 200:
+                        return True
+                except Exception:  # noqa: BLE001
+                    time.sleep(1)
+            return False
+
+        ident_dir = os.path.join(work, "ident-data")
+        os.makedirs(ident_dir)
+        os.chmod(ident_dir, 0o777)
+        with open(os.path.join(ident_dir, "preexisting.txt"), "w") as f:
+            f.write("x")
+        r = variant(name + "-ident", ["-e", "PUID=1234", "-e", "PGID=2345", "-e", "UMASK=027", "-e", "TZ=Asia/Tokyo"], ident_dir)
+        ok(r.returncode == 0, "a container started as root with PUID/PGID starts", r.stderr)
+        vb = variant_base(name + "-ident")
+        ok(variant_up(vb), "...and serves")
+        cfgd = variant_call(vb, "admin_config", {})
+        rt = cfgd.get("runtime", {})
+        ok(rt.get("uid") == 1234 and rt.get("gid") == 2345, "the service runs as PUID:PGID", rt)
+        ok(rt.get("tz") == "Asia/Tokyo" and rt.get("utc_offset") == "+09:00", "TZ sets the time zone (offset +09:00)", rt)
+        stv = os.stat(os.path.join(ident_dir, "vault.sqlite3"))
+        ok((stv.st_uid, stv.st_gid) == (1234, 2345), "files the service creates belong to PUID:PGID", (stv.st_uid, stv.st_gid))
+        ok(stat.S_IMODE(stv.st_mode) & 0o007 == 0, "UMASK=027 keeps 'other' out of the files it creates", oct(stat.S_IMODE(stv.st_mode)))
+        pre = os.stat(os.path.join(ident_dir, "preexisting.txt"))
+        ok((pre.st_uid, pre.st_gid) == (1234, 2345), "files already in the data directory are handed over to PUID:PGID too", (pre.st_uid, pre.st_gid))
+        variant_call(vb, "admin_user_set", {"name": "tz-probe", "collections": ["acme/kb-main"]})
+        rows = variant_call(vb, "admin_audit", {"limit": 5}).get("rows", [])
+        ok(any(x["ts"].endswith("+09:00") for x in rows), "audit timestamps carry the configured offset", [x["ts"] for x in rows][:2])
+        sh("docker", "rm", "-f", name + "-ident")
+
+        for label, env, needle in (("a time zone the image does not know", ["-e", "TZ=Europe/Atlantis"], "TZ=Europe/Atlantis"),
+                                   ("PUID=0", ["-e", "PUID=0"], "refusing to run the service as root"),
+                                   ("a PUID that is not a number", ["-e", "PUID=abc"], "plain numbers"),
+                                   ("an invalid UMASK", ["-e", "UMASK=999"], "UMASK")):
+            sh("docker", "rm", "-f", name + "-bad")
+            out = sh("docker", "run", "--name", name + "-bad", "--network", net, *ident_env, *env, "-v", f"{users}:/run/users.json", image)
+            ok(out.returncode != 0 and needle in (out.stderr + out.stdout), "refused at start: " + label, (out.stderr + out.stdout)[-200:])
+            sh("docker", "rm", "-f", name + "-bad")
+
+        # an orchestrator that sets the user keeps working: PUID and PGID are then irrelevant
+        user_dir = os.path.join(work, "user-data")
+        os.makedirs(user_dir)
+        os.chmod(user_dir, 0o777)
+        r = variant(name + "-user", ["-e", "TZ=Europe/Berlin"], user_dir, extra=["--user", f"{os.getuid()}:{os.getgid()}"])
+        vb = variant_base(name + "-user")
+        ok(r.returncode == 0 and variant_up(vb), "a container started with --user still works")
+        rt = variant_call(vb, "admin_config", {}).get("runtime", {})
+        ok(rt.get("uid") == os.getuid() and rt.get("tz") == "Europe/Berlin" and rt.get("utc_offset") in ("+01:00", "+02:00"), "...with the given user and the time zone", rt)
+        sh("docker", "rm", "-f", name + "-user")
+
         print("-- token rotation")
         http("POST", "/v1/vault/entry", token=bob, body={"key": "mine", "value": "bobs-secret"})
         script = os.path.join(ROOT, "tools", "ops", "rotate-token.py")
@@ -1074,7 +1146,7 @@ def main():
         ok(st == 200 and any(x["value"] == "bobs-secret" for x in r2.get("entries", [])), "namespace readable with the new token")
         ok(http("GET", "/v1/vault/entries?ns=bob", token=bob)[0] == 401, "old token rejected")
     finally:
-        sh("docker", "rm", "-f", name, name + "-redis")
+        sh("docker", "rm", "-f", name, name + "-redis", name + "-ident", name + "-bad", name + "-user")
         sh("docker", "network", "rm", net)
         shutil.rmtree(work, ignore_errors=True)
         shutil.rmtree(idp_dir, ignore_errors=True)

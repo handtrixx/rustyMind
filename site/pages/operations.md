@@ -93,6 +93,35 @@ verifies that every principal in the backed-up registry can read, and exits non-
 difference. Pass the **new** image before an upgrade to rehearse it: the snapshot of your
 current data must open under the new version and still match.
 
+## User, file ownership and time zone
+
+Four container variables decide who the service is and which clock it uses. They are plumbing, read
+before the service starts, so they are environment variables (in `.env`, or `environment:` in compose)
+and not run-time settings.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PUID`, `PGID` | `1000`, `1000` | the numeric user and group the service runs as, and the owner of the files it creates in `data/` |
+| `UMASK` | `022` | the mode of new files: `022` gives 644, `027` keeps others out (640), `077` is private (600) |
+| `TZ` | `UTC` | an IANA time zone such as `Europe/Berlin`: log lines, audit timestamps and knowledge-base write dates |
+| `CHOWN_DATA` | `true` | on start, give everything in the data directory (`DATA_DIR`, default `/data`) to `PUID:PGID`, so a fresh bind mount needs no manual `chown`; `false` leaves ownership alone |
+
+How it works: the container starts as root only for this set-up, then drops to `PUID:PGID` before the
+service runs. It refuses to run as root (`PUID=0`), and refuses to start on a time zone the image does
+not know or a malformed `UMASK`, instead of quietly falling back. `users.json` is mounted read-only
+and is mode 600 as the quickstart says, so it must belong to `PUID` (or be readable by it).
+
+If your platform sets the user itself (`user:` in compose, `--user` in `docker run`, a Kubernetes
+`runAsUser`), the container starts as that user: the service simply runs as it, `PUID`, `PGID` and
+`CHOWN_DATA` are ignored, and you give the volume to that user yourself. `TZ` and `UMASK` still apply.
+
+To see what is in force, look at `runtime` in `admin_config` (also on the Settings page) or at the
+`running as` line in the container log: user id, group id, time zone and the UTC offset.
+
+Audit timestamps are stored with their offset. Changing `TZ` later affects new rows only; old rows keep
+the offset they were written with, and the audit log is ordered by when each row was written, not by the
+text of the timestamp.
+
 ## Upgrades
 
 1. Take a fresh snapshot and run the drill with the new image.

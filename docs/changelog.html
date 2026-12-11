@@ -22,6 +22,8 @@
 <main id="main">
 <h1 id="changelog">Changelog</h1>
 <p>All notable changes to rustyMind are listed here, newest first. Versions follow Cargo (<code>0.x</code>: the interface may still change between minor versions).</p>
+<h2 id="0-9-0"><a class="anchor" href="#0-9-0" aria-label="Link to this section">#</a>0.9.0</h2>
+<ul><li>Container identity and clock: set the numeric user and group (<code>PUID</code>, <code>PGID</code>, default 1000:1000), the file mode of new files (<code>UMASK</code>, default 022) and the time zone (<code>TZ</code>, an IANA name, default UTC; the image now ships tzdata). The entrypoint starts as root only to give the data directory to <code>PUID:PGID</code> (<code>CHOWN_DATA=false</code> to skip), then runs the service as that user. It refuses <code>PUID=0</code>, an unknown time zone and a malformed <code>UMASK</code> at start. A container started with <code>user:</code> / <code>--user</code> runs as that user as before. <code>admin_config</code> shows <code>runtime</code> (user id, group id, time zone, UTC offset) and the log says it at start.</li></ul>
 <h2 id="0-8-1"><a class="anchor" href="#0-8-1" aria-label="Link to this section">#</a>0.8.1</h2>
 <ul><li>The tool list of an operator (or of an admin token while <code>ADMIN_REQUIRE_SESSION</code> is on) now includes the changing admin tools; calling one without a session or an elevation answers with the reason. Before, a client that listed tools once never learned the tools that an elevation later allows.</li></ul>
 <h2 id="0-8-0"><a class="anchor" href="#0-8-0" aria-label="Link to this section">#</a>0.8.0</h2>
@@ -42,6 +44,6 @@
 <ul><li>Semantic search over a git knowledge base: Markdown pages from Gitea, heading-based chunks, embeddings, Redis vector and keyword search combined by rank fusion.</li><li>Single write point for pages (<code>kb_new</code>, <code>kb_update</code>, <code>kb_archive</code>) with a secret scan, and a deterministic staleness report.</li></ul>
 </main>
 </div>
-<footer class="foot"><p>rustyMind 0.8.1. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+<footer class="foot"><p>rustyMind 0.9.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
 </body>
 </html>

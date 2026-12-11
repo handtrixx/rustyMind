@@ -676,6 +676,9 @@ async function settingsView() {
   out.append(h("div", { class: "tablewrap" }, h("table", {},
     h("thead", {}, h("tr", {}, ["Setting", "Value", "From", ""].map((c) => h("th", { scope: "col" }, c)))),
     h("tbody", {}, rows))));
+  const rt = cfg.runtime || {};
+  out.append(h("h2", { text: "Running as" }),
+    h("p", { class: "sub", id: "runtime" }, "User " + rt.uid + ", group " + rt.gid + ", time zone " + (rt.tz || "UTC") + " (UTC" + rt.utc_offset + "), local time " + String(rt.local_time || "").replace("T", " ").slice(0, 19) + ". Set with PUID, PGID, TZ and UMASK in the container environment; see Operations."));
   out.append(h("h2", { text: "Everything else" }),
     h("p", { class: "sub" }, "The rest of the configuration comes from the environment (deployment plumbing and secrets) and is read-only here. Secrets show only whether they are set. Version " + cfg.version + "."),
     h("div", { class: "tablewrap" }, h("table", {},

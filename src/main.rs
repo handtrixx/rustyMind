@@ -1213,6 +1213,7 @@ async fn main() -> anyhow::Result<()> {
     let addr = format!("0.0.0.0:{}", cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("rustymind listening on {addr}{} + /v1/vault", cfg.mcp_path);
+    tracing::info!("running as {}", config::runtime_info());
     // Graceful shutdown: docker stop sends SIGTERM - stop accepting, let
     // in-flight requests finish within the grace period, then exit. Background
     // tasks (indexer, mirrors) are idempotent and resume on the next start.

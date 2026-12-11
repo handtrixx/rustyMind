@@ -39,8 +39,8 @@ users = {"users": [{"name": "admin", "token": secrets.token_hex(32), "admin": Tr
 json.dump(users, open("users.json", "w"))
 PY
 chmod 600 users.json
-mkdir -p data &amp;&amp; sudo chown 1000:1000 data</code></pre>
-<p>The container runs as user 1000 and reads <code>users.json</code> through a read-only mount. To create users and rotate tokens later from the web GUI or <code>rmctl</code>, mount it read-write instead (see <a href="users.html">Users and tokens</a>).</p>
+mkdir -p data</code></pre>
+<p>The container starts as root only to hand <code>data/</code> to the service, then runs it as <code>PUID:PGID</code> (default 1000:1000). If your user is not 1000, put <code>PUID=$(id -u)</code>, <code>PGID=$(id -g)</code> and your <code>TZ</code> (for example <code>Europe/Berlin</code>) in <code>.env</code>; see <a href="operations.html#user-file-ownership-and-time-zone">Operations</a>. It reads <code>users.json</code> through a read-only mount, so that file must belong to that user. To create users and rotate tokens later from the web GUI or <code>rmctl</code>, mount it read-write instead (see <a href="users.html">Users and tokens</a>).</p>
 <h2 id="3-start"><a class="anchor" href="#3-start" aria-label="Link to this section">#</a>3. Start</h2>
 <pre class="lang-bash"><code>docker compose up -d --build
 curl -s http://127.0.0.1:8000/healthz</code></pre>
@@ -70,6 +70,6 @@ docker compose --env-file ./app.env up -d</code></pre>
 <ul><li><a href="concepts.html">Concepts</a> explains users, scopes, modules and namespaces.</li><li><a href="users.html">Users and tokens</a> adds clients with their own limits.</li><li><a href="vault.html">Vault</a> covers versions, files, rotation and delivery.</li><li><a href="operations.html">Operations</a> covers reverse proxies, backups and upgrades.</li></ul>
 </main>
 </div>
-<footer class="foot"><p>rustyMind 0.8.1. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+<footer class="foot"><p>rustyMind 0.9.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
 </body>
 </html>

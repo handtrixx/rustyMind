@@ -554,6 +554,7 @@ impl RustyMind {
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "registry_writable": self.registry.writable(),
+            "runtime": crate::config::runtime_info(),
             "variables": self.cfg.describe().iter().map(|(name, value, secret, set)| json!({
                 "name": name, "value": value, "secret": secret, "set": set})).collect::<Vec<_>>(),
         })

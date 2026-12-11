@@ -46,10 +46,13 @@ users = {"users": [{"name": "admin", "token": secrets.token_hex(32), "admin": Tr
 json.dump(users, open("users.json", "w"))
 PY
 chmod 600 users.json
-mkdir -p data && sudo chown 1000:1000 data
+mkdir -p data
 ```
 
-The container runs as user 1000 and reads `users.json` through a read-only mount. To create
+The container starts as root only to hand `data/` to the service, then runs it as `PUID:PGID` (default
+1000:1000). If your user is not 1000, put `PUID=$(id -u)`, `PGID=$(id -g)` and your `TZ` (for example
+`Europe/Berlin`) in `.env`; see [Operations](operations.html#user-file-ownership-and-time-zone). It reads
+`users.json` through a read-only mount, so that file must belong to that user. To create
 users and rotate tokens later from the web GUI or `rmctl`, mount it read-write instead (see
 [Users and tokens](users.html)).
 

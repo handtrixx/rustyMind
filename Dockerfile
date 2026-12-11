@@ -21,13 +21,16 @@ RUN touch src/main.rs src/bin/rmvault.rs src/bin/rmctl.rs && cargo build --relea
 FROM debian:bookworm-slim
 # git + ca-certificates: the optional kb git mirror (KB_MIRROR_*) shells out to
 # git over https; the mirror's askpass helper keeps tokens out of URLs/argv.
+# tzdata: the TZ variable needs the zone files (log lines, audit timestamps, write dates).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --uid 1000 --create-home app
+    && apt-get install -y --no-install-recommends git ca-certificates curl tzdata \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /build/target/release/rustymind /usr/local/bin/rustymind
 COPY --from=builder /build/target/release/rmvault /usr/local/bin/rmvault
 COPY --from=builder /build/target/release/rmctl /usr/local/bin/rmctl
-USER 1000:1000
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+# The entrypoint starts as root only to set up (ownership of /data, time zone check) and then runs the
+# service as PUID:PGID (default 1000:1000), with UMASK and TZ applied. A container started with
+# `user:` / `--user` skips the user switch.
 EXPOSE 8000
-ENTRYPOINT ["/usr/local/bin/rustymind"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
