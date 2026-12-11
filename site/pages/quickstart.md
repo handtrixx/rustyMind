@@ -1,0 +1,104 @@
+---
+title: Quickstart
+nav: start
+order: 10
+description: Run rustyMind with Docker, create a user, store a first secret and search a first page.
+---
+# Quickstart
+
+This page takes you from nothing to a running service with a user, a stored secret and a
+searchable knowledge base. It uses the `compose.yml` in the repository: rustyMind plus its
+own Redis 8, listening on `127.0.0.1:8000`.
+
+## What you need
+
+- Docker with the Compose plugin.
+- A Gitea instance and a repository of Markdown pages (the knowledge base), plus a token
+  that can read it.
+- An embeddings endpoint that speaks the OpenAI `/v1/embeddings` API and serves a
+  768-dimension embeddinggemma-300m model (llama.cpp, vLLM and Ollama all work).
+
+The vault works without any of the last two. If you only want the vault, set dummy values
+for `GITEA_TOKEN` and `GIT_REPOS`; the indexer will log that it cannot reach them.
+
+## 1. Get the code and configure it
+
+```bash
+git clone https://github.com/handtrixx/rustyMind.git
+cd rustyMind
+cp .env.example .env
+chmod 600 .env
+```
+
+Edit `.env`: set `GITEA_URL`, `GITEA_TOKEN` (read access), `GIT_REPOS` (for example
+`acme/kb-main`) and `EMBED_URL`. The [configuration reference](reference-config.html) lists
+every variable.
+
+## 2. Create the users registry
+
+Every client gets its own token. The registry is a JSON file that contains those tokens, so
+it is a secret: create it on the host and never commit it.
+
+```bash
+python3 - <<'PY'
+import json, secrets
+users = {"users": [{"name": "admin", "token": secrets.token_hex(32), "admin": True}]}
+json.dump(users, open("users.json", "w"))
+PY
+chmod 600 users.json
+mkdir -p data && sudo chown 1000:1000 data
+```
+
+The container runs as user 1000 and reads `users.json` through a read-only mount.
+
+## 3. Start
+
+```bash
+docker compose up -d --build
+curl -s http://127.0.0.1:8000/healthz
+```
+
+The second command prints `ok`. The first sync of your repository starts at once; follow it
+with `docker compose logs -f rustymind`.
+
+## 4. Store and read a secret
+
+Install the clients from a release build or build them (`./run build`), then:
+
+```bash
+export RUSTYMIND_URL=http://127.0.0.1:8000
+export RUSTYMIND_TOKEN="$(python3 -c 'import json; print(json.load(open("users.json"))["users"][0]["token"])')"
+
+printf '%s' 'correct horse battery staple' | rmvault put app DB_PASSWORD --tag db
+rmvault get app DB_PASSWORD
+rmvault history app DB_PASSWORD
+```
+
+`put` reads the value from standard input, never from the command line, so it does not end
+up in shell history or the process list.
+
+## 5. Search the knowledge base
+
+```bash
+rmctl status
+rmctl search "how do we rotate the database password"
+```
+
+`status` shows how many pages are indexed. `search` returns the best matching pages with a
+snippet, ranked by meaning and keywords together.
+
+## 6. Deliver a secret to a deployment
+
+```bash
+rmvault fetch --ns app --env-out ./app.env
+docker compose --env-file ./app.env up -d
+```
+
+`fetch` writes an environment file that Docker Compose reads back exactly, mode `0600`, and
+writes nothing at all when a namespace cannot be read.
+
+## Next
+
+- [Concepts](concepts.html) explains users, scopes and namespaces.
+- [Vault](vault.html) covers versions, files, rotation and delivery.
+- [Operations](operations.html) covers reverse proxies, backups and upgrades.

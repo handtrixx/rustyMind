@@ -1,0 +1,60 @@
+# rustyMind quickstart: the service plus its own Redis 8, nothing else.
+#
+#   cp .env.example .env && chmod 600 .env    # set GITEA_URL, GITEA_TOKEN, GIT_REPOS, EMBED_URL
+#   python3 - <<'PY'                            # create the users registry (a secret file)
+#   import json, secrets
+#   json.dump({"users": [{"name": "admin", "token": secrets.token_hex(32), "admin": True}]},
+#             open("users.json", "w"))
+#   PY
+#   chmod 600 users.json && mkdir -p data && sudo chown 1000:1000 data
+#   docker compose up -d --build
+#   curl -s http://127.0.0.1:8000/healthz       # -> ok
+#
+# Listens on 127.0.0.1:8000 only. To serve it elsewhere, put a reverse proxy in front
+# and list the public host name in ALLOWED_HOSTS (and, to keep the vault private,
+# set VAULT_HOSTS to a host only your private network can reach).
+name: rustymind
+
+services:
+  rustymind:
+    build: .
+    image: rustymind:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      USERS_FILE: /run/users.json
+      VAULT_DB: /data/vault.sqlite3
+      ALLOWED_HOSTS: localhost,127.0.0.1
+    user: "1000:1000"
+    volumes:
+      - ./users.json:/run/users.json:ro
+      - ./data:/data
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    mem_limit: 512m
+
+  redis:
+    image: redis:8
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    mem_limit: 512m
+
+volumes:
+  redis-data:

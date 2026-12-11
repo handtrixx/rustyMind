@@ -1,0 +1,975 @@
+//! MCP tool surface: read tools , the kb write point,
+//! and the per-user vault.
+//!
+//! Every tool resolves the caller's principal from the task-local set by the auth
+//! middleware and FAILS CLOSED without one. Read scope (collections) and write scope
+//! (repos) are enforced per principal here; the vault enforces its own namespace ACLs.
+
+use crate::cleanup::Cleanup;
+use crate::config::{host_matches, Config};
+use crate::git::Git;
+use crate::identity::{doc_repo, scoped_collection, scoped_repos, Principal};
+use crate::indexer::Indexer;
+use crate::kbmirror::KbMirror;
+use crate::mirror::VaultwardenMirror;
+use crate::scan::scan_text;
+use crate::search::Searcher;
+use crate::store::Store;
+use crate::vault::{EntryFilter, EntryMeta, Vault};
+use crate::write::Writer;
+use axum::http::request::Parts;
+use rmcp::handler::server::tool::Extension as McpExtension;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::{tool, tool_handler, tool_router, ServerHandler};
+use serde_json::json;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct RustyMind {
+    pub store: Store,
+    pub git: Git,
+    pub searcher: Searcher,
+    pub indexer: Arc<Indexer>,
+    pub writer: Option<Writer>,
+    pub vault: Arc<Vault>,
+    pub mirror: Arc<VaultwardenMirror>,
+    pub kbmirror: Arc<KbMirror>,
+    pub cfg: Config,
+}
+
+// --- parameter structs (schemas derive from these) ---
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct SemanticSearchParams {
+    /// Natural-language question or topic.
+    pub query: String,
+    /// Optional exact collection name to restrict the search (e.g. "acme/kb-main").
+    /// Non-admin users with a read scope are constrained to it (enforced server-side).
+    #[serde(default)]
+    pub collection: Option<String>,
+    /// Number of documents (1-20, default 5).
+    #[serde(default)]
+    pub limit: Option<i64>,
+    /// Also return superseded pages (default false - they are history, not facts).
+    #[serde(default)]
+    pub include_archived: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct ListMemoriesParams {
+    /// low | medium | high (default) | critical.
+    #[serde(default)]
+    pub min_importance: Option<String>,
+    /// Optional exact tag to filter on.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Also list superseded pages (default false).
+    #[serde(default)]
+    pub include_archived: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct KbReadPageParams {
+    /// The `id` of a search hit (git:<repo>:kb/<file>.md).
+    pub doc_id: String,
+    /// Optional heading text to return just that part of a long runbook; a wrong name
+    /// answers with the page's headings so you can pick one.
+    #[serde(default)]
+    pub section: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct KbBrowseParams {
+    /// Repo to list, e.g. "acme/kb-main"; empty = every repo in your read scope.
+    #[serde(default)]
+    pub collection: Option<String>,
+    /// Optional folder inside the kb, e.g. "kb/integrations".
+    #[serde(default)]
+    pub prefix: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct KbNewParams {
+    /// Lowercase slug id (a-z0-9-), becomes kb/<id>.md.
+    pub id: String,
+    /// Page title.
+    pub title: String,
+    /// Page body markdown (front matter and header bullets are generated).
+    pub body: String,
+    /// low | medium (default) | high | critical.
+    #[serde(default)]
+    pub importance: Option<String>,
+    /// Comma separated tags.
+    #[serde(default)]
+    pub tags: Option<String>,
+    /// One-line summary for list_memories.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Origin of the fact: user | agent-run | external:<url> (default agent-run).
+    #[serde(default)]
+    pub origin: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct KbUpdateParams {
+    /// Page id (the kb-id slug).
+    pub id: String,
+    /// New title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// New importance.
+    #[serde(default)]
+    pub importance: Option<String>,
+    /// New comma separated tags (replaces).
+    #[serde(default)]
+    pub tags: Option<String>,
+    /// New one-line summary.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// New origin.
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// Mark this page superseded by <id>.
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+    /// New body (replaces, or appends when append=true).
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Append the body instead of replacing it.
+    #[serde(default)]
+    pub append: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct KbArchiveParams {
+    /// Page id to archive (title gets ARCHIVE: prefix, archive tag added).
+    pub id: String,
+    /// Optional id of the page that supersedes this one.
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct KbScanParams {
+    /// Text to scan for secret-shaped values (findings report line numbers only).
+    pub text: String,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct VaultPutParams {
+    /// Namespace; default = your own user namespace.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Entry key (e.g. "gitea/token").
+    pub key: String,
+    /// Secret value (stored encrypted; never logged).
+    pub value: String,
+    /// Keep this entry OUT of the Vaultwarden mirror (default false). Mirroring
+    /// puts the plaintext into Vaultwarden - opt out for anything that should
+    /// not live there.
+    #[serde(default)]
+    pub no_mirror: bool,
+    /// Descriptors: kind ("text"|"file"; a file's value is base64), tags, status
+    /// ("active"|"retired"), consumers, note, file_name, file_mode. Stored in
+    /// PLAINTEXT - never put a secret in there. Omitted = keep the existing ones.
+    #[serde(default)]
+    pub meta: Option<EntryMeta>,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct VaultGetParams {
+    /// Namespace; default = your own user namespace.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Entry key.
+    pub key: String,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct VaultListParams {
+    /// Namespace; default = your own user namespace.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Only entries carrying this tag.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Only keys starting with this prefix.
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// Include entries with status "retired" (default: hidden).
+    #[serde(default)]
+    pub include_retired: bool,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct VaultHistoryParams {
+    /// Namespace; default = your own user namespace.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    pub key: String,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct VaultRestoreParams {
+    /// Namespace; default = your own user namespace.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    pub key: String,
+    /// A previous version number from vault_history.
+    pub version: i64,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct VaultRewrapParams {
+    /// Registry user whose token is being rotated.
+    pub user: String,
+    /// "stage" (wrap their keys for new_token), "commit" (promote after the
+    /// users.json swap) or "abort" (drop the staged copies).
+    pub action: String,
+    /// The new token (stage only). Treat like any secret.
+    #[serde(default)]
+    pub new_token: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct VaultDeleteParams {
+    /// Namespace; default = your own user namespace.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Entry key.
+    pub key: String,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct VaultGrantParams {
+    /// Namespace to grant access to (admin only).
+    pub namespace: String,
+    /// User name from the registry to grant (admin only).
+    pub user: String,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct VaultRevokeParams {
+    /// Namespace (admin or the namespace owner).
+    pub namespace: String,
+    /// User whose access is revoked.
+    pub user: String,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct VaultMirrorParams {
+    /// Only read and report; write nothing to Vaultwarden.
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct KbMirrorParams {
+    /// Only fetch and report what `git push --dry-run` would do; push nothing.
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+    /// Mirror just this repo (e.g. "acme/kb-main"); default = all configured.
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+#[tool_router]
+impl RustyMind {
+    #[tool(
+        description = "Search the knowledge base by meaning, restricted to your read scope. Returns the best matching documents with a snippet. Archived/superseded pages are hidden unless include_archived."
+    )]
+    async fn semantic_search(
+        &self,
+        Parameters(p): Parameters<SemanticSearchParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        let coll = match scoped_collection(&principal, p.collection.as_deref()) {
+            Ok(c) => c,
+            Err(e) => return error_json(&e),
+        };
+        let (results, hidden) = match self
+            .searcher
+            .search(
+                &p.query,
+                &coll,
+                p.limit.unwrap_or(5),
+                p.include_archived.unwrap_or(false),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return error_json(&format!("{e:#}")),
+        };
+        let mut out = json!({"query": p.query, "results": results});
+        if hidden > 0 {
+            out["archived_hidden"] = json!(hidden);
+        }
+        serde_json::to_string_pretty(&out).unwrap_or_else(|_| error_json("serialize"))
+    }
+
+    #[tool(
+        description = "List knowledge-base memories (documents with a kb-id header) by importance, most important first, filtered to your read scope. Use this at the start of infrastructure work."
+    )]
+    async fn list_memories(
+        &self,
+        Parameters(p): Parameters<ListMemoriesParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        match self
+            .store
+            .list_memories(
+                p.min_importance.as_deref().unwrap_or("high"),
+                p.tag.as_deref().unwrap_or(""),
+                p.include_archived.unwrap_or(false),
+            )
+            .await
+        {
+            Ok(items) => {
+                let items: Vec<_> = items
+                    .into_iter()
+                    .filter(|item| principal.can_read(item["collection"].as_str().unwrap_or("")))
+                    .collect();
+                serde_json::to_string_pretty(&json!({"count": items.len(), "memories": items}))
+                    .unwrap_or_else(|_| error_json("serialize"))
+            }
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+
+    #[tool(
+        description = "Read one knowledge-base page in full, or a single section of it (repo must be in your read scope). Prefer this over fetching the whole page when you only need one part."
+    )]
+    async fn kb_read_page(
+        &self,
+        Parameters(p): Parameters<KbReadPageParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        match doc_repo(&p.doc_id) {
+            Some(repo) if principal.can_read(repo) => {}
+            Some(repo) => return error_json(&format!("repo {repo} is not in your read scope")),
+            None => return error_json("only git pages are read through this server"),
+        }
+        match self
+            .git
+            .get_page(&p.doc_id, p.section.as_deref().unwrap_or(""))
+            .await
+        {
+            Ok(text) => text,
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+
+    #[tool(
+        description = "List knowledge-base pages (path, title) within your read scope, to navigate instead of guessing search terms."
+    )]
+    async fn kb_browse(
+        &self,
+        Parameters(p): Parameters<KbBrowseParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        let repos = scoped_repos(&principal, &self.cfg.git_repos);
+        let wanted: Vec<String> = match p.collection.as_deref() {
+            Some(c) if !c.trim().is_empty() => {
+                let c = c.trim().to_string();
+                if !repos.contains(&c) {
+                    return error_json(&format!("collection {c:?} is not in your read scope"));
+                }
+                vec![c]
+            }
+            _ => repos,
+        };
+        let wanted_prefix = p
+            .prefix
+            .as_deref()
+            .unwrap_or(&self.cfg.git_prefix)
+            .trim_matches('/')
+            .to_string();
+        let base_prefix = self.cfg.git_prefix.trim_matches('/').to_string();
+        let mut out = Vec::new();
+        for repo in &wanted {
+            match self.git.repo_docs(repo).await {
+                Ok(docs) => {
+                    for doc in &docs {
+                        let path = doc.id.split(':').nth(2).unwrap_or("").to_string();
+                        if path.starts_with(&wanted_prefix)
+                            || path.starts_with(&format!("{base_prefix}/{wanted_prefix}"))
+                        {
+                            out.push(json!({"collection": repo, "id": doc.id, "path": path, "title": doc.title}));
+                        }
+                    }
+                }
+                Err(e) => return error_json(&format!("{repo}: {e:#}")),
+            }
+        }
+        out.sort_by_key(|v| v["path"].as_str().unwrap_or("").to_string());
+        serde_json::to_string_pretty(&json!({"count": out.len(), "pages": out}))
+            .unwrap_or_else(|_| error_json("serialize"))
+    }
+
+    #[tool(
+        description = "Index health: sync counters and last sync time (chunk count and per-collection detail for admins)."
+    )]
+    async fn semantic_status(&self, McpExtension(parts): McpExtension<Parts>) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        let mut status = self.indexer.status_snapshot();
+        if let Some(obj) = status.as_object_mut() {
+            if principal.admin {
+                obj.insert(
+                    "chunks".to_string(),
+                    json!(self.store.index_num_docs().await.unwrap_or(0)),
+                );
+                // Which registry entries are in use: last seen,
+                // request count, last client address/agent; entries that never
+                // authenticated since tracking started are listed separately.
+                let activity = self.vault.client_activity();
+                let seen: std::collections::HashSet<&str> =
+                    activity.iter().map(|a| a.0.as_str()).collect();
+                let never: Vec<String> = self
+                    .vault
+                    .registry_names()
+                    .await
+                    .into_iter()
+                    .filter(|n| !seen.contains(n.as_str()))
+                    .collect();
+                obj.insert(
+                    "clients".to_string(),
+                    json!(activity
+                        .iter()
+                        .map(|(name, first, last, n, ip, agent)| json!({
+                            "name": name, "first_seen": first, "last_seen": last,
+                            "requests": n, "last_ip": ip, "last_agent": agent
+                        }))
+                        .collect::<Vec<_>>()),
+                );
+                obj.insert("clients_never_seen".to_string(), json!(never));
+            } else {
+                // Global counters are mild metadata; keep only sync health for scoped users.
+                obj.retain(|k, _| k == "last_sync" || k == "last_error");
+            }
+        }
+        serde_json::to_string_pretty(&status).unwrap_or_else(|_| error_json("serialize"))
+    }
+
+    #[tool(
+        description = "Create a knowledge-base page (single write point; requires write scope for the target repo; secret-scanned before commit; refuses when the id exists)."
+    )]
+    async fn kb_new(
+        &self,
+        Parameters(p): Parameters<KbNewParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        let Some(writer) = &self.writer else {
+            return error_json("writes are disabled on this instance");
+        };
+        let repo = self.cfg.write_repo.clone().unwrap_or_default();
+        if !principal.can_write(&repo) {
+            return error_json(&format!(
+                "user {} has no write scope for {repo}",
+                principal.name
+            ));
+        }
+        match writer
+            .kb_new(
+                &p.id,
+                &p.title,
+                &p.body,
+                p.importance.as_deref().unwrap_or("medium"),
+                p.tags.as_deref().unwrap_or(""),
+                p.summary.as_deref().unwrap_or(""),
+                p.origin.as_deref().unwrap_or("agent-run"),
+            )
+            .await
+        {
+            Ok(v) => {
+                self.vault.audit_kb(&principal.name, "kb_new", &p.id);
+                v.to_string()
+            }
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+
+    #[tool(
+        description = "Update a knowledge-base page: fields and/or body (replace or append). Requires write scope; secret-scanned before commit."
+    )]
+    async fn kb_update(
+        &self,
+        Parameters(p): Parameters<KbUpdateParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        let Some(writer) = &self.writer else {
+            return error_json("writes are disabled on this instance");
+        };
+        let repo = self.cfg.write_repo.clone().unwrap_or_default();
+        if !principal.can_write(&repo) {
+            return error_json(&format!(
+                "user {} has no write scope for {repo}",
+                principal.name
+            ));
+        }
+        match writer
+            .kb_update(
+                &p.id,
+                p.title.as_deref(),
+                p.importance.as_deref(),
+                p.tags.as_deref(),
+                p.summary.as_deref(),
+                p.origin.as_deref(),
+                p.superseded_by.as_deref(),
+                p.body.as_deref(),
+                p.append.unwrap_or(false),
+            )
+            .await
+        {
+            Ok(v) => {
+                self.vault.audit_kb(&principal.name, "kb_update", &p.id);
+                v.to_string()
+            }
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+
+    #[tool(
+        description = "Archive a knowledge-base page (ARCHIVE: title prefix + archive tag + optional superseded-by). Archive, never delete. Requires write scope."
+    )]
+    async fn kb_archive(
+        &self,
+        Parameters(p): Parameters<KbArchiveParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        let Some(writer) = &self.writer else {
+            return error_json("writes are disabled on this instance");
+        };
+        let repo = self.cfg.write_repo.clone().unwrap_or_default();
+        if !principal.can_write(&repo) {
+            return error_json(&format!(
+                "user {} has no write scope for {repo}",
+                principal.name
+            ));
+        }
+        match writer.kb_archive(&p.id, p.superseded_by.as_deref()).await {
+            Ok(v) => {
+                self.vault.audit_kb(&principal.name, "kb_archive", &p.id);
+                v.to_string()
+            }
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+
+    #[tool(
+        description = "Scan text for secret-shaped values before writing it anywhere. Findings report line numbers and reasons only, never the line content."
+    )]
+    async fn kb_scan(
+        &self,
+        Parameters(p): Parameters<KbScanParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        if principal_of(&parts).is_err() {
+            return error_json("unauthenticated: no principal for this request");
+        }
+        let findings = scan_text(&p.text);
+        serde_json::to_string_pretty(&json!({
+            "findings": findings.len(),
+            "locations": findings.iter().map(|(n, why)| json!({"line": n, "reason": why})).collect::<Vec<_>>(),
+        }))
+        .unwrap_or_else(|_| error_json("serialize"))
+    }
+
+    #[tool(
+        description = "Deterministic cleanup report: kb pages stale by their updated: stamp, within your read scope. Read-only; archive candidates should go through kb_archive, never delete."
+    )]
+    async fn kb_cleanup_report(&self, McpExtension(parts): McpExtension<Parts>) -> String {
+        if principal_of(&parts).is_err() {
+            return error_json("unauthenticated: no principal for this request");
+        }
+        let cleanup = Cleanup::new(Git::new(self.cfg.clone()), self.cfg.clone());
+        match cleanup.report().await {
+            Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| error_json("serialize")),
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+
+    // --- vault ---
+
+    #[tool(
+        description = "Store a secret in your encrypted vault namespace (ChaCha20-Poly1305 envelope; values are never logged). Default namespace = your own user name."
+    )]
+    async fn vault_put(
+        &self,
+        Parameters(p): Parameters<VaultPutParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if let Err(e) = vault_gate(&self.cfg, &parts) {
+            return error_json(&e);
+        }
+        let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
+        match self
+            .vault
+            .put_with_meta(
+                &principal,
+                &namespace,
+                &p.key,
+                &p.value,
+                p.no_mirror,
+                p.meta,
+            )
+            .await
+        {
+            Ok(version) => {
+                json!({"ok": true, "namespace": namespace, "key": p.key, "no_mirror": p.no_mirror, "version": version})
+                    .to_string()
+            }
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+
+    #[tool(description = "Read a secret from the vault (your namespace or one granted to you).")]
+    async fn vault_get(
+        &self,
+        Parameters(p): Parameters<VaultGetParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if let Err(e) = vault_gate(&self.cfg, &parts) {
+            return error_json(&e);
+        }
+        let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
+        match self.vault.get_full(&principal, &namespace, &p.key).await {
+            Ok(Some(e)) => json!({
+                "namespace": namespace, "key": p.key, "value": e.value,
+                "version": e.version, "meta": e.meta, "fp": e.fp
+            })
+            .to_string(),
+            Ok(None) => error_json(&format!("no entry {namespace}/{}/{}", namespace, p.key)),
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+
+    #[tool(
+        description = "List vault entries (key, no_mirror flag, updated stamp - never values) in a namespace you can access."
+    )]
+    async fn vault_list(
+        &self,
+        Parameters(p): Parameters<VaultListParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if let Err(e) = vault_gate(&self.cfg, &parts) {
+            return error_json(&e);
+        }
+        let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
+        let filter = EntryFilter {
+            namespaces: None,
+            tag: p.tag.clone().filter(|t| !t.is_empty()),
+            prefix: p.prefix.clone().filter(|t| !t.is_empty()),
+            include_retired: p.include_retired,
+        };
+        match self
+            .vault
+            .list_detailed(&principal, &namespace, &filter)
+            .await
+        {
+            Ok(entries) => json!({
+                "namespace": namespace,
+                "entries": entries.iter().map(|e| json!({
+                    "key": e.key, "no_mirror": e.no_mirror, "updated": e.updated,
+                    "updated_by": e.updated_by, "version": e.version, "meta": e.meta
+                })).collect::<Vec<_>>()
+            })
+            .to_string(),
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+
+    #[tool(description = "Delete a vault entry.")]
+    async fn vault_delete(
+        &self,
+        Parameters(p): Parameters<VaultDeleteParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if let Err(e) = vault_gate(&self.cfg, &parts) {
+            return error_json(&e);
+        }
+        let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
+        match self.vault.delete(&principal, &namespace, &p.key).await {
+            Ok(deleted) => json!({"ok": true, "deleted": deleted}).to_string(),
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+
+    #[tool(
+        description = "Versions of a vault entry, newest first (version, who/when, state current|previous|deleted, value fingerprint, meta - never values). The last 10 previous versions are kept."
+    )]
+    async fn vault_history(
+        &self,
+        Parameters(p): Parameters<VaultHistoryParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if let Err(e) = vault_gate(&self.cfg, &parts) {
+            return error_json(&e);
+        }
+        let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
+        match self.vault.history(&principal, &namespace, &p.key).await {
+            Ok(items) => json!({
+                "namespace": namespace, "key": p.key,
+                "versions": items.iter().map(|h| json!({
+                    "version": h.version, "saved": h.saved, "saved_by": h.saved_by,
+                    "state": h.state, "fp": h.fp, "meta": h.meta
+                })).collect::<Vec<_>>()
+            })
+            .to_string(),
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+
+    #[tool(
+        description = "Make a previous version of a vault entry (or a deleted entry's last state) current again, as a NEW version. History is never rewritten."
+    )]
+    async fn vault_restore(
+        &self,
+        Parameters(p): Parameters<VaultRestoreParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if let Err(e) = vault_gate(&self.cfg, &parts) {
+            return error_json(&e);
+        }
+        let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
+        match self
+            .vault
+            .restore(&principal, &namespace, &p.key, p.version)
+            .await
+        {
+            Ok(version) => {
+                json!({"ok": true, "namespace": namespace, "key": p.key, "restored": p.version, "version": version}).to_string()
+            }
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+
+    #[tool(
+        description = "Token rotation (admin only): stage re-wraps every namespace key a user holds for their NEW token, commit promotes the staged copies once users.json carries the new token, abort drops them. Never lock-out: the staged copy works as a read-only fallback in between."
+    )]
+    async fn vault_rewrap(
+        &self,
+        Parameters(p): Parameters<VaultRewrapParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if let Err(e) = vault_gate(&self.cfg, &parts) {
+            return error_json(&e);
+        }
+        let out = match p.action.as_str() {
+            "stage" => match p.new_token.as_deref() {
+                Some(t) => self
+                    .vault
+                    .rewrap_stage(&principal, &p.user, t)
+                    .await
+                    .map(|r| json!({"namespaces": r.namespaces, "failed": r.failed})),
+                None => return error_json("stage needs new_token"),
+            },
+            "commit" => self
+                .vault
+                .rewrap_commit(&principal, &p.user)
+                .await
+                .map(|r| json!({"namespaces": r.namespaces, "failed": r.failed})),
+            "abort" => self
+                .vault
+                .rewrap_abort(&principal, &p.user)
+                .await
+                .map(|n| json!({"dropped": n})),
+            other => return error_json(&format!("unknown action {other:?} (stage|commit|abort)")),
+        };
+        match out {
+            Ok(v) => v.to_string(),
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+
+    #[tool(
+        description = "Grant a user access to a vault namespace (admin only; wraps the namespace data key for their token)."
+    )]
+    async fn vault_grant(
+        &self,
+        Parameters(p): Parameters<VaultGrantParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if let Err(e) = vault_gate(&self.cfg, &parts) {
+            return error_json(&e);
+        }
+        match self.vault.grant(&principal, &p.namespace, &p.user).await {
+            Ok(()) => json!({"ok": true, "namespace": p.namespace, "granted": p.user}).to_string(),
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+
+    #[tool(description = "Revoke a user's access to a vault namespace (admin or namespace owner).")]
+    async fn vault_revoke(
+        &self,
+        Parameters(p): Parameters<VaultRevokeParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if let Err(e) = vault_gate(&self.cfg, &parts) {
+            return error_json(&e);
+        }
+        match self.vault.revoke(&principal, &p.namespace, &p.user).await {
+            Ok(existed) => json!({"ok": true, "revoked": existed}).to_string(),
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+
+    // --- mirrors (admin-triggered on-demand runs; the interval tasks run them too) ---
+
+    #[tool(
+        description = "Run the Vaultwarden mirror now (admin only; one way vault -> Vaultwarden org). dry_run=true only reads and reports. Entries with no_mirror are never mirrored; deleted entries go to the vault trash. One login per run - do not call frequently."
+    )]
+    async fn vault_mirror(
+        &self,
+        Parameters(p): Parameters<VaultMirrorParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if let Err(e) = vault_gate(&self.cfg, &parts) {
+            return error_json(&e);
+        }
+        if !principal.admin {
+            return error_json("mirror runs require admin");
+        }
+        let dry_run = p.dry_run.unwrap_or(self.cfg.mirror_dry_run);
+        match self.mirror.run(dry_run).await {
+            Ok(summary) => {
+                serde_json::to_string_pretty(&summary).unwrap_or_else(|_| error_json("serialize"))
+            }
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+
+    #[tool(
+        description = "Run the kb git mirror now (admin only; Gitea -> external remote, push --mirror). dry_run=true pushes with --dry-run. The remote must be a dedicated mirror repo."
+    )]
+    async fn kb_mirror(
+        &self,
+        Parameters(p): Parameters<KbMirrorParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if !principal.admin {
+            return error_json("mirror runs require admin");
+        }
+        let dry_run = p.dry_run.unwrap_or(self.cfg.kb_mirror_dry_run);
+        match self.kbmirror.run(dry_run, p.repo.as_deref()).await {
+            Ok(results) => {
+                serde_json::to_string_pretty(&results).unwrap_or_else(|_| error_json("serialize"))
+            }
+            Err(e) => error_json(&format!("{e:#}")),
+        }
+    }
+}
+
+#[tool_handler(
+    name = "rustymind",
+    version = "0.3.0",
+    instructions = "rustyMind: semantic search over the knowledge base (git/Gitea), the single kb write point, a per-user encrypted vault, and two optional mirrors (vault -> Vaultwarden, kb repos -> an external git remote; both admin-triggered, env-configured, off by default). Every call is scoped to the authenticated user: read tools enforce the user's collection scope, write tools require write scope, vault tools enforce namespace ACLs. Archived/superseded memory pages are excluded by default - pass include_archived=true only when history is wanted. Vault values are stored encrypted and never logged; grants and mirror runs are admin-only."
+)]
+impl ServerHandler for RustyMind {}
+
+/// The principal the auth middleware attached to the HTTP request. rmcp injects the
+/// request Parts into every tool call (stateless included), so this is task-safe -
+/// unlike a task-local, which does not cross rmcp's spawned handler tasks.
+fn principal_of(parts: &Parts) -> Result<Arc<Principal>, String> {
+    parts
+        .extensions
+        .get::<Arc<Principal>>()
+        .cloned()
+        .ok_or_else(|| "unauthenticated: no principal for this request".to_string())
+}
+
+/// The vault is only served on `VAULT_HOSTS` when that list is set.
+fn vault_gate(cfg: &Config, parts: &Parts) -> Result<(), String> {
+    if cfg.vault_hosts.is_empty() {
+        return Ok(());
+    }
+    let ok = parts
+        .headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|h| host_matches(h, &cfg.vault_hosts));
+    if ok {
+        Ok(())
+    } else {
+        Err("vault is not served on this host".to_string())
+    }
+}
+
+fn error_json(msg: &str) -> String {
+    serde_json::to_string(&json!({"error": msg}))
+        .unwrap_or_else(|_| "{\"error\": \"serialize\"}".into())
+}

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security model - rustyMind</title>
+<meta name="description" content="What the rustyMind vault protects against, what it does not, and how to deploy it safely.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body class="doc">
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <a class="brand" href="index.html" aria-label="rustyMind home"><img src="assets/logo.svg" alt="" width="28" height="28"><span>rustyMind</span></a>
+  <nav class="top-nav" aria-label="Primary"><a href="quickstart.html">Quickstart</a><a href="security.html">Security</a><a href="reference-tools.html">Reference</a><a href="https://github.com/handtrixx/rustyMind">GitHub</a></nav>
+</header>
+<div class="layout">
+<nav class="side" aria-label="Documentation">
+<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="vault.html">Vault</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html" aria-current="page">Security model</a></li><li><a href="operations.html">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools</a></li><li><a href="reference-cli.html">CLI</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
+</nav>
+<main id="main">
+<h1 id="security-model">Security model</h1>
+<p>This page states what rustyMind guarantees and where those guarantees stop. Read it before you put real secrets in the vault.</p>
+<h2 id="how-secrets-are-protected"><a class="anchor" href="#how-secrets-are-protected" aria-label="Link to this section">#</a>How secrets are protected</h2>
+<ul><li>Each namespace has a random 32-byte <strong>data key</strong>. Values are encrypted with ChaCha20-Poly1305, and the namespace and key are bound into every ciphertext, so a value cannot be moved to another entry undetected.</li><li>The data key is stored <strong>wrapped</strong> for each user who may use the namespace. The wrapping key is derived from that user's API token with HKDF-SHA256. In effect, the token is the decryption token.</li><li>The vault database stores only ciphertext and wrapped keys. Values, tokens and keys are never written to logs or to the audit tables; audit rows hold the user, the action and the names involved.</li><li>Versions keep ciphertext too, so history does not weaken any of the above.</li><li>Everything at rest uses symmetric 256-bit primitives. They are not affected by attacks on public-key cryptography, and a quantum attacker gains at most a quadratic speed-up against them, which leaves roughly 128 bits of security.</li></ul>
+<h2 id="the-trust-caveat"><a class="anchor" href="#the-trust-caveat" aria-label="Link to this section">#</a>The trust caveat</h2>
+<p><strong>The server can decrypt everything it serves.</strong> The user registry contains every token in plaintext, and the service reads it. So anyone who obtains both the registry file and the vault database can decrypt the vault; an admin can also read any namespace through the service. The design protects against a stolen database on its own, against one client reading another client's namespaces, and against secrets leaking into logs. It does <strong>not</strong> protect against a compromised server or a stolen registry together with the database.</p>
+<p>Practical consequences:</p>
+<ul><li>Treat <code>users.json</code> as the master secret. Keep it mode 600, back it up only to encrypted storage, and keep it separate from where the vault snapshots go if you can.</li><li>A vault snapshot plus a registry copy decrypts everything. Handle backups accordingly.</li><li>A planned upgrade path moves key wrapping to client-held keys; it is a re-wrap of the data keys and would not change stored values.</li></ul>
+<h2 id="network-exposure"><a class="anchor" href="#network-exposure" aria-label="Link to this section">#</a>Network exposure</h2>
+<ul><li>Every request needs a bearer token; <code>/healthz</code> is the only unauthenticated route.</li><li><code>ALLOWED_HOSTS</code> lists the host names the service answers to; other <code>Host</code> headers get a 403.</li><li><code>VAULT_HOSTS</code> additionally restricts the vault (the REST routes and the <code>vault_*</code> tools) to a subset of those hosts. Serve the knowledge base on a public host if you must, and the vault only on a host that is reachable from a private network.</li><li>Terminate TLS in front of the service. Tokens and secret values travel in request bodies and headers, so never expose it over plain HTTP outside localhost.</li><li>The server does not rate-limit login attempts; put a proxy with limits in front if it is reachable from the internet.</li></ul>
+<h2 id="accountability"><a class="anchor" href="#accountability" aria-label="Link to this section">#</a>Accountability</h2>
+<p>Each authenticated request is logged with the name of the user, method, path, client address and user agent, and a rejected request is logged with a short fingerprint of the presented token, never the token. A persistent activity table records the first and last time each registry entry was used; admins can read it through <code>semantic_status</code>. Use it to see which tokens are still in use before you retire them.</p>
+<h2 id="limits-to-plan-around"><a class="anchor" href="#limits-to-plan-around" aria-label="Link to this section">#</a>Limits to plan around</h2>
+<ul><li>One process and one SQLite file. There is no clustering; protect the data directory with backups.</li><li>Value size is limited to 1 MiB, metadata to 4 KiB, history to the last ten versions.</li><li>The Vaultwarden mirror writes plaintext and requires an account without two-factor login.</li><li>The scanner that blocks secret-shaped content in knowledge-base writes uses patterns; it reduces accidents and does not guarantee detection.</li><li>Reporting a vulnerability: open a private security advisory on the GitHub repository.</li></ul>
+</main>
+</div>
+<footer class="foot"><p>rustyMind 0.4.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+</body>
+</html>

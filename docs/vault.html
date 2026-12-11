@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vault - rustyMind</title>
+<meta name="description" content="Store, version, restore, deliver and rotate secrets with the rustyMind vault.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body class="doc">
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <a class="brand" href="index.html" aria-label="rustyMind home"><img src="assets/logo.svg" alt="" width="28" height="28"><span>rustyMind</span></a>
+  <nav class="top-nav" aria-label="Primary"><a href="quickstart.html">Quickstart</a><a href="security.html">Security</a><a href="reference-tools.html">Reference</a><a href="https://github.com/handtrixx/rustyMind">GitHub</a></nav>
+</header>
+<div class="layout">
+<nav class="side" aria-label="Documentation">
+<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="vault.html" aria-current="page">Vault</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html">Security model</a></li><li><a href="operations.html">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools</a></li><li><a href="reference-cli.html">CLI</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
+</nav>
+<main id="main">
+<h1 id="vault">Vault</h1>
+<p>The vault is a per-user encrypted key/value store with history. It is meant to replace scattered <code>.env</code> files, not people's password managers.</p>
+<h2 id="entries-and-namespaces"><a class="anchor" href="#entries-and-namespaces" aria-label="Link to this section">#</a>Entries and namespaces</h2>
+<p>An entry is addressed as <code>namespace/key</code>. A namespace is a boundary of access: whoever can unwrap the namespace's data key can read all its entries. Typical layouts are one namespace per project (<code>proj-web</code>), one for shared values (<code>global</code>), and one per user.</p>
+<p>Namespace names may not contain <code>/</code>. Names and keys are 1 to 128 printable characters.</p>
+<pre class="lang-bash"><code>printf '%s' "$VALUE" | rmvault put proj-web DB_PASSWORD --tag db --consumer web/.env
+rmvault get proj-web DB_PASSWORD
+rmvault list proj-web</code></pre>
+<h2 id="metadata"><a class="anchor" href="#metadata" aria-label="Link to this section">#</a>Metadata</h2>
+<p>Each entry can carry <strong>metadata</strong>, stored in plaintext because it drives filtering and inventory: <code>tags</code>, a <code>status</code> of <code>active</code> or <code>retired</code>, a list of <code>consumers</code>, a <code>note</code>, and for files a <code>file_name</code> and <code>file_mode</code>. <strong>Never put a secret into metadata.</strong> Retired entries are skipped when you fetch, unless you ask for them.</p>
+<h2 id="versions"><a class="anchor" href="#versions" aria-label="Link to this section">#</a>Versions</h2>
+<p>Every real change keeps the previous state. The last ten previous versions of each entry are kept, and deleting an entry keeps its last state.</p>
+<pre class="lang-bash"><code>rmvault history proj-web DB_PASSWORD
+rmvault restore proj-web DB_PASSWORD 1</code></pre>
+<p>Restoring makes the old value current <strong>as a new version</strong>; history is never rewritten. Storing the same value again changes nothing and creates no version. History shows a fingerprint for each version (the first 12 hex characters of the SHA-256 of the value), never the value, so you can compare two versions or a migrated copy without printing a secret.</p>
+<h2 id="files"><a class="anchor" href="#files" aria-label="Link to this section">#</a>Files</h2>
+<p>Some credentials are files: a private key, a JWT secret. Store them as <code>kind=file</code> entries (up to 1 MiB):</p>
+<pre class="lang-bash"><code>rmvault put proj-web tls-key --file tls.key --mode 0600 &lt; ./tls.key
+rmvault fetch --ns proj-web --files-dir /run/secrets/web</code></pre>
+<p>The value is stored as base64; <code>fetch</code> writes the exact bytes with the stored mode, created private from the first byte and replaced atomically.</p>
+<h2 id="delivering-secrets-to-a-deployment"><a class="anchor" href="#delivering-secrets-to-a-deployment" aria-label="Link to this section">#</a>Delivering secrets to a deployment</h2>
+<div class="table-wrap"><table><thead><tr><th scope="col">Command</th><th scope="col">Use it for</th></tr></thead><tbody><tr><td><code>rmvault fetch --ns a,b --env-out PATH</code></td><td>Write an environment file Docker Compose reads back byte for byte.</td></tr><tr><td><code>rmvault exec --ns a,b -- CMD ARGS</code></td><td>Run a command with the entries in its environment.</td></tr><tr><td><code>rmvault render --template F --out F</code></td><td>Fill <code>{{vault:NS/KEY}}</code> placeholders in a config file.</td></tr><tr><td><code>rmvault diff-env --ns a,b --env-file PATH</code></td><td>Compare an existing env file with the vault by key name.</td></tr></tbody></table></div>
+<p><code>fetch</code> and <code>exec</code> are <strong>strict</strong>. If a namespace cannot be read, or an entry does not decrypt, they fail and write nothing, so a deployment never starts with half its secrets. Later namespaces in <code>--ns</code> override earlier ones, and the override is reported.</p>
+<p><code>diff-env</code> prints key names only (<code>same</code>, <code>DIFFERS</code>, <code>missing-in-file</code>, <code>only-in-file</code>) and exits 3 when anything differs. Use it before switching a project to vault-generated files and afterwards as a drift check.</p>
+<p>A note on environment files: container runtimes keep the environment of a container in their own metadata. Delivering through a file removes plaintext from your project folders, git and backups, but not from the runtime's inspection output. Files mounted from memory-backed storage do not have that limit.</p>
+<h2 id="granting-access"><a class="anchor" href="#granting-access" aria-label="Link to this section">#</a>Granting access</h2>
+<pre class="lang-bash"><code>rmctl vault grant proj-web ci      # admin: wrap the namespace key for user ci
+rmctl vault revoke proj-web ci</code></pre>
+<h2 id="rotating-a-user-s-token"><a class="anchor" href="#rotating-a-user-s-token" aria-label="Link to this section">#</a>Rotating a user's token</h2>
+<p>Changing a token has to keep that user's namespaces readable. The rotation helper does it in two phases so there is no window in which the user is locked out:</p>
+<pre class="lang-bash"><code>python3 tools/ops/rotate-token.py agent-a --users-file ./users.json --url http://127.0.0.1:8000 --admin admin</code></pre>
+<p>It re-wraps every namespace key the user holds for the new token (stage), rewrites <code>users.json</code> in place, promotes the new copies (commit), and verifies that the new token works and the old one is rejected. On any failure before the commit it restores the file and drops the staged copies. It never prints a token.</p>
+<h2 id="optional-mirror-to-vaultwarden"><a class="anchor" href="#optional-mirror-to-vaultwarden" aria-label="Link to this section">#</a>Optional mirror to Vaultwarden</h2>
+<p><code>VAULTWARDEN_MIRROR_*</code> enables a one-way copy of the vault into a Vaultwarden organisation, as a human-readable view and an independent copy. It writes <strong>plaintext</strong> into Vaultwarden; opt single entries out with <code>--no-mirror</code>. The mirror account must have two-factor login disabled because it uses the password grant. See the <a href="security.html">security model</a>.</p>
+</main>
+</div>
+<footer class="foot"><p>rustyMind 0.4.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+</body>
+</html>

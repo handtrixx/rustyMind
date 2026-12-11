@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quickstart - rustyMind</title>
+<meta name="description" content="Run rustyMind with Docker, create a user, store a first secret and search a first page.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body class="doc">
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <a class="brand" href="index.html" aria-label="rustyMind home"><img src="assets/logo.svg" alt="" width="28" height="28"><span>rustyMind</span></a>
+  <nav class="top-nav" aria-label="Primary"><a href="quickstart.html">Quickstart</a><a href="security.html">Security</a><a href="reference-tools.html">Reference</a><a href="https://github.com/handtrixx/rustyMind">GitHub</a></nav>
+</header>
+<div class="layout">
+<nav class="side" aria-label="Documentation">
+<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html" aria-current="page">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="vault.html">Vault</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html">Security model</a></li><li><a href="operations.html">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools</a></li><li><a href="reference-cli.html">CLI</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
+</nav>
+<main id="main">
+<h1 id="quickstart">Quickstart</h1>
+<p>This page takes you from nothing to a running service with a user, a stored secret and a searchable knowledge base. It uses the <code>compose.yml</code> in the repository: rustyMind plus its own Redis 8, listening on <code>127.0.0.1:8000</code>.</p>
+<h2 id="what-you-need"><a class="anchor" href="#what-you-need" aria-label="Link to this section">#</a>What you need</h2>
+<ul><li>Docker with the Compose plugin.</li><li>A Gitea instance and a repository of Markdown pages (the knowledge base), plus a token that can read it.</li><li>An embeddings endpoint that speaks the OpenAI <code>/v1/embeddings</code> API and serves a 768-dimension embeddinggemma-300m model (llama.cpp, vLLM and Ollama all work).</li></ul>
+<p>The vault works without any of the last two. If you only want the vault, set dummy values for <code>GITEA_TOKEN</code> and <code>GIT_REPOS</code>; the indexer will log that it cannot reach them.</p>
+<h2 id="1-get-the-code-and-configure-it"><a class="anchor" href="#1-get-the-code-and-configure-it" aria-label="Link to this section">#</a>1. Get the code and configure it</h2>
+<pre class="lang-bash"><code>git clone https://github.com/handtrixx/rustyMind.git
+cd rustyMind
+cp .env.example .env
+chmod 600 .env</code></pre>
+<p>Edit <code>.env</code>: set <code>GITEA_URL</code>, <code>GITEA_TOKEN</code> (read access), <code>GIT_REPOS</code> (for example <code>acme/kb-main</code>) and <code>EMBED_URL</code>. The <a href="reference-config.html">configuration reference</a> lists every variable.</p>
+<h2 id="2-create-the-users-registry"><a class="anchor" href="#2-create-the-users-registry" aria-label="Link to this section">#</a>2. Create the users registry</h2>
+<p>Every client gets its own token. The registry is a JSON file that contains those tokens, so it is a secret: create it on the host and never commit it.</p>
+<pre class="lang-bash"><code>python3 - &lt;&lt;'PY'
+import json, secrets
+users = {"users": [{"name": "admin", "token": secrets.token_hex(32), "admin": True}]}
+json.dump(users, open("users.json", "w"))
+PY
+chmod 600 users.json
+mkdir -p data &amp;&amp; sudo chown 1000:1000 data</code></pre>
+<p>The container runs as user 1000 and reads <code>users.json</code> through a read-only mount.</p>
+<h2 id="3-start"><a class="anchor" href="#3-start" aria-label="Link to this section">#</a>3. Start</h2>
+<pre class="lang-bash"><code>docker compose up -d --build
+curl -s http://127.0.0.1:8000/healthz</code></pre>
+<p>The second command prints <code>ok</code>. The first sync of your repository starts at once; follow it with <code>docker compose logs -f rustymind</code>.</p>
+<h2 id="4-store-and-read-a-secret"><a class="anchor" href="#4-store-and-read-a-secret" aria-label="Link to this section">#</a>4. Store and read a secret</h2>
+<p>Install the clients from a release build or build them (<code>./run build</code>), then:</p>
+<pre class="lang-bash"><code>export RUSTYMIND_URL=http://127.0.0.1:8000
+export RUSTYMIND_TOKEN="$(python3 -c 'import json; print(json.load(open("users.json"))["users"][0]["token"])')"
+
+printf '%s' 'correct horse battery staple' | rmvault put app DB_PASSWORD --tag db
+rmvault get app DB_PASSWORD
+rmvault history app DB_PASSWORD</code></pre>
+<p><code>put</code> reads the value from standard input, never from the command line, so it does not end up in shell history or the process list.</p>
+<h2 id="5-search-the-knowledge-base"><a class="anchor" href="#5-search-the-knowledge-base" aria-label="Link to this section">#</a>5. Search the knowledge base</h2>
+<pre class="lang-bash"><code>rmctl status
+rmctl search "how do we rotate the database password"</code></pre>
+<p><code>status</code> shows how many pages are indexed. <code>search</code> returns the best matching pages with a snippet, ranked by meaning and keywords together.</p>
+<h2 id="6-deliver-a-secret-to-a-deployment"><a class="anchor" href="#6-deliver-a-secret-to-a-deployment" aria-label="Link to this section">#</a>6. Deliver a secret to a deployment</h2>
+<pre class="lang-bash"><code>rmvault fetch --ns app --env-out ./app.env
+docker compose --env-file ./app.env up -d</code></pre>
+<p><code>fetch</code> writes an environment file that Docker Compose reads back exactly, mode <code>0600</code>, and writes nothing at all when a namespace cannot be read.</p>
+<h2 id="next"><a class="anchor" href="#next" aria-label="Link to this section">#</a>Next</h2>
+<ul><li><a href="concepts.html">Concepts</a> explains users, scopes and namespaces.</li><li><a href="vault.html">Vault</a> covers versions, files, rotation and delivery.</li><li><a href="operations.html">Operations</a> covers reverse proxies, backups and upgrades.</li></ul>
+</main>
+</div>
+<footer class="foot"><p>rustyMind 0.4.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+</body>
+</html>

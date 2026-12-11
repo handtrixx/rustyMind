@@ -1,0 +1,49 @@
+[package]
+name = "rustymind"
+version = "0.4.0"
+edition = "2021"
+description = "rustyMind - Rust kb service: semantic search over the git kb, single write point"
+license = "MIT"
+repository = "https://github.com/handtrixx/rustyMind"
+homepage = "https://handtrixx.github.io/rustyMind/"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = "1"
+hex = "0.4"
+hkdf = "0.12"
+rand = "0.8"
+redis = { version = "0.32", features = ["tokio-comp", "aio"] }
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+schemars = { version = "1", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rmcp = { version = "3", features = ["transport-streamable-http-server"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tar = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[[bin]]
+name = "rustymind"
+path = "src/main.rs"
+
+[[bin]]
+name = "rmvault"
+path = "src/bin/rmvault.rs"
+
+[[bin]]
+name = "rmctl"
+path = "src/bin/rmctl.rs"
+
+[profile.release]
+strip = true
+lto = "thin"

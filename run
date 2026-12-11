@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# rustyMind task runner: one entry point for the inner loop.
+#
+#   ./run lint         cargo fmt --check + clippy (warnings are errors)
+#   ./run test         unit tests
+#   ./run build        release build of rustymind, rmvault and rmctl
+#   ./run site         regenerate docs/ from site/ and the code
+#   ./run site-check   enforce the site rules (see site/RULES.md)
+#   ./run ci           lint + test + site-check
+#   ./run hooks        install the pre-push hook (public-safety check incl. private deny-list)
+#
+# Uses a local Rust toolchain when `cargo` exists, otherwise Docker (rust:1-bookworm)
+# with named volumes for the cargo registry and build cache.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+RUST_IMG=${RUST_IMG:-rust:1-bookworm}
+say() { printf '%s\n' "$*"; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+rust_run() {
+  if command -v cargo >/dev/null 2>&1; then
+    "$@"
+  elif command -v docker >/dev/null 2>&1; then
+    docker run --rm -v "$PWD:/build" -v rm-cargo-home:/usr/local/cargo \
+      -v rm-target:/build/target -v rm-rustup-home:/usr/local/rustup \
+      -w /build "$RUST_IMG" "$@"
+  else
+    die "need cargo or docker"
+  fi
+}
+
+ensure_components() {
+  rust_run sh -c 'rustup component add rustfmt clippy >/dev/null 2>&1 || { echo "rustup component add failed (network?)" >&2; exit 1; }'
+}
+
+cmd_lint() {
+  ensure_components
+  say "== cargo fmt --check"; rust_run cargo fmt --all -- --check
+  say "== cargo clippy --all-targets -D warnings"; rust_run cargo clippy --all-targets -- -D warnings
+  say "lint: clean"
+}
+cmd_test()  { say "== cargo test"; rust_run cargo test; say "test: green"; }
+cmd_build() { say "== cargo build --release"; rust_run cargo build --release; }
+cmd_site()  { python3 -I tools/build_site.py "$@"; }
+cmd_site_check() { python3 -I tools/site_check.py "$@"; }
+cmd_ci()    { cmd_lint; cmd_test; cmd_site_check --self-test; cmd_site_check; say "ci: all green"; }
+cmd_hooks() {
+  install -m 755 tools/hooks/pre-push "$(git rev-parse --git-path hooks)/pre-push"
+  say "installed: $(git rev-parse --git-path hooks)/pre-push"
+}
+
+case "${1:-help}" in
+  lint) cmd_lint ;;
+  test) cmd_test ;;
+  build) cmd_build ;;
+  site) shift; cmd_site "$@" ;;
+  site-check) shift; cmd_site_check "$@" ;;
+  ci) cmd_ci ;;
+  hooks) cmd_hooks ;;
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

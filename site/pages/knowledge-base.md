@@ -1,0 +1,77 @@
+---
+title: Knowledge base
+nav: use
+order: 10
+description: How rustyMind indexes, searches and writes a git-backed Markdown knowledge base.
+---
+# Knowledge base
+
+## Page format
+
+A page is a Markdown file under the configured prefix. rustyMind reads an optional header of
+bullet fields right after the title, and uses them for filtering and ranking:
+
+```markdown
+---
+title: Rotate the database password
+tags:
+  - runbook
+---
+* **kb-id:** `rotate-db-password`
+* **importance:** high
+* **tags:** runbook, database
+* **updated:** 2025-01-15T10:00:00+00:00
+* **summary:** Steps to rotate the primary database password without downtime.
+
+## Procedure
+...
+```
+
+| Field | Meaning |
+|---|---|
+| `kb-id` | Stable identifier of the page. |
+| `importance` | `low`, `medium`, `high` or `critical`; used to order listings. |
+| `tags` | Free tags for filtering. |
+| `summary` | One line shown in listings. |
+| `superseded-by` | Points at the page that replaced this one. |
+| `origin` | Who or what produced the page, for example `user` or `agent-run`. |
+
+A page is **archived** when its title starts with `ARCHIVE:`, it carries the `archive` tag, or
+it has `superseded-by`. Archived pages stay in git but are hidden from search and listings
+unless a client asks for them.
+
+## Searching
+
+`semantic_search` embeds the query and combines the nearest chunks with a BM25 keyword match
+by reciprocal rank fusion (`TEXT_WEIGHT` sets the keyword share). It returns the best chunk
+per page, with a snippet and which signals matched. `list_memories` lists pages by
+importance, `kb_read_page` reads a page or one section, and `kb_browse` lists paths.
+All of them are restricted to the caller's read scope.
+
+## Writing
+
+Writes go through one endpoint so that they can be checked and audited:
+
+- `kb_new`, `kb_update` and `kb_archive` write through the git host's contents API. The
+  page is rendered in a fixed shape, committed with a conventional message
+  (`kb: add <id>`, `kb: update <id>`, `kb: archive <id>`), and attributed in the audit log.
+- Content is scanned for secret-shaped values before the commit. A finding blocks the write
+  and reports line numbers and reasons, never the line itself. `kb_scan` runs the same check
+  on arbitrary text.
+- Nothing is ever deleted: archiving marks a page, it does not remove it.
+
+Writes are **off** unless `WRITE_GITEA_TOKEN` and `WRITE_REPO` are both set. A user can write
+only to repositories in their `write_repos`, and only to the one repository named in
+`WRITE_REPO`. Use a dedicated git identity with write access to that repository only.
+
+## Staleness report
+
+`kb_cleanup_report` lists pages whose `updated:` stamp is older than `CLEANUP_STALE_DAYS`
+(default 90) and archive candidates older than `CLEANUP_ARCHIVE_DAYS` (default 180). It only
+reports; it changes nothing.
+
+## Keeping an off-site copy
+
+An optional git mirror (`KB_MIRROR_*`) pushes the knowledge-base repositories to a dedicated
+remote with `git push --mirror`. The remote must be a repository used only for this, because
+every ref there is overwritten.

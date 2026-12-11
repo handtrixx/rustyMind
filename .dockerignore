@@ -1,0 +1,10 @@
+# Keep the build context small: cargo artifacts, secrets and state never
+# belong in the image build context.
+.git
+target
+data
+vault-data
+.env
+users.json
+*.log
+tests/parity.py
