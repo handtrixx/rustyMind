@@ -168,6 +168,9 @@ pub struct LiveSettings {
     /// Largest single file, and largest bundle, the `dist` module serves.
     pub dist_max_file_bytes: u64,
     pub dist_max_bundle_bytes: u64,
+    /// The repository (`owner/repo`) the `agent-config` module serves: `rules/agents.md`,
+    /// `hosts/<host>.md` and `skills/<name>/`. Empty = the module is not served.
+    pub agent_config_repo: String,
 }
 
 impl LiveSettings {
@@ -199,6 +202,10 @@ impl LiveSettings {
                 .map_err(|e| anyhow::anyhow!("DIST_BUNDLES: {e}"))?,
             dist_max_file_bytes: env_u64("DIST_MAX_FILE_BYTES", 2 * 1024 * 1024),
             dist_max_bundle_bytes: env_u64("DIST_MAX_BUNDLE_BYTES", 20 * 1024 * 1024),
+            agent_config_repo: env_str("AGENT_CONFIG_REPO", "")
+                .trim()
+                .trim_matches('/')
+                .to_string(),
         })
     }
 }
@@ -513,7 +520,7 @@ impl Config {
                     l.admin_hosts.clone()
                 }
             }
-            Module::KbRead | Module::KbWrite | Module::Dist => Vec::new(),
+            Module::KbRead | Module::KbWrite | Module::Dist | Module::AgentConfig => Vec::new(),
         }
     }
 
@@ -685,6 +692,7 @@ impl Config {
                     .collect::<Vec<_>>()
                     .join(","),
             ),
+            plain("AGENT_CONFIG_REPO", live.agent_config_repo.clone()),
             plain("DIST_MAX_FILE_BYTES", live.dist_max_file_bytes.to_string()),
             plain(
                 "DIST_MAX_BUNDLE_BYTES",

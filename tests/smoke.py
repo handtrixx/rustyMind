@@ -81,6 +81,27 @@ def main():
         tf.addfile(link)
     archive_bytes = buf.getvalue()
 
+    # A second stand-in repository for the agent-config module: rules, host notes, skills.
+    cfg_files = {
+        "rules/agents.md": b"---\nkind: agents\n---\n\n## Shared\n\nshared rules\n\n## Mac only skip\n\nlinux text\n",
+        "hosts/alpha-host.md": b"---\nkind: host\nskip-sections: Mac only\n---\nalpha-host note\n",
+        "hosts/beta-host.md": b"beta-host note\n",
+        "skills/alpha/SKILL.md": b"---\nname: alpha\ndescription: Use when alpha things come up.\n---\n\n# Alpha\n\nstep one\n",
+        "skills/alpha/references/api.md": b"api reference line\n" * 10,
+        "skills/alpha/assets/logo.png": png,
+        "skills/private/SKILL.md": b"---\nname: private\ndescription: Use when only scribe may know.\naudience: [scribe]\n---\nsecret procedure\n",
+        "skills/maconly/SKILL.md": b"---\nname: maconly\ndescription: Use when on a Mac.\nhosts: alpha-host\n---\nmac procedure\n",
+        "skills/broken/SKILL.md": b"---\nname: other\ndescription: x\n---\nbody\n",
+    }
+    cbuf = io.BytesIO()
+    with tarfile.open(fileobj=cbuf, mode="w:gz") as tf:
+        for path, data in cfg_files.items():
+            ti = tarfile.TarInfo("agentcfg-main/" + path)
+            ti.size, ti.mode = len(data), 0o644
+            tf.addfile(ti, io.BytesIO(data))
+    cfg_archive = cbuf.getvalue()
+    cfg_down = {"on": False}  # flip to simulate an unreachable configuration repository
+
     contents = {}  # path -> (bytes, sha) of the stand-in repository acme/kbw
     puts = []  # every PUT the write point made: (path, body, Authorization header)
     contents2, puts2 = {}, []  # the same for a second write repository, acme/kbw2
@@ -123,7 +144,16 @@ def main():
                     return self._json(404, {})
                 data, sha = store[path]
                 return self._json(200, {"content": base64.b64encode(data).decode(), "sha": sha, "encoding": "base64"})
-            if self.path.startswith("/api/v1/repos/acme/cfg/archive/"):
+            if self.path.startswith("/api/v1/repos/acme/agentcfg/archive/"):
+                if cfg_down["on"]:
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(cfg_archive)))
+                self.end_headers()
+                self.wfile.write(cfg_archive)
+            elif self.path.startswith("/api/v1/repos/acme/cfg/archive/"):
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(archive_bytes)))
                 self.end_headers()
@@ -239,7 +269,7 @@ def main():
                "--add-host", "host.docker.internal:host-gateway",
                "-e", f"GITEA_URL=http://host.docker.internal:{fake_port}",
                "-e", "DIST_BUNDLES=skills=acme/cfg:skills,rules=acme/cfg:rules,whole=acme/cfg",
-               "-e", "DIST_MAX_FILE_BYTES=100000", "-e", "DIST_MAX_BUNDLE_BYTES=1000000",
+               "-e", "AGENT_CONFIG_REPO=acme/agentcfg", "-e", "DIST_MAX_FILE_BYTES=100000", "-e", "DIST_MAX_BUNDLE_BYTES=1000000",
                "-e", "WRITE_GITEA_TOKEN=writer-token", "-e", "WRITE_REPOS=acme/kbw,acme/kbw2",
                "-e", f"OIDC_ISSUER={FakeIdp.issuer}", "-e", "OIDC_ALLOW_INSECURE_ISSUER=true", "-e", "OIDC_CLIENT_ID=rustymind",
                "-e", "OIDC_CLIENT_SECRET=idp-secret", "-e", "OIDC_REDIRECT_URL=http://127.0.0.1/auth/callback",
@@ -368,10 +398,10 @@ def main():
         print("-- modules: what each consumer sees")
         st, r = http("GET", "/v1/modules")
         mods = {m["name"]: m for m in r.get("modules", [])}
-        ok(sorted(mods) == ["admin", "dist", "kb-read", "kb-write", "mirror", "vault"] and all(m["enabled"] for m in mods.values()),
-           "six modules, all enabled", sorted(mods))
+        ok(sorted(mods) == ["admin", "agent-config", "dist", "kb-read", "kb-write", "mirror", "vault"] and all(m["enabled"] for m in mods.values()),
+           "seven modules, all enabled", sorted(mods))
         all_admin = tool_names("/mcp", admin)
-        ok(len(all_admin) == 37, "admin sees all 37 tools on /mcp", len(all_admin))
+        ok(len(all_admin) == 41, "admin sees all 41 tools on /mcp", len(all_admin))
         bob_tools = tool_names("/mcp", bob)
         ok("vault_get" in bob_tools and "semantic_search" in bob_tools and not any(t.startswith(("admin_", "kb_mirror", "vault_mirror", "vault_rewrap")) for t in bob_tools),
            "a normal user sees kb + vault but no admin/mirror tools", bob_tools)
@@ -396,7 +426,7 @@ def main():
 
         print("-- REST door: same tools, same answers")
         st, r = http("GET", "/v1/tools")
-        ok(st == 200 and len(r["tools"]) == 37 and all("input_schema" in t or "inputSchema" in t for t in r["tools"]), "GET /v1/tools lists tools with schemas", st)
+        ok(st == 200 and len(r["tools"]) == 41 and all("input_schema" in t or "inputSchema" in t for t in r["tools"]), "GET /v1/tools lists tools with schemas", st)
         st, r = http("GET", "/v1/tools?module=vault", token=bob)
         ok(st == 200 and all(t["module"] == "vault" for t in r["tools"]) and len(r["tools"]) == 8, "?module= filters, per user")
         st, r = http("POST", "/v1/tools/vault_put", body={"namespace": "rest", "key": "K", "value": "rest-value"})
@@ -454,7 +484,7 @@ def main():
         st, r = http("POST", "/v1/tools/admin_config", body={})
         cfgv = {v["name"]: v for v in r.get("variables", [])}
         ok(cfgv.get("GITEA_TOKEN", {}).get("secret") and cfgv["GITEA_TOKEN"]["value"] == "(set)" and "dummy" not in json.dumps(r), "admin_config masks secrets", cfgv.get("GITEA_TOKEN"))
-        ok(cfgv.get("MODULES", {}).get("value") == "kb-read,kb-write,vault,dist,mirror,admin", "admin_config shows the effective modules")
+        ok(cfgv.get("MODULES", {}).get("value") == "kb-read,kb-write,vault,dist,agent-config,mirror,admin", "admin_config shows the effective modules")
 
         print("-- CLI parity: every feature from a shell")
         ctl_bin = os.path.join(work, "rmctl")
@@ -598,6 +628,82 @@ def main():
         ok(st == 400 and "not a write repository" in json.dumps(r), "a repository that is not configured is refused even when named", (st, r))
         code, out, err = ctl("new", "via-cli", "--title", "Via CLI", "--body", "b", "--repo", "acme/kbw2", token=dual)
         ok(code == 0 and "kb/via-cli.md" in contents2, "rmctl new --repo", out + err)
+
+        print("-- agent-config: rules, host notes and skills over MCP")
+        toks = {}
+        for who, host in (("host-alpha-host", "alpha-host"), ("host-beta-host", "beta-host"), ("unbound", "")):
+            body_ = {"name": who, "modules": ["agent-config"]}
+            if host:
+                body_["host"] = host
+            st, r = http("POST", "/v1/tools/admin_user_set", body=body_)
+            ok(st == 200 and r.get("token"), "admin creates " + who + (" bound to host " + host if host else " without a host"), (st, r))
+            toks[who] = r["token"]
+        st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "bad-host", "host": "../etc"})
+        ok(st == 400 and "host" in json.dumps(r), "a host name that is not a plain name is refused", (st, r))
+        ok(any(u["name"] == "host-alpha-host" and u["host"] == "alpha-host" for u in http("POST", "/v1/tools/admin_users", body={})[1]["users"]), "the registry shows the host binding")
+        txt = lambda resp: resp.get("text", "")  # noqa: E731
+        st, r = http("POST", "/v1/tools/rules_get", token=toks["host-alpha-host"], body={})
+        ok(st == 200 and "This server is alpha-host." in txt(r) and "shared rules" in txt(r) and txt(r).rstrip().endswith("alpha-host note"), "rules_get renders the shared rules plus the host's own note", (st, r))
+        ok("Mac only skip" not in txt(r) and "linux text" not in txt(r), "...minus the sections the host note skips")
+        st, r = http("POST", "/v1/tools/rules_get", token=toks["host-beta-host"], body={})
+        ok("This server is beta-host." in txt(r) and "linux text" in txt(r) and txt(r).rstrip().endswith("beta-host note"), "another host gets its own note and the sections alpha-host skips", (st, r))
+        st, r = http("POST", "/v1/tools/rules_get", token=toks["host-beta-host"], body={"host": "alpha-host"})
+        ok(st == 403 or "cannot ask" in json.dumps(r), "a token bound to a host cannot read another host's rules", (st, r))
+        st, r = http("POST", "/v1/tools/rules_get", token=toks["unbound"], body={})
+        ok("not bound to a host" in txt(r) and "alpha-host note" not in txt(r), "an unbound token gets the shared rules and says so", (st, r))
+        st, r = http("POST", "/v1/tools/rules_get", token=toks["unbound"], body={"host": "alpha-host"})
+        ok(txt(r).rstrip().endswith("alpha-host note"), "...and may name a host", (st, r))
+        st, r = http("POST", "/v1/tools/host_note_get", token=toks["host-alpha-host"], body={})
+        ok(txt(r).strip() == "alpha-host note", "host_note_get returns the note alone", (st, r))
+        st, r = http("POST", "/v1/tools/host_note_get", token=toks["unbound"], body={"host": "nowhere"})
+        ok(st == 400 and "alpha-host, beta-host" in json.dumps(r), "an unknown host lists the hosts that have a note", (st, r))
+        # the skill tool: the index is the description, filtered per caller
+        def skill_desc(tok):
+            st_, r_ = http("GET", "/v1/tools", token=tok)
+            return [t for t in r_.get("tools", []) if t["name"] == "skill"]
+        d = skill_desc(toks["host-alpha-host"])
+        ok(len(d) == 1 and "- alpha: Use when alpha things come up." in d[0]["description"] and "- maconly: Use when on a Mac." in d[0]["description"], "the skill tool's description is the index of the caller's skills", d[:1])
+        ok("private" not in d[0]["description"] and "broken" not in d[0]["description"], "...without skills for other audiences and without broken ones")
+        d2 = skill_desc(toks["host-beta-host"])
+        ok("alpha" in d2[0]["description"] and "maconly" not in d2[0]["description"], "a skill for one host is not listed on another")
+        d3 = http("GET", "/v1/tools", token=scribe)[1]["tools"]
+        ok(any("- private:" in t["description"] for t in d3 if t["name"] == "skill"), "the audience named in a skill sees it in its own index")
+        st, r = http("POST", "/v1/tools/skill", token=toks["host-alpha-host"], body={"name": "alpha"})
+        ok(st == 200 and "# Skill: alpha" in txt(r) and "step one" in txt(r) and "references/api.md (190 bytes)" in txt(r) and "name: alpha" not in txt(r), "skill(name) returns the instructions without frontmatter and lists the reference files", (st, r))
+        st, r = http("POST", "/v1/tools/skill", token=toks["host-alpha-host"], body={"name": "private"})
+        ok(st == 400 and "secret procedure" not in json.dumps(r) and "available:" in json.dumps(r), "a skill for another audience is not loadable and not revealed", (st, r))
+        st, r = http("POST", "/v1/tools/skill", token=toks["host-alpha-host"], body={})
+        ok("- alpha:" in txt(r) and "- private" not in txt(r), "skill with no name lists the caller's skills")
+        st, r = http("POST", "/v1/tools/skill_file", token=toks["host-alpha-host"], body={"name": "alpha", "path": "references/api.md", "limit": 40})
+        ok(st == 200 and "offset=40" in txt(r) and txt(r).startswith("api reference line"), "skill_file pages a long file", (st, r))
+        st, r = http("POST", "/v1/tools/skill_file", token=toks["host-alpha-host"], body={"name": "alpha", "path": "references/api.md", "offset": 40, "limit": 100000})
+        ok(st == 200 and "offset=" not in txt(r) and txt(r).count("api reference line") >= 7, "...and continues from the offset", (st, r))
+        st, r = http("POST", "/v1/tools/skill_file", token=toks["host-alpha-host"], body={"name": "alpha", "path": "assets/logo.png"})
+        ok(st == 400 and "not text" in json.dumps(r), "a binary file is refused, not mangled", (st, r))
+        st, r = http("POST", "/v1/tools/skill_file", token=toks["host-alpha-host"], body={"name": "alpha", "path": "../rules/agents.md"})
+        ok(st == 400 and "has no file" in json.dumps(r), "a path outside the skill is refused", (st, r))
+        st, r = http("POST", "/v1/tools/skill_file", token=toks["host-alpha-host"], body={"name": "private", "path": "SKILL.md"})
+        ok(st == 400, "skill_file follows the audience too", (st, r))
+        st, r = http("POST", "/v1/tools/skill", token=admin, body={"name": "private"})
+        ok(st == 200 and "secret procedure" in txt(r), "an admin sees every audience")
+        st, r = http("POST", "/v1/tools/skill", token=scribe, body={"name": "private"})
+        ok(st == 200 and "secret procedure" in txt(r), "the audience named in the skill can load it")
+        # the module follows the usual gate: a user without it does not see the tools
+        ok(not any(t in tool_names("/mcp", reader) for t in ("rules_get", "skill", "skill_file", "host_note_get")), "a user limited to kb-read does not even see the agent-config tools")
+        ok({"rules_get", "host_note_get", "skill", "skill_file"} == {t for t in tool_names("/mcp/agent-config", admin)}, "the module has its own endpoint /mcp/agent-config")
+        # an unreachable repository: the last good copy is served and flagged
+        cfg_down["on"] = True
+        time.sleep(62)  # the parsed copy is reused for 30 s and the archive for 60 s; after that the repository is asked again
+        st, r = http("POST", "/v1/tools/rules_get", token=toks["host-alpha-host"], body={})
+        ok(st == 200 and "last good copy" in txt(r) and "This server is alpha-host." in txt(r), "an unreachable repository serves the last good copy, flagged", (st, r))
+        cfg_down["on"] = False
+        st, r = http("POST", "/v1/tools/rules_get", token=toks["host-alpha-host"], body={})
+        ok(st == 200 and "last good copy" not in txt(r), "...and recovers by itself", (st, r))
+        st, r = http("POST", "/v1/tools/admin_audit", body={"limit": 200})
+        acts = {x["action"] for x in r.get("rows", [])}
+        ok({"rules-get", "skill-get", "skill-file"} <= acts, "loads are audited", sorted(acts))
+        for who in ("host-alpha-host", "host-beta-host", "unbound"):
+            http("POST", "/v1/tools/admin_user_delete", body={"name": who})
 
         print("-- two tenants on one server: separate read scope, write scope, vault and no administration")
         tokens = {}
@@ -925,7 +1031,7 @@ def main():
         st, r = http("POST", "/v1/tools/admin_setting_set", body={"key": "MODULES", "value": "kb-read,vault"})
         _, r2, sv = settings_view()
         ok(st == 200 and r.get("restart_required") is True and r2["pending_restart"] == ["MODULES"] and sv["MODULES"]["pending_restart"] is True, "a setting that needs a restart says so", (r, r2["pending_restart"]))
-        ok(http("GET", "/v1/modules")[1]["modules"][0]["enabled"] is True and len(http("GET", "/v1/modules")[1]["modules"]) == 6, "...and the running modules do not change until then")
+        ok(http("GET", "/v1/modules")[1]["modules"][0]["enabled"] is True and len(http("GET", "/v1/modules")[1]["modules"]) == 7, "...and the running modules do not change until then")
         http("POST", "/v1/tools/admin_setting_unset", body={"key": "MODULES"})
         _, r2, sv = settings_view()
         ok(r2["pending_restart"] == [], "putting it back clears the pending restart")

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rules, host notes and skills - rustyMind</title>
+<meta name="description" content="Serve agent rules, per-host notes and skills from one git repository over MCP, with no files on the hosts and no sync.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body class="doc">
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <a class="brand" href="index.html" aria-label="rustyMind home"><img src="assets/logo.svg" alt="" width="28" height="28"><span>rustyMind</span></a>
+  <nav class="top-nav" aria-label="Primary"><a href="quickstart.html">Quickstart</a><a href="security.html">Security</a><a href="reference-tools.html">Reference</a><a href="https://github.com/handtrixx/rustyMind">GitHub</a></nav>
+</header>
+<div class="layout">
+<nav class="side" aria-label="Documentation">
+<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="clients.html">Connect a client</a></li><li><a href="modules.html">Modules</a></li><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="vault.html">Vault</a></li><li><a href="ci.html">Use it from CI and scripts</a></li><li><a href="dist.html">Sync files to hosts</a></li><li><a href="gui.html">Web GUI</a></li><li><a href="oidc.html">Sign in with OpenID Connect</a></li><li><a href="settings.html">Change settings at run time</a></li><li><a href="skills.html" aria-current="page">Rules, host notes and skills</a></li><li><a href="users.html">Users and tokens</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html">Security model</a></li><li><a href="admin.html">Administering rustyMind</a></li><li><a href="operations.html">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools and modules</a></li><li><a href="reference-cli.html">CLI</a></li><li><a href="reference-settings.html">Settings</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
+</nav>
+<main id="main">
+<h1 id="rules-host-notes-and-skills">Rules, host notes and skills</h1>
+<p>Agents need three kinds of standing instructions: <strong>rules</strong> that apply everywhere, a <strong>note per host</strong> (what this machine is, what it can reach), and <strong>skills</strong> (short, tested procedures for a kind of task). Usually they are files copied to every machine and kept in step by a timer. rustyMind serves them over MCP instead: one repository is the store, rustyMind is the only door to it, and a host or an agent needs nothing but its token.</p>
+<ul><li>Nothing is synced. A change is visible to every agent within about half a minute.</li><li>Nothing is cloned. Hosts hold no copy and no git credential for the repository.</li><li>Each token sees only what it may: its own host's note, the skills meant for it.</li></ul>
+<p>This is the <code>agent-config</code> <a href="modules.html">module</a>. It is served only where <code>AGENT_CONFIG_REPO</code> is set.</p>
+<h2 id="the-repository"><a class="anchor" href="#the-repository" aria-label="Link to this section">#</a>The repository</h2>
+<pre><code>rules/agents.md            the shared rules
+hosts/&lt;host&gt;.md            one note per host
+skills/&lt;name&gt;/SKILL.md     one directory per skill, with any reference files beside it</code></pre>
+<p><code>AGENT_CONFIG_REPO=owner/repo</code> (a <a href="settings.html">setting</a>, changeable at run time) names it, and the service's git token must be able to read it. The repository is read through the same archive call as the knowledge-base repositories, parsed once and reused for 30 seconds. If it cannot be reached, the last good copy is served and the answer says so.</p>
+<h2 id="rules-and-host-notes"><a class="anchor" href="#rules-and-host-notes" aria-label="Link to this section">#</a>Rules and host notes</h2>
+<p><code>rules/agents.md</code> holds the shared rules. <code>hosts/&lt;host&gt;.md</code> holds the note for one host and may start with <code>skip-sections: Heading one; Heading two</code> in its frontmatter to leave shared sections out for that host.</p>
+<p>The tool <code>rules_get</code> returns the shared rules followed by the caller's host note as one text:</p>
+<pre><code># AGENTS.md - Agent instructions for the /data workspace
+
+This server is &lt;host&gt;.
+
+
+&lt;the shared rules, minus the skipped sections&gt;
+
+## Host-specific notes (&lt;host&gt;)
+
+&lt;the host note&gt;</code></pre>
+<p>Which host? A user in the <a href="users.html">registry</a> can be <strong>bound to a host</strong> (<code>"host": "laptop"</code>, or <code>rmctl users set &lt;name&gt; --host laptop</code>); that user's token gets that host's note. A token bound to a host cannot ask for another host's; an admin can; a token with no binding may name one (<code>host</code>). With no host at all, only the shared rules come back, and the text says so. <code>host_note_get</code> returns the note on its own.</p>
+<h3 id="the-stub"><a class="anchor" href="#the-stub" aria-label="Link to this section">#</a>The stub</h3>
+<p>The one thing a client must hold locally is a file that tells the agent to ask. It never changes, so nothing needs syncing:</p>
+<pre class="lang-markdown"><code># Agent rules
+
+At the start of every session call the MCP tool `rules_get` and follow what it returns.
+If rustyMind cannot be reached, say so and continue with care.</code></pre>
+<h2 id="skills"><a class="anchor" href="#skills" aria-label="Link to this section">#</a>Skills</h2>
+<p>A skill is a directory with a <code>SKILL.md</code>:</p>
+<pre class="lang-markdown"><code>---
+name: backup-health
+description: Use when asked whether the backups are healthy, or before restore work.
+audience: [alice-agent]
+hosts: [server1]
+---
+# Backup health
+...the procedure, with the commands, in plain markdown...</code></pre>
+<div class="table-wrap"><table><thead><tr><th scope="col">Frontmatter</th><th scope="col">Meaning</th></tr></thead><tbody><tr><td><code>name</code></td><td>must equal the directory name (letters, digits, <code>-</code>, <code>_</code>)</td></tr><tr><td><code>description</code></td><td>required, one or two sentences that start with "Use when": this is the trigger</td></tr><tr><td><code>audience</code></td><td>optional: user names that may use the skill; empty or <code>*</code> means everyone; an admin sees all</td></tr><tr><td><code>hosts</code></td><td>optional: only listed for tokens bound to one of these hosts (other tokens can still load it by name)</td></tr><tr><td><code>origin</code></td><td>optional note, for example <code>external</code> for an imported third-party skill</td></tr></tbody></table></div>
+<p>A skill that is broken (no <code>SKILL.md</code>, no description, a name that differs from its directory) is left out and logged, never half-served.</p>
+<h3 id="how-an-agent-finds-and-loads-a-skill"><a class="anchor" href="#how-an-agent-finds-and-loads-a-skill" aria-label="Link to this section">#</a>How an agent finds and loads a skill</h3>
+<p>The tool <code>skill</code> has <strong>the list of the caller's skills in its description</strong>, generated for each caller every time tools are listed. A model therefore sees every skill's name and trigger at the start of a session, in any MCP client, with no local skills folder. This is the same idea as a local skill list: only names and triggers are always in context, and the procedure itself costs context only when used.</p>
+<ul><li><code>skill</code> with a <code>name</code> returns that skill's instructions (without the frontmatter) and lists its reference files.</li><li><code>skill</code> with no name lists the skills again.</li><li><code>skill_file</code> returns one reference file as text, in pages when it is long (<code>offset</code>, <code>limit</code>). Scripts come back as text; the agent writes them to a temporary file to run them. Files that are not text cannot be shown.</li></ul>
+<p>A skill outside the caller's audience is neither listed nor loadable, and the error does not reveal that it exists. Descriptions are clipped to 300 characters in the list, and the list names at most 60 skills (the rest are available through <code>skill</code> with no name).</p>
+<h2 id="from-a-shell"><a class="anchor" href="#from-a-shell" aria-label="Link to this section">#</a>From a shell</h2>
+<pre class="lang-bash"><code>rmctl rules --host laptop         # the rendered rules of a host (default: the host of your token)
+rmctl host-note                   # the note of your host on its own
+rmctl skills                      # the skills you may use
+rmctl skill backup-health         # one skill
+rmctl skill backup-health --file references/api.md --offset 60000   # a reference file, second page</code></pre>
+<p>The same tools are REST calls (<code>POST /v1/tools/rules_get</code> and so on, see the <a href="reference-tools.html">tool reference</a>) and are listed on the Tools page of the <a href="gui.html">GUI</a>. Every load is written to the <a href="security.html">audit log</a> as <code>rules-get</code>, <code>skill-get</code> or <code>skill-file</code> with the user and the name, never the text.</p>
+<h2 id="who-may-use-it"><a class="anchor" href="#who-may-use-it" aria-label="Link to this section">#</a>Who may use it</h2>
+<p>The module is <code>agent-config</code>; a user whose <code>modules</code> list omits it does not see the tools. Reading needs no write scope, and nothing in this module changes the repository. Editing the files in git is how the content changes today.</p>
+</main>
+</div>
+<footer class="foot"><p>rustyMind 0.10.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+</body>
+</html>

@@ -17,6 +17,7 @@ three levels allow it.
 | `kb-write` | create, update, archive and scan pages through the audited write point | no |
 | `vault` | store, read, version, restore and share secrets | no |
 | `dist` | serve git-backed file bundles (skills, rules, configuration templates) to the hosts that sync them | no |
+| `agent-config` | the agent rules (rendered per host), host notes and skills from one git repository, over MCP only; served where `AGENT_CONFIG_REPO` is set (see [Rules, host notes and skills](skills.html)) | no |
 | `mirror` | the optional one-way mirrors (vault to Vaultwarden, repositories to a git remote) | yes |
 | `admin` | users and tokens, audit log, effective configuration, key re-wrap | yes |
 
@@ -25,7 +26,7 @@ parameters. It is generated from the code, so it is always current.
 
 ## Level 1: the instance
 
-Set `MODULES` to a comma-separated list. An empty value enables all six.
+Set `MODULES` to a comma-separated list. An empty value enables all seven.
 
 ```bash
 # a read-only knowledge-base server: no writes, no vault, no admin
@@ -44,7 +45,7 @@ Every enabled module also has its own MCP endpoint, next to the combined one:
 | URL | Serves |
 |---|---|
 | `/mcp` | every enabled module the caller may use |
-| `/mcp/kb-read`, `/mcp/kb-write`, `/mcp/vault`, `/mcp/dist`, `/mcp/mirror`, `/mcp/admin` | only that module |
+| `/mcp/kb-read`, `/mcp/kb-write`, `/mcp/vault`, `/mcp/dist`, `/mcp/agent-config`, `/mcp/mirror`, `/mcp/admin` | only that module |
 
 The path of `/mcp` is `MCP_PATH`. A client that only needs to search the knowledge base can be
 pointed at `/mcp/kb-read`: the model never sees a vault tool, and the server would refuse the
@@ -99,6 +100,7 @@ The [web GUI](gui.html) shows the same in its sidebar.
 | Agent that only reads knowledge | `/mcp/kb-read` | `modules: ["kb-read"]`, `collections` set |
 | Agent that also records what it learned | `/mcp` | `modules: ["kb-read", "kb-write"]`, `write_repos` set |
 | Server that fetches its secrets at start | REST or `rmvault` | `modules: ["vault"]` |
+| Agent that reads its rules and skills | MCP (`rules_get`, `skill`) or `rmctl rules` | `modules: ["agent-config"]`, user bound to a host (see [Rules, host notes and skills](skills.html)) |
 | Host that keeps skills and rules in step | REST or `rmctl sync` | `modules: ["dist"]`, `bundles` set (see [Sync files to hosts](dist.html)) |
 | You, managing everything | `/mcp` and the web GUI | `admin: true` |
 

@@ -23,6 +23,7 @@ pub enum Module {
     KbWrite,
     Vault,
     Dist,
+    AgentConfig,
     Mirror,
     Admin,
 }
@@ -51,6 +52,12 @@ pub const MODULES: &[(Module, &str, &str, bool)] = &[
         Module::Dist,
         "dist",
         "Serve git-backed file bundles (skills, rules, configuration templates) with hashes and file modes to the hosts that sync them.",
+        false,
+    ),
+    (
+        Module::AgentConfig,
+        "agent-config",
+        "Serve the agent rules (rendered per host), host notes and skills from one configuration repository, over MCP only.",
         false,
     ),
     (
@@ -91,6 +98,10 @@ pub const TOOL_MODULES: &[(&str, Module)] = &[
     ("dist_list", Module::Dist),
     ("dist_manifest", Module::Dist),
     ("dist_get", Module::Dist),
+    ("rules_get", Module::AgentConfig),
+    ("host_note_get", Module::AgentConfig),
+    ("skill", Module::AgentConfig),
+    ("skill_file", Module::AgentConfig),
     ("vault_mirror", Module::Mirror),
     ("kb_mirror", Module::Mirror),
     ("admin_users", Module::Admin),
@@ -287,6 +298,7 @@ mod tests {
             modules: mods.to_vec(),
             bundles: vec![],
             operator: false,
+            host: String::new(),
         }
     }
 

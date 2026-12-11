@@ -1759,6 +1759,7 @@ mod tests {
             modules: vec![],
             bundles: vec![],
             operator: false,
+            host: String::new(),
             name: name.into(),
             admin,
             collections: vec![],

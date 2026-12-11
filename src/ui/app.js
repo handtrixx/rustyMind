@@ -530,13 +530,14 @@ async function usersView() {
       h("button", { on: { click: () => endElevation(e.user) } }, "End now")))));
   out.append(
     h("div", { class: "tablewrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, ["Name", "Role", "Modules", "Read scope", "Write scope", "Bundles", "Sign-in", "Token", ""].map((c) => h("th", { scope: "col" }, c)))),
+      h("thead", {}, h("tr", {}, ["Name", "Role", "Modules", "Read scope", "Write scope", "Bundles", "Host", "Sign-in", "Token", ""].map((c) => h("th", { scope: "col" }, c)))),
       h("tbody", {}, r.users.map((u) => h("tr", {},
         h("td", {}, h("strong", { text: u.name })), h("td", {}, u.admin ? h("span", { class: "chip ok" }, "admin") : u.operator ? h("span", { class: "chip" }, "operator") : "-", elevByUser.has(u.name) ? h("span", { class: "chip warn" }, "elevated") : null),
         h("td", {}, u.modules.length ? u.modules.map((m) => h("span", { class: "chip", text: m })) : h("span", { class: "muted small" }, "all")),
         h("td", { class: "small", text: u.collections.length ? u.collections.join(", ") : "all repositories" }),
         h("td", { class: "small", text: u.write_repos.length ? u.write_repos.join(", ") : "none" }),
         h("td", { class: "small", text: u.bundles.length ? u.bundles.join(", ") : "all" }),
+        h("td", { class: "small", text: u.host || "-" }),
         h("td", { class: "small", text: u.oidc.length ? u.oidc.join(", ") : "token only" }),
         h("td", {}, h("code", { text: u.token_fp })),
         h("td", { class: "actions" }, h("button", { on: { click: () => userDialog(u) } }, "Edit"), " ",
@@ -585,6 +586,7 @@ async function usersView() {
       writes: h("input", { type: "text", id: "uw", value: u ? u.write_repos.join(", ") : "", placeholder: "empty = none" }),
       bundles: h("input", { type: "text", id: "ub", value: u ? u.bundles.join(", ") : "", placeholder: "empty = every bundle" }),
       oidc: h("input", { type: "text", id: "uo", value: u ? u.oidc.join(", ") : "", placeholder: "sub:<subject>, email:<address>" }),
+      host: h("input", { type: "text", id: "uh", value: u ? (u.host || "") : "", placeholder: "for example laptop; empty = not bound to a host" }),
     };
     const mods = state.modules.map((m) => ({ m, box: h("input", { type: "checkbox", id: "um-" + m.name, checked: u ? u.modules.includes(m.name) : false }) }));
     const split = (s) => s.split(",").map((x) => x.trim()).filter(Boolean);
@@ -596,11 +598,12 @@ async function usersView() {
       h("div", { class: "field" }, h("label", { for: "uw" }, "Write scope (repositories)"), f.writes),
       h("div", { class: "field" }, h("label", { for: "ub" }, "File bundles (dist module)"), f.bundles),
       h("div", { class: "field" }, h("label", { for: "uo" }, "OIDC identities that may sign in as this user"), f.oidc),
+      h("div", { class: "field" }, h("label", { for: "uh" }, "Host this token belongs to (selects the host note of the agent rules)"), f.host),
       h("fieldset", {}, h("legend", { text: "Modules" }), h("p", { class: "small muted" }, "Tick the modules this user may use. Nothing ticked means every enabled module."),
         ...mods.map(({ m, box }) => h("div", { class: "field" }, h("label", { class: "check", for: "um-" + m.name }, box, h("span", {}, h("code", { text: m.name }), " " + m.description))))),
       h("div", { class: "row" },
         h("button", { class: "primary", on: { click: async () => {
-          const body = { name: f.name.value.trim(), admin: f.admin.checked, operator: f.operator.checked, collections: split(f.cols.value), write_repos: split(f.writes.value), bundles: split(f.bundles.value), oidc: split(f.oidc.value), modules: mods.filter((x) => x.box.checked).map((x) => x.m.name) };
+          const body = { name: f.name.value.trim(), admin: f.admin.checked, operator: f.operator.checked, collections: split(f.cols.value), write_repos: split(f.writes.value), bundles: split(f.bundles.value), oidc: split(f.oidc.value), host: f.host.value.trim(), modules: mods.filter((x) => x.box.checked).map((x) => x.m.name) };
           const x = await run("Save", () => tool("admin_user_set", body));
           if (x) {
             dlg.close();

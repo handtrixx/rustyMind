@@ -3,6 +3,18 @@
 All notable changes to rustyMind are listed here, newest first. Versions follow Cargo
 (`0.x`: the interface may still change between minor versions).
 
+## 0.10.0
+
+- New module `agent-config`: the agent rules, per-host notes and skills are served over MCP from one git
+  repository (`AGENT_CONFIG_REPO`, laid out as `rules/agents.md`, `hosts/<host>.md`, `skills/<name>/`),
+  with no files on the hosts and no sync. Tools: `rules_get` (shared rules plus the caller's host note,
+  rendered like the old `mem render`), `host_note_get`, `skill` (its description is the index of the skills
+  the caller may use, generated per caller on every tool listing) and `skill_file` (reference files, paged).
+  Skills can carry `audience` and `hosts` in their frontmatter; an unreachable repository is served from the
+  last good copy, flagged. Users can be bound to a host (`host`, `rmctl users set --host`). `rmctl rules`,
+  `host-note`, `skills` and `skill`. Tool listings are marked `Private` for caching now that they differ by
+  caller.
+
 ## 0.9.1
 
 - The client activity list ("last seen") is ordered by instant, not by the text of the timestamp: after a

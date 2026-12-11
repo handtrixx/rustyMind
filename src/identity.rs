@@ -45,6 +45,10 @@ pub struct UserEntry {
     /// while an administrator has granted it a time-boxed elevation.
     #[serde(default)]
     pub operator: bool,
+    /// The host this token belongs to (a name such as `laptop`): it picks the host note that
+    /// `rules_get` appends to the shared rules. Empty = not bound to a host.
+    #[serde(default)]
+    pub host: String,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +62,7 @@ pub struct Principal {
     /// Empty = every configured `dist` bundle.
     pub bundles: Vec<String>,
     pub operator: bool,
+    pub host: String,
 }
 
 impl Principal {
@@ -100,6 +105,7 @@ fn principal_of_entry(entry: &UserEntry) -> Principal {
         modules: modules::parse_list(&entry.modules).unwrap_or_default(),
         bundles: entry.bundles.clone(),
         operator: entry.operator,
+        host: entry.host.clone(),
     }
 }
 
@@ -115,6 +121,7 @@ pub struct UserView {
     pub bundles: Vec<String>,
     pub oidc: Vec<String>,
     pub operator: bool,
+    pub host: String,
     pub token_fp: String,
 }
 
@@ -137,6 +144,16 @@ pub struct UserSpec {
     pub oidc: Option<Vec<String>>,
     #[serde(default)]
     pub operator: Option<bool>,
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
+/// A host name: letters, digits, `.`, `_`, `-` (it names a file under `hosts/`), at most 64.
+pub fn valid_host_name(h: &str) -> bool {
+    h.len() <= 64
+        && !h.starts_with('.')
+        && h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 pub fn token_fingerprint(token: &str) -> String {
@@ -270,6 +287,7 @@ impl Registry {
                 bundles: u.bundles,
                 oidc: u.oidc,
                 operator: u.operator,
+                host: u.host,
             })
             .collect()
     }
@@ -309,6 +327,13 @@ impl Registry {
     /// scopes (returns None). Refuses anything that would leave the registry without
     /// an admin.
     pub async fn set_user(&self, spec: UserSpec) -> Result<Option<String>, String> {
+        if let Some(h) = &spec.host {
+            if !valid_host_name(h) {
+                return Err(format!(
+                    "host {h:?}: use letters, digits, '.', '_' or '-' (at most 64)"
+                ));
+            }
+        }
         if !valid_user_name(&spec.name) {
             return Err("name must be 1-64 characters of letters, digits, '.', '_' or '-'".into());
         }
@@ -352,6 +377,9 @@ impl Registry {
                 if let Some(op) = spec.operator {
                     u.operator = op;
                 }
+                if let Some(h) = spec.host {
+                    u.host = h;
+                }
             }
             None => {
                 created = true;
@@ -367,6 +395,7 @@ impl Registry {
                     bundles: spec.bundles.unwrap_or_default(),
                     oidc: spec.oidc.unwrap_or_default(),
                     operator: spec.operator.unwrap_or(false),
+                    host: spec.host.unwrap_or_default(),
                 });
             }
         }
@@ -517,6 +546,7 @@ mod tests {
             modules: vec![],
             bundles: vec![],
             operator: false,
+            host: String::new(),
         }
     }
 

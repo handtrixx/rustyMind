@@ -906,6 +906,7 @@ mod tests {
             bundles: vec![],
             oidc: oidc.iter().map(|s| s.to_string()).collect(),
             operator: false,
+            host: String::new(),
         }
     }
 

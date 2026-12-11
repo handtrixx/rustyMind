@@ -41,6 +41,8 @@ pub struct RustyMind {
     pub mirror: Arc<VaultwardenMirror>,
     pub kbmirror: Arc<KbMirror>,
     pub registry: Arc<Registry>,
+    /// The parsed agent-config repository (see `agentcfg.rs`).
+    pub agentcfg: Arc<crate::agentcfg::AgentConfigCache>,
     pub cfg: Config,
     /// The runtime settings (edited through the admin tools).
     pub settings: Arc<crate::settings::Settings>,
@@ -1006,7 +1008,10 @@ impl RustyMind {
 impl RustyMind {
     /// All tools: the core router plus the admin and dist modules' own routers.
     pub fn build_router() -> ToolRouter<RustyMind> {
-        Self::tool_router() + Self::admin_tool_router() + Self::dist_tool_router()
+        Self::tool_router()
+            + Self::admin_tool_router()
+            + Self::dist_tool_router()
+            + Self::agentcfg_tool_router()
     }
 
     /// May the caller use `tool` on this endpoint right now? The single gate behind
@@ -1034,7 +1039,17 @@ impl RustyMind {
         if listed {
             ctx.elevated = true;
         }
-        modules::check_tool_ctx(&self.cfg, self.scope, principal, host, tool, &ctx)
+        modules::check_tool_ctx(&self.cfg, self.scope, principal, host, tool, &ctx)?;
+        // A module that serves a repository is not advertised where none is configured.
+        if modules::module_of(tool) == Some(Module::AgentConfig)
+            && self.cfg.live_settings().agent_config_repo.is_empty()
+        {
+            return Err(
+                "the agent-config module is not configured on this server (AGENT_CONFIG_REPO)"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     /// Tools the caller may use here, as (tool, module, description, input schema).
@@ -1044,6 +1059,18 @@ impl RustyMind {
             .into_iter()
             .filter(|t| self.tool_gate(parts, &t.name, true).is_ok())
             .collect()
+    }
+
+    /// [`visible_tools`], with the `skill` tool's description replaced by the index of the
+    /// skills this caller may use (so a model sees the triggers without any local file).
+    pub async fn visible_tools_described(&self, parts: &Parts) -> Vec<rmcp::model::Tool> {
+        let mut tools = self.visible_tools(parts);
+        if let Some(t) = tools.iter_mut().find(|t| t.name == "skill") {
+            if let Some(d) = self.skill_tool_description(parts).await {
+                t.description = Some(std::borrow::Cow::Owned(d));
+            }
+        }
+        tools
     }
 
     /// Run one tool by name with JSON arguments: the REST door. Same gate, same
@@ -1089,6 +1116,10 @@ impl RustyMind {
             "vault_rewrap" => run!(vault_rewrap),
             "vault_mirror" => run!(vault_mirror),
             "kb_mirror" => run!(kb_mirror),
+            "rules_get" => run!(rules_get),
+            "host_note_get" => run!(host_note_get),
+            "skill" => run!(skill),
+            "skill_file" => run!(skill_file),
             "dist_list" => run!(dist_list, none),
             "dist_manifest" => run!(dist_manifest),
             "dist_get" => run!(dist_get),
@@ -1123,7 +1154,7 @@ impl ServerHandler for RustyMind {
         // Only what the caller may use: a client (and the model behind it) never pays
         // for, or is tempted by, tools it cannot run.
         let tools = match context.extensions.get::<Parts>() {
-            Some(parts) => self.visible_tools(parts),
+            Some(parts) => self.visible_tools_described(parts).await,
             None => Vec::new(),
         };
         let supports_cache_hints = context
@@ -1135,7 +1166,7 @@ impl ServerHandler for RustyMind {
             meta: None,
             next_cursor: None,
             ttl_ms: supports_cache_hints.then_some(0),
-            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Private),
         })
     }
 
@@ -1238,6 +1269,7 @@ mod module_tests {
             modules: vec![],
             bundles: vec![],
             operator: false,
+            host: String::new(),
         }
     }
 

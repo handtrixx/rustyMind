@@ -8,6 +8,7 @@
 //! read the same extension directly. Task-locals do NOT cross rmcp's handler tasks.
 
 mod admin;
+mod agentcfg;
 mod chunker;
 mod cidr;
 mod cleanup;
@@ -717,7 +718,8 @@ async fn rest_tools(
     }
     let tools: Vec<serde_json::Value> = state
         .server
-        .visible_tools(&parts)
+        .visible_tools_described(&parts)
+        .await
         .into_iter()
         .filter_map(|t| {
             let module = modules::module_of(&t.name)?;
@@ -1098,6 +1100,7 @@ async fn main() -> anyhow::Result<()> {
         mirror: mirror.clone(),
         kbmirror: kbmirror.clone(),
         registry: registry.clone(),
+        agentcfg: Arc::new(agentcfg::AgentConfigCache::default()),
         cfg: (*cfg).clone(),
         settings: settings.clone(),
         scope: None,

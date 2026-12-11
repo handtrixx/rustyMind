@@ -61,7 +61,7 @@ const fn key(
 /// Every setting that can be edited at run time. Secrets are not here: they stay in the
 /// environment (or a secrets file) and are never shown or stored by this mechanism.
 pub const KEYS: &[KeyDef] = &[
-    key("MODULES", Kind::List, true, "", "Modules this instance serves (kb-read, kb-write, vault, dist, mirror, admin). Empty = all."),
+    key("MODULES", Kind::List, true, "", "Modules this instance serves (kb-read, kb-write, vault, dist, agent-config, mirror, admin). Empty = all."),
     key("UI_ENABLED", Kind::Bool, true, "true", "Serve the web GUI at /ui."),
     key("WRITE_REPOS", Kind::List, false, "", "Repositories the knowledge-base write tools may commit to. A user also needs the repository in their own write_repos."),
     key("VAULT_HOSTS", Kind::List, false, "", "Hosts that may reach the vault and the mirrors. Empty = every allowed host."),
@@ -70,6 +70,7 @@ pub const KEYS: &[KeyDef] = &[
     key("ADMIN_ALLOWED_CIDRS", Kind::List, false, "", "When set, the admin module is served only to client addresses in these ranges (203.0.113.0/24, 2001:db8::/32 or a single address). Empty = no address rule."),
     key("VAULT_ALLOWED_CIDRS", Kind::List, false, "", "When set, the vault and the mirrors are served only to client addresses in these ranges. Empty = no address rule."),
     key("ADMIN_REQUIRE_SESSION", Kind::Bool, false, "false", "The admin module accepts only a signed-in OpenID Connect session (with its step-up), not a token. Needs sign-in to be configured."),
+    key("AGENT_CONFIG_REPO", Kind::Str, false, "", "Repository (owner/repo) with rules/agents.md, hosts/<host>.md and skills/<name>/ that the agent-config module serves. Empty = the module is not served."),
     key("DIST_BUNDLES", Kind::List, false, "", "File bundles the dist module serves, as name=owner/repo[:path]."),
     key("DIST_MAX_FILE_BYTES", Kind::Int, false, "2097152", "Largest single file the dist module serves."),
     key("DIST_MAX_BUNDLE_BYTES", Kind::Int, false, "20971520", "Largest bundle the dist module serves."),

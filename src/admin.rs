@@ -41,6 +41,10 @@ pub struct UserSetParams {
     /// ADMIN_REQUIRE_SESSION it can change things only while it holds an elevation.
     #[serde(default)]
     pub operator: Option<bool>,
+    /// The host this user's token belongs to (for example `laptop`): it selects the host note
+    /// that `rules_get` returns with the shared rules. Empty text removes the binding.
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -269,8 +273,8 @@ impl RustyMind {
             Err(e) => return error_json(&e),
         };
         if power == Power::Limited {
-            if p.admin.is_some() || p.operator.is_some() || p.oidc.is_some() {
-                return error_json("an operator or an elevation cannot change the admin or operator flag or the OIDC identities of a user; an administrator does that in a signed-in session");
+            if p.admin.is_some() || p.operator.is_some() || p.oidc.is_some() || p.host.is_some() {
+                return error_json("an operator or an elevation cannot change the admin or operator flag, the host binding or the OIDC identities of a user; an administrator does that in a signed-in session");
             }
             let existing = self
                 .registry
@@ -310,6 +314,7 @@ impl RustyMind {
             bundles: p.bundles,
             oidc: p.oidc,
             operator: p.operator,
+            host: p.host,
         };
         match self.registry.set_user(spec).await {
             Ok(Some(token)) => {

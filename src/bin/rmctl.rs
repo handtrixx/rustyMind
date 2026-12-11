@@ -23,12 +23,14 @@
 //!   memories [--min-importance M] [--tag T] [--include-archived] [--json]
 //!   read <doc_id> [--section S]
 //!   browse [collection] [--prefix P]
+//!   rules [--host H] | host-note [--host H]   (the agent rules rendered for a host; the host's note alone)
+//!   skills | skill <name> [--file PATH [--offset N]]   (the skills you may use; one skill; one of its reference files)
 //!   new <id> --title T (--body B | --body-file F | stdin) [--importance I] [--tags T] [--summary S] [--origin O] [--repo R]
 //!   update <id> [--title T] [--body B | --body-file F | stdin] [--append] [--importance I] [--tags T] [--summary S] [--repo R]
 //!   archive <id> --superseded-by X [--repo R]
 //!   scan [--body T | --body-file F | stdin]
 //!   cleanup | grep <pattern> [--collection C] [-i] [--max N] [--include-archived]
-//!   users | users set <name> [--admin|--no-admin] [--operator|--no-operator] [--collections a,b] [--write-repos a,b] [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y]
+//!   users | users set <name> [--admin|--no-admin] [--operator|--no-operator] [--host H] [--collections a,b] [--write-repos a,b] [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y]
 //!   users rotate <name> | users delete <name>
 //!   elevate list | elevate <user> --minutes N [--note T] | elevate end [<user>]   (time-boxed change rights for an operator)
 //!   audit [--limit N] [--user U] [--action A] | config
@@ -56,6 +58,7 @@ read:   status | tools | search <query> [--collection C] [--limit N]
         [--include-archived] [--json] | memories [--min-importance M] [--tag T]
         [--include-archived] [--json] | read <doc_id> [--section S] | browse
         [collection] [--prefix P]
+rules:  rules [--host H] | host-note [--host H] | skills | skill <name> [--file PATH [--offset N]]
 write:  new <id> --title T (--body B | --body-file F | stdin) [--importance I]
         [--tags T] [--summary S] [--origin O]
         | update <id> [same body flags] [--append] [--importance I] [--tags T]
@@ -68,7 +71,7 @@ mirror: mirror vault [--dry-run] | mirror kb [--dry-run] [--repo R]
 files:  bundles [<bundle>] | sync <bundle> --to DIR [--dry-run] [--delete]
 more:   me | modules | tools [--module M] | grep <pattern> [-i] [--collection C] [--max N]
         call <tool> [--json OBJ | --arg key=value ...] [--module M]  (any tool)
-        users | users set <name> [--admin|--no-admin] [--operator|--no-operator] [--collections a,b] [--write-repos a,b]
+        users | users set <name> [--admin|--no-admin] [--operator|--no-operator] [--host H] [--collections a,b] [--write-repos a,b]
         [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y] | users rotate <name> | users delete <name> | audit [--limit N]
         [--user U] [--action A] | config | config list|get <KEY>|set <KEY> <VALUE>|unset <KEY>
         | elevate list | elevate <user> --minutes N [--note T] | elevate end [<user>]
@@ -406,6 +409,41 @@ async fn run(
             emit(&call!("kb_read_page", a).await?);
             Ok(())
         }
+        "rules" => {
+            let a = json!({"host": extract(&mut args, "--host")});
+            finish(&args)?;
+            emit(&call!("rules_get", a).await?);
+            Ok(())
+        }
+        "host-note" => {
+            let a = json!({"host": extract(&mut args, "--host")});
+            finish(&args)?;
+            emit(&call!("host_note_get", a).await?);
+            Ok(())
+        }
+        "skills" => {
+            finish(&args)?;
+            emit(&call!("skill", json!({})).await?);
+            Ok(())
+        }
+        "skill" => {
+            let name = positional(&mut args)
+                .ok_or("usage: rmctl skill <name> [--file PATH [--offset N]]")?;
+            let file = extract(&mut args, "--file");
+            let offset = extract(&mut args, "--offset").and_then(|v| v.parse::<u64>().ok());
+            finish(&args)?;
+            match file {
+                Some(path) => emit(
+                    &call!(
+                        "skill_file",
+                        json!({"name": name, "path": path, "offset": offset})
+                    )
+                    .await?,
+                ),
+                None => emit(&call!("skill", json!({"name": name})).await?),
+            }
+            Ok(())
+        }
         "browse" => {
             let collection = positional(&mut args);
             let a = json!({"collection": collection, "prefix": extract(&mut args, "--prefix")});
@@ -602,7 +640,7 @@ async fn run(
                             }
                         };
                         println!(
-                            "{:<20} {:<6} fp={}  modules={}  read={}  write={}  bundles={}  oidc={}",
+                            "{:<20} {:<6} fp={}  modules={}  read={}  write={}  bundles={}  oidc={}  host={}",
                             u["name"].as_str().unwrap_or(""),
                             if u["admin"] == true {
                                 "admin"
@@ -616,7 +654,8 @@ async fn run(
                             list("collections", "all"),
                             list("write_repos", "none"),
                             list("bundles", "all"),
-                            list("oidc", "-")
+                            list("oidc", "-"),
+                            u["host"].as_str().filter(|h| !h.is_empty()).unwrap_or("-")
                         );
                     }
                     Ok(())
@@ -636,6 +675,9 @@ async fn run(
                     }
                     if has_flag(&mut args, "--no-operator") {
                         body["operator"] = json!(false);
+                    }
+                    if let Some(h) = extract(&mut args, "--host") {
+                        body["host"] = json!(h);
                     }
                     for (flag, key) in [
                         ("--collections", "collections"),
