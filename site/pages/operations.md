@@ -33,9 +33,15 @@ public name it shows the knowledge base and nothing else.
 A private route (`VAULT_HOSTS`, `ADMIN_HOSTS`) is one option, not a requirement. To serve the vault
 and the web GUI on a public name, combine these: TLS at the reverse proxy; [OpenID Connect
 sign-in](oidc.html) with multi-factor authentication at your identity provider for people; tokens for
-machines; the failed-authentication throttle (`AUTH_FAIL_LIMIT`); a proxy that sets
-`X-Forwarded-For` itself; a `SESSION_SECRET` so sessions survive a restart; and `OIDC_STEPUP_SECONDS`
-so a stolen session cannot show secrets for long. Keep `ADMIN_HOSTS` on a private name if you can.
+machines; the failed-authentication throttle (`AUTH_FAIL_LIMIT`); a proxy that passes the real client
+address in `X-Forwarded-For` (and `TRUSTED_PROXIES` naming it); a `SESSION_SECRET` so sessions survive a
+restart; and `OIDC_STEPUP_SECONDS` so a stolen session cannot show secrets for long.
+
+For user management, prefer an identity rule to a network rule: `ADMIN_REQUIRE_SESSION=true` makes the
+admin module available only to a signed-in session (password and second factor at the provider, a
+recent login for each risky action), whatever network the person is on. An address range
+(`ADMIN_ALLOWED_CIDRS`) or a private host name (`ADMIN_HOSTS`) can be added on top. See [Who may
+administer, and from where](security.html#who-may-administer-and-from-where).
 
 ## Choosing what an instance serves
 

@@ -920,6 +920,72 @@ def main():
         ok({"setting-set", "setting-unset"} <= acts, "every change is in the audit log", sorted(acts))
         ok("acme/kbw2" not in json.dumps([x for x in r["rows"] if x["action"].startswith("setting-")]), "the audit log names the setting, not the value")
 
+        print("-- access model: address ranges, trusted proxies, an admin module that needs a session")
+
+        def http_h(method, path, token=admin, body=None, headers=None):
+            hdrs = dict(headers or {})
+            if token:
+                hdrs["Authorization"] = "Bearer " + token
+            data = None
+            if body is not None:
+                hdrs["Content-Type"] = "application/json"
+                data = json.dumps(body).encode()
+            st_, _h, text = raw(method, base + path, headers=hdrs, data=data)
+            try:
+                return st_, json.loads(text or "{}")
+            except ValueError:
+                return st_, {"raw": text}
+
+        spoof = lambda ip: {"X-Forwarded-For": ip}  # noqa: E731
+        me = "203.0.113.9"
+        st, r = http_h("POST", "/v1/tools/admin_setting_set", body={"key": "ADMIN_ALLOWED_CIDRS", "value": "198.51.100.0/24"}, headers=spoof(me))
+        ok(st == 400 and "lock you out" in json.dumps(r) and "ADMIN_ALLOWED_CIDRS" not in open(settings_path).read(), "a range that excludes the caller's own address is refused", (st, r))
+        st, r = http_h("POST", "/v1/tools/admin_setting_set", body={"key": "ADMIN_ALLOWED_CIDRS", "value": "203.0.113.0/24"}, headers=spoof(me))
+        ok(st == 200, "a range that contains it is accepted", (st, r))
+        ok(http_h("POST", "/v1/tools/admin_users", body={}, headers=spoof(me))[0] == 200, "the admin module answers inside the range")
+        st, r = http_h("POST", "/v1/tools/admin_users", body={}, headers=spoof("198.51.100.1"))
+        ok(st == 403 and "not served to this address" in json.dumps(r), "...and refuses an address outside it", (st, r))
+        ok(http_h("POST", "/v1/tools/admin_users", body={})[0] == 403, "...and a caller whose address is the proxy's (no forwarded address)")
+        ok(http_h("POST", "/v1/tools/kb_scan", body={"text": "x"}, headers=spoof("192.0.2.77"))[0] == 200, "other modules have no address rule")
+        st, tools = http_h("GET", "/v1/tools", headers=spoof("198.51.100.1"))
+        ok(st == 200 and not any(t["name"].startswith("admin_") for t in tools["tools"]), "tools outside the caller's address are not even listed", [t["name"] for t in tools["tools"]][:3])
+        # a trusted-proxy list that would make the forwarded address worthless cannot be saved by someone relying on it
+        st, r = http_h("POST", "/v1/tools/admin_setting_set", body={"key": "TRUSTED_PROXIES", "value": "192.0.2.0/24"}, headers=spoof(me))
+        ok(st == 400 and "lock you out" in json.dumps(r), "changing the trusted proxies so the caller would lose access is refused", (st, r))
+        http_h("POST", "/v1/tools/admin_setting_unset", body={"key": "ADMIN_ALLOWED_CIDRS"}, headers=spoof(me))
+        st, r = http_h("POST", "/v1/tools/admin_setting_set", body={"key": "TRUSTED_PROXIES", "value": "192.0.2.0/24"}, headers=spoof(me))
+        ok(st == 200, "...but is fine while no address rule depends on it", (st, r))
+        st, r = http_h("POST", "/v1/tools/admin_setting_set", body={"key": "ADMIN_ALLOWED_CIDRS", "value": "203.0.113.0/24"}, headers=spoof(me))
+        ok(st == 400 and "lock you out" in json.dumps(r), "a forwarded address from a proxy that is not trusted is not believed (it cannot be used to claim an allowed address)", (st, r))
+        http_h("POST", "/v1/tools/admin_setting_unset", body={"key": "TRUSTED_PROXIES"})
+        ok(http_h("POST", "/v1/tools/admin_setting_set", body={"key": "ADMIN_ALLOWED_CIDRS", "value": "not-a-range"})[0] == 400, "an invalid range is refused")
+        st, r = http_h("POST", "/v1/tools/admin_setting_set", body={"key": "VAULT_ALLOWED_CIDRS", "value": "198.51.100.0/24"})
+        ok(st == 200 and http_h("POST", "/v1/tools/vault_list", body={}, headers=spoof("203.0.113.5"))[0] == 403 and http_h("POST", "/v1/tools/vault_list", body={}, headers=spoof("198.51.100.5"))[0] == 200,
+           "the vault can have its own address range", st)
+        http_h("POST", "/v1/tools/admin_setting_unset", body={"key": "VAULT_ALLOWED_CIDRS"})
+        # the admin module only for a signed-in session
+        st, r = http_h("POST", "/v1/tools/admin_setting_set", body={"key": "ADMIN_REQUIRE_SESSION", "value": "true"})
+        ok(st == 400 and "signed-in session" in json.dumps(r), "switching on 'admin needs a session' from a token is refused", (st, r))
+        st, ck, text, _ = browser_login({"sub": "admin-sub"})
+        csrf3 = with_session("/auth/status", ck)[1]["session"]["csrf"]
+        st, r, _ = with_session("/v1/tools/admin_setting_set", ck, "POST", {"key": "ADMIN_REQUIRE_SESSION", "value": "true"}, csrf=csrf3)
+        ok(st == 200, "...but allowed from a signed-in session", (st, r))
+        st, r = http_h("POST", "/v1/tools/admin_users", body={})
+        ok(st == 403 and "signed-in session" in json.dumps(r), "after that a token no longer opens the admin module", (st, r))
+        ok(http_h("POST", "/v1/tools/kb_scan", body={"text": "x"})[0] == 200 and http_h("POST", "/v1/tools/vault_list", body={})[0] == 200, "...while the knowledge base and the vault still work with it")
+        st, r, _ = with_session("/v1/tools/admin_users", ck, "POST", {}, csrf=csrf3)
+        ok(st == 200 and len(r.get("users", [])) >= 3, "the session still administers", (st, r))
+        st, mods_doc, _ = with_session("/v1/modules", ck)
+        ok([m["usable"] for m in mods_doc["modules"] if m["name"] == "admin"] == [True] and [m["usable"] for m in http("GET", "/v1/modules")[1]["modules"] if m["name"] == "admin"] == [False],
+           "the module list shows admin usable for the session and not for the token")
+        code, out, err = ctl("config", "list")
+        ok(code != 0, "rmctl, which uses a token, is refused for the admin module", out + err)
+        # the way out: edit the file by hand
+        with open(settings_path, "w") as f:
+            json.dump({"settings": {}}, f)
+        time.sleep(8)
+        ok(http_h("POST", "/v1/tools/admin_users", body={})[0] == 200, "removing the key from the settings file by hand restores token access (break-glass)")
+
         print("-- token rotation")
         http("POST", "/v1/vault/entry", token=bob, body={"key": "mine", "value": "bobs-secret"})
         script = os.path.join(ROOT, "tools", "ops", "rotate-token.py")

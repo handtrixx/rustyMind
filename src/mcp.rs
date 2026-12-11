@@ -1016,7 +1016,12 @@ impl RustyMind {
             .headers
             .get(axum::http::header::HOST)
             .and_then(|v| v.to_str().ok());
-        modules::check_tool(&self.cfg, self.scope, principal, host, tool)
+        let ctx = parts
+            .extensions
+            .get::<modules::AccessCtx>()
+            .cloned()
+            .unwrap_or_default();
+        modules::check_tool_ctx(&self.cfg, self.scope, principal, host, tool, &ctx)
     }
 
     /// Tools the caller may use here, as (tool, module, description, input schema).

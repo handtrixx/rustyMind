@@ -9,6 +9,7 @@
 
 mod admin;
 mod chunker;
+mod cidr;
 mod cleanup;
 mod config;
 mod dist;
@@ -53,6 +54,8 @@ pub(crate) struct AppState {
     vault: Arc<Vault>,
     /// OpenID Connect login for the GUI, when configured.
     oidc: Arc<oidc::Oidc>,
+    /// The live settings (trusted proxies for the client address).
+    live: config::Live,
     /// Failed-authentication limiter, keyed by client address.
     limiter: Arc<oidc::AuthLimiter>,
     /// The all-modules server: the shared gate and the REST tool door use it.
@@ -94,14 +97,16 @@ async fn auth_middleware(State(state): State<Arc<AppState>>, req: Request, next:
             .into_response();
     }
     let presented = bearer(&req).to_string();
-    let ip = client_ip(&req);
+    let trusted = state.live.get().trusted_proxies.clone();
+    let addr = client_addr(&req, &trusted);
+    let ip = client_ip(&req, &trusted);
     let agent = user_agent(&req);
     if let Some(wait) = state.limiter.blocked(&ip) {
         tracing::warn!(target: "access", ip = %ip, retry_after = wait, "throttled after repeated failed authentication");
         return throttled(wait);
     }
     if presented.is_empty() {
-        if let Some(resp) = session_auth(&state, req, &ip, &agent, next).await {
+        if let Some(resp) = session_auth(&state, req, &ip, addr, &agent, next).await {
             return resp;
         }
         return unauthorized_response();
@@ -123,6 +128,8 @@ async fn auth_middleware(State(state): State<Arc<AppState>>, req: Request, next:
             state.vault.touch_client(&p.name, &ip, &agent);
             let mut req = req;
             req.extensions_mut().insert(Arc::new(p));
+            let ctx = access_ctx(&req, false, addr);
+            req.extensions_mut().insert(ctx);
             next.run(req).await
         }
         None => {
@@ -170,6 +177,7 @@ async fn session_auth(
     state: &Arc<AppState>,
     req: Request,
     ip: &str,
+    addr: Option<std::net::IpAddr>,
     agent: &str,
     next: Next,
 ) -> Option<Response> {
@@ -236,6 +244,8 @@ async fn session_auth(
     state.vault.touch_client(&principal.name, ip, agent);
     let mut req = req;
     req.extensions_mut().insert(Arc::new(principal));
+    let ctx = access_ctx(&req, true, addr);
+    req.extensions_mut().insert(ctx);
     let mut resp = next.run(req).await;
     // Slide the idle timeout: reissue the cookie at most once a minute.
     if now.saturating_sub(sess.last) >= 60 {
@@ -269,16 +279,44 @@ fn origin_matches_host(origin: &str, headers: &axum::http::HeaderMap) -> bool {
         .is_some_and(|(_, rest)| rest.trim_end_matches('/') == host)
 }
 
-/// Client address for logging only: the first X-Forwarded-For hop (Traefik sets it),
-/// else X-Real-IP, else "-". Not used for any access decision.
-fn client_ip(req: &Request) -> String {
-    let h = req.headers();
-    h.get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .or_else(|| h.get("x-real-ip").and_then(|v| v.to_str().ok()))
-        .map(|v| v.trim().chars().take(64).collect::<String>())
-        .filter(|v| !v.is_empty())
+/// The client address: the socket peer, or, when the peer is one of the trusted proxies, the
+/// first `X-Forwarded-For` hop. It feeds the access log, the failed-authentication throttle and
+/// the address rules of the vault and admin modules.
+fn client_addr(req: &Request, trusted: &[cidr::Cidr]) -> Option<std::net::IpAddr> {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let forwarded = req
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok());
+    cidr::client_address(peer, forwarded, trusted)
+}
+
+fn access_ctx(
+    req: &Request,
+    via_session: bool,
+    addr: Option<std::net::IpAddr>,
+) -> modules::AccessCtx {
+    modules::AccessCtx {
+        via_session,
+        client_ip: addr,
+        peer: req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|c| c.0.ip()),
+        forwarded_for: req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+    }
+}
+
+fn client_ip(req: &Request, trusted: &[cidr::Cidr]) -> String {
+    client_addr(req, trusted)
+        .map(|a| a.to_string())
         .unwrap_or_else(|| "-".to_string())
 }
 
@@ -507,7 +545,7 @@ async fn auth_callback(
             "OpenID Connect login is not configured on this server.",
         );
     };
-    let ip = client_ip(&req);
+    let ip = client_ip(&req, &state.live.get().trusted_proxies);
     if let Some(wait) = state.limiter.blocked(&ip) {
         return throttled(wait);
     }
@@ -1079,6 +1117,7 @@ async fn main() -> anyhow::Result<()> {
             cfg.live.clone(),
             cfg.session_secret.clone(),
         )),
+        live: cfg.live.clone(),
         limiter: Arc::new(oidc::AuthLimiter::new(cfg.live.clone())),
         server: server.clone(),
     });
@@ -1174,18 +1213,20 @@ async fn main() -> anyhow::Result<()> {
     // Graceful shutdown: docker stop sends SIGTERM - stop accepting, let
     // in-flight requests finish within the grace period, then exit. Background
     // tasks (indexer, mirrors) are idempotent and resume on the next start.
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let mut sigterm =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .expect("install SIGTERM handler");
-            tokio::select! {
-                _ = sigterm.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
-            }
-            tracing::info!("shutdown signal received - draining connections");
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = sigterm.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        tracing::info!("shutdown signal received - draining connections");
+    })
+    .await?;
     Ok(())
 }
 
@@ -1205,12 +1246,34 @@ mod tests {
 
     #[test]
     fn client_ip_takes_first_forwarded_hop() {
-        let req = Request::builder()
-            .header("x-forwarded-for", "203.0.113.7, 198.51.100.2")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        assert_eq!(client_ip(&req), "203.0.113.7");
+        let trusted = cidr::parse_list(&["127.0.0.0/8".to_string()]).unwrap();
+        let from = |peer: &str, xff: Option<&str>| {
+            let mut b = Request::builder();
+            if let Some(x) = xff {
+                b = b.header("x-forwarded-for", x);
+            }
+            let mut req = b.body(axum::body::Body::empty()).unwrap();
+            req.extensions_mut().insert(axum::extract::ConnectInfo(
+                format!("{peer}:4000")
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap(),
+            ));
+            req
+        };
+        // from a trusted proxy the first hop is the client; from anyone else the header is ignored
+        assert_eq!(
+            client_ip(
+                &from("127.0.0.1", Some("203.0.113.7, 198.51.100.2")),
+                &trusted
+            ),
+            "203.0.113.7"
+        );
+        assert_eq!(
+            client_ip(&from("198.51.100.9", Some("203.0.113.7")), &trusted),
+            "198.51.100.9"
+        );
+        assert_eq!(client_ip(&from("127.0.0.1", None), &trusted), "127.0.0.1");
         let bare = Request::builder().body(axum::body::Body::empty()).unwrap();
-        assert_eq!(client_ip(&bare), "-");
+        assert_eq!(client_ip(&bare, &trusted), "-");
     }
 }

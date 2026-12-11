@@ -11,7 +11,10 @@
 //!   3. the user may use the module (`modules` in the registry; empty = all),
 //!   4. the user is an admin when the module requires it,
 //!   5. the request arrived on a host that may reach the module (`VAULT_HOSTS` for the
-//!      vault and mirrors, `ADMIN_HOSTS` for admin).
+//!      vault and mirrors, `ADMIN_HOSTS` for admin),
+//!   6. the client address is inside the module's ranges, when it has any
+//!      (`VAULT_ALLOWED_CIDRS`, `ADMIN_ALLOWED_CIDRS`),
+//!   7. for the admin module, the caller signed in with a session when `ADMIN_REQUIRE_SESSION`.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Module {
@@ -155,17 +158,45 @@ pub fn parse_list(names: &[String]) -> Result<Vec<Module>, String> {
     Ok(out)
 }
 
+/// What the gate knows about a request beyond who and where it is addressed: how the caller
+/// authenticated and from which client address (see `cidr::client_address`).
+#[derive(Debug, Clone, Default)]
+pub struct AccessCtx {
+    /// Authenticated with a sign-in session (cookie), not a token.
+    pub via_session: bool,
+    pub client_ip: Option<std::net::IpAddr>,
+    /// The socket peer and the raw `X-Forwarded-For` value, kept so a settings change can work
+    /// out the client address again under the trusted proxies it would introduce.
+    pub peer: Option<std::net::IpAddr>,
+    pub forwarded_for: Option<String>,
+}
+
 /// The gate behind `tools/list`, MCP calls and the REST door, as a pure function.
 ///
 /// `host` is the request's `Host` header. Rules, in order: the tool exists; its module is
 /// enabled on the instance; the endpoint serves it; the user may use the module (and is
 /// an admin where the module requires it); the host may reach the module.
+#[cfg(test)]
 pub fn check_tool(
     cfg: &crate::config::Config,
     scope: Option<Module>,
     principal: Option<&crate::identity::Principal>,
     host: Option<&str>,
     tool: &str,
+) -> Result<(), String> {
+    check_tool_ctx(cfg, scope, principal, host, tool, &AccessCtx::default())
+}
+
+/// [`check_tool`] with the request's access context: after the host rule, the client address
+/// must be inside the module's address ranges (when it has any), and the admin module can be
+/// restricted to signed-in sessions.
+pub fn check_tool_ctx(
+    cfg: &crate::config::Config,
+    scope: Option<Module>,
+    principal: Option<&crate::identity::Principal>,
+    host: Option<&str>,
+    tool: &str,
+    ctx: &AccessCtx,
 ) -> Result<(), String> {
     let module = module_of(tool).ok_or_else(|| format!("unknown tool {tool:?}"))?;
     if !cfg.module_enabled(module) {
@@ -191,6 +222,23 @@ pub fn check_tool(
             "the {} module is not served on this host",
             module.name()
         ));
+    }
+    let cidrs = cfg.cidrs_for(module);
+    if !cidrs.is_empty()
+        && !ctx
+            .client_ip
+            .is_some_and(|ip| crate::cidr::any_contains(&cidrs, ip))
+    {
+        return Err(format!(
+            "the {} module is not served to this address",
+            module.name()
+        ));
+    }
+    if module == Module::Admin && cfg.live_settings().admin_require_session && !ctx.via_session {
+        return Err(
+            "the admin module needs a signed-in session on this server; a token is not accepted for it"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -273,6 +321,129 @@ mod tests {
         assert!(check_tool(&cfg, None, Some(&ro), None, "kb_grep").is_ok());
         assert!(check_tool(&cfg, None, Some(&ro), None, "kb_new").is_err());
         assert!(check_tool(&cfg, None, Some(&ro), None, "admin_users").is_err());
+    }
+
+    #[test]
+    fn address_ranges_and_session_requirement_apply_to_their_modules() {
+        let cidrs = |v: &[&str]| {
+            crate::cidr::parse_list(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+        };
+        let cfg = Config {
+            modules: Module::all(),
+            ..Config::with_live(|l| {
+                l.admin_cidrs = cidrs(&["203.0.113.0/24"]);
+                l.vault_cidrs = cidrs(&["198.51.100.0/24"]);
+            })
+        };
+        let a = user(true, &[]);
+        let at = |ip: &str, session: bool| AccessCtx {
+            via_session: session,
+            client_ip: Some(ip.parse().unwrap()),
+            ..Default::default()
+        };
+        // admin: only from its own range; the vault's range does not open it
+        assert!(check_tool_ctx(
+            &cfg,
+            None,
+            Some(&a),
+            None,
+            "admin_users",
+            &at("203.0.113.9", false)
+        )
+        .is_ok());
+        assert!(check_tool_ctx(
+            &cfg,
+            None,
+            Some(&a),
+            None,
+            "admin_users",
+            &at("198.51.100.9", false)
+        )
+        .unwrap_err()
+        .contains("not served to this address"));
+        assert!(
+            check_tool_ctx(
+                &cfg,
+                None,
+                Some(&a),
+                None,
+                "admin_users",
+                &AccessCtx::default()
+            )
+            .is_err(),
+            "no address, no access"
+        );
+        // vault: its own range, and the mirrors share it
+        assert!(check_tool_ctx(
+            &cfg,
+            None,
+            Some(&a),
+            None,
+            "vault_get",
+            &at("198.51.100.9", false)
+        )
+        .is_ok());
+        assert!(check_tool_ctx(
+            &cfg,
+            None,
+            Some(&a),
+            None,
+            "vault_get",
+            &at("203.0.113.9", false)
+        )
+        .is_err());
+        assert!(check_tool_ctx(
+            &cfg,
+            None,
+            Some(&a),
+            None,
+            "kb_mirror",
+            &at("203.0.113.9", false)
+        )
+        .is_err());
+        // the knowledge base has no address rule
+        assert!(check_tool_ctx(
+            &cfg,
+            None,
+            Some(&a),
+            None,
+            "semantic_search",
+            &at("192.0.2.1", false)
+        )
+        .is_ok());
+        // admin needs a session when the setting says so; other modules are unaffected
+        let strict = Config {
+            modules: Module::all(),
+            ..Config::with_live(|l| l.admin_require_session = true)
+        };
+        assert!(check_tool_ctx(
+            &strict,
+            None,
+            Some(&a),
+            None,
+            "admin_users",
+            &at("203.0.113.9", false)
+        )
+        .unwrap_err()
+        .contains("signed-in session"));
+        assert!(check_tool_ctx(
+            &strict,
+            None,
+            Some(&a),
+            None,
+            "admin_users",
+            &at("203.0.113.9", true)
+        )
+        .is_ok());
+        assert!(check_tool_ctx(
+            &strict,
+            None,
+            Some(&a),
+            None,
+            "vault_get",
+            &at("203.0.113.9", false)
+        )
+        .is_ok());
     }
 
     #[test]

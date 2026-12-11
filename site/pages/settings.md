@@ -59,8 +59,9 @@ Values are typed the way you would type them: lists are comma-separated, switche
   settings are read live, so the next request already uses them.
 - **A few settings need a restart** (`MODULES`, `UI_ENABLED`): they are saved, marked on the Settings
   page and in `rmctl config list`, and take effect when the service restarts.
-- **You cannot lock yourself out.** A change to the vault or admin host lists that would stop the host
-  you are using from reaching the admin module is refused.
+- **You cannot lock yourself out.** A change that would stop the host, the address or the kind of
+  sign-in you are using from reaching the admin module is refused: a host list without your host, an
+  address range without your address, or `ADMIN_REQUIRE_SESSION` switched on from a token.
 - **It is audited.** Every change writes `setting-set` or `setting-unset` with the name of the setting
   and who made it, never the value.
 - **It needs a recent sign-in.** With OpenID Connect sessions, changing a setting counts like

@@ -39,7 +39,7 @@ MODULES=kb-read</code></pre>
 <p>Two modules are <strong>admin only</strong>: even if listed, they work only for a user with <code>"admin": true</code>.</p>
 <h2 id="where-a-module-is-reachable"><a class="anchor" href="#where-a-module-is-reachable" aria-label="Link to this section">#</a>Where a module is reachable</h2>
 <p>The three levels decide <em>what</em>, the host lists decide <em>where</em>:</p>
-<ul><li><code>vault</code> and <code>mirror</code> follow <code>VAULT_HOSTS</code>.</li><li><code>admin</code> follows <code>ADMIN_HOSTS</code>, and <code>VAULT_HOSTS</code> when <code>ADMIN_HOSTS</code> is empty.</li><li>An empty list means every host in <code>ALLOWED_HOSTS</code>.</li></ul>
+<ul><li><code>vault</code> and <code>mirror</code> follow <code>VAULT_HOSTS</code>.</li><li><code>admin</code> follows <code>ADMIN_HOSTS</code>, and <code>VAULT_HOSTS</code> when <code>ADMIN_HOSTS</code> is empty.</li><li>An empty list means every host in <code>ALLOWED_HOSTS</code>.</li><li><code>VAULT_ALLOWED_CIDRS</code> and <code>ADMIN_ALLOWED_CIDRS</code> add a rule on the client address, and <code>ADMIN_REQUIRE_SESSION</code> makes the admin module accept only a signed-in session. See <a href="security.html#who-may-administer-and-from-where">Who may administer, and from where</a>.</li></ul>
 <p>Publish a second host name that only your private network can reach, list it in both variables, and the vault and the user management are off the public route. See <a href="operations.html">Operations</a>.</p>
 <h2 id="check-what-you-can-use"><a class="anchor" href="#check-what-you-can-use" aria-label="Link to this section">#</a>Check what you can use</h2>
 <p>Ask the server, with the token you will use:</p>

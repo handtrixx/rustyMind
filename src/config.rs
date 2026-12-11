@@ -106,6 +106,14 @@ fn oidc_from_env() -> anyhow::Result<Option<crate::oidc::OidcSettings>> {
     }))
 }
 
+/// Private and loopback ranges: a proxy on the same host or network. Anything else on the
+/// internet cannot make the server believe an `X-Forwarded-For` header it wrote itself.
+pub const DEFAULT_TRUSTED_PROXIES: &str = "loopback,private";
+
+fn cidr_list(key: &str, default: &str) -> anyhow::Result<Vec<crate::cidr::Cidr>> {
+    crate::cidr::parse_list(&env_list(key, default)).map_err(|e| anyhow::anyhow!("{key}: {e}"))
+}
+
 /// The settings an operator changes while the service runs. They are read through [`Live`], so
 /// editing one (CLI, GUI, or the settings file) takes effect without a restart.
 #[derive(Debug, Clone, Default)]
@@ -120,6 +128,14 @@ pub struct LiveSettings {
     pub admin_hosts: Vec<String>,
     /// OpenID Connect login for the web GUI (`OIDC_ISSUER` switches it on).
     pub oidc: Option<crate::oidc::OidcSettings>,
+    /// Proxies whose `X-Forwarded-For` header is believed (the client address comes from it).
+    pub trusted_proxies: Vec<crate::cidr::Cidr>,
+    /// When non-empty, the admin module / the vault and mirrors are served only to client
+    /// addresses in these ranges.
+    pub admin_cidrs: Vec<crate::cidr::Cidr>,
+    pub vault_cidrs: Vec<crate::cidr::Cidr>,
+    /// The admin module accepts only a signed-in session (OpenID Connect), not a token.
+    pub admin_require_session: bool,
     /// Failed authentications per client address before it is blocked for the window.
     pub auth_fail_limit: usize,
     pub auth_fail_window_secs: u64,
@@ -148,6 +164,10 @@ impl LiveSettings {
             write_repos,
             vault_hosts: env_list("VAULT_HOSTS", ""),
             admin_hosts: env_list("ADMIN_HOSTS", ""),
+            trusted_proxies: cidr_list("TRUSTED_PROXIES", DEFAULT_TRUSTED_PROXIES)?,
+            admin_cidrs: cidr_list("ADMIN_ALLOWED_CIDRS", "")?,
+            vault_cidrs: cidr_list("VAULT_ALLOWED_CIDRS", "")?,
+            admin_require_session: env_bool("ADMIN_REQUIRE_SESSION", false),
             oidc: oidc_from_env()?,
             auth_fail_limit: env_usize("AUTH_FAIL_LIMIT", 20),
             auth_fail_window_secs: env_u64("AUTH_FAIL_WINDOW_SECONDS", 300),
@@ -433,6 +453,17 @@ impl Config {
         }
     }
 
+    /// The client-address ranges the module is limited to (empty = no address rule).
+    pub fn cidrs_for(&self, m: crate::modules::Module) -> Vec<crate::cidr::Cidr> {
+        use crate::modules::Module;
+        let l = self.live.get();
+        match m {
+            Module::Vault | Module::Mirror => l.vault_cidrs.clone(),
+            Module::Admin => l.admin_cidrs.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn write_repos(&self) -> Vec<String> {
         self.live.get().write_repos.clone()
     }
@@ -481,6 +512,12 @@ impl Config {
             )
         };
         let list = |v: &Vec<String>| v.join(",");
+        let join_cidrs = |v: &Vec<crate::cidr::Cidr>| {
+            v.iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         vec![
             plain("GITEA_URL", self.gitea_url.clone()),
             secret("GITEA_TOKEN", !self.gitea_token.is_empty()),
@@ -513,6 +550,13 @@ impl Config {
                     .join(","),
             ),
             plain("ADMIN_HOSTS", list(&live.admin_hosts)),
+            plain("TRUSTED_PROXIES", join_cidrs(&live.trusted_proxies)),
+            plain("ADMIN_ALLOWED_CIDRS", join_cidrs(&live.admin_cidrs)),
+            plain("VAULT_ALLOWED_CIDRS", join_cidrs(&live.vault_cidrs)),
+            plain(
+                "ADMIN_REQUIRE_SESSION",
+                live.admin_require_session.to_string(),
+            ),
             plain("UI_ENABLED", self.ui_enabled.to_string()),
             plain(
                 "OIDC_ISSUER",

@@ -68,6 +68,9 @@ The three levels decide *what*, the host lists decide *where*:
 - `vault` and `mirror` follow `VAULT_HOSTS`.
 - `admin` follows `ADMIN_HOSTS`, and `VAULT_HOSTS` when `ADMIN_HOSTS` is empty.
 - An empty list means every host in `ALLOWED_HOSTS`.
+- `VAULT_ALLOWED_CIDRS` and `ADMIN_ALLOWED_CIDRS` add a rule on the client address, and
+  `ADMIN_REQUIRE_SESSION` makes the admin module accept only a signed-in session. See
+  [Who may administer, and from where](security.html#who-may-administer-and-from-where).
 
 Publish a second host name that only your private network can reach, list it in both
 variables, and the vault and the user management are off the public route. See

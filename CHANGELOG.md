@@ -12,6 +12,13 @@ All notable changes to rustyMind are listed here, newest first. Versions follow 
   whole before anything is saved, most settings apply at once, `MODULES` and `UI_ENABLED` need a
   restart, a change that would lock out the host in use is refused, and hand edits of the file are
   picked up within seconds. The backup helper includes the file.
+- Access model for administration without a network list: `ADMIN_REQUIRE_SESSION` (the admin module
+  accepts only a signed-in OpenID Connect session, with its step-up), `ADMIN_ALLOWED_CIDRS` and
+  `VAULT_ALLOWED_CIDRS` (address ranges), and `TRUSTED_PROXIES` (the client address is the socket peer,
+  or the first `X-Forwarded-For` hop only when the peer is a trusted proxy; the default is the keywords
+  `loopback,private`). The client address now also feeds the throttle and the access log. Settings
+  changes that would lock the caller out are refused; removing a key from the settings file by hand is
+  the way out. `ADMIN_HOSTS` and `VAULT_HOSTS` stay.
 - Web GUI: the Settings page edits the run-time settings, one row per setting.
 
 ## 0.6.0

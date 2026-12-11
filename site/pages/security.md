@@ -95,6 +95,35 @@ Practical consequences:
 - A bundle is code and instructions that your hosts and agents will act on. Whoever can push to the
   repository decides what they receive, so protect the branch like a deployment branch.
 
+## Who may administer, and from where
+
+A host name is a weak way to protect user management: it says nothing about who is asking, and it
+does not exist for an app that other people install on a public name. These rules look at who and
+where instead. They are settings (see [Change settings at run time](settings.html)), and all of them
+are optional:
+
+- **`ADMIN_REQUIRE_SESSION`**: the admin module accepts only a signed-in [OpenID Connect
+  session](oidc.html), not a token. Then administering needs the identity provider's login, with
+  whatever second factor you require there, and a recent authentication for every risky action. Tokens
+  keep working for everything else (knowledge base, vault, files), so agents and deployments are not
+  affected. It can be switched on only from a signed-in session on a server where sign-in is
+  configured, so you cannot lock yourself out by switching it on; the way out if the identity
+  provider is ever unavailable is to remove the key from the settings file by hand.
+- **`ADMIN_ALLOWED_CIDRS`** and **`VAULT_ALLOWED_CIDRS`**: the admin module, or the vault and the
+  mirrors, are served only to client addresses in these ranges (`203.0.113.0/24`, `2001:db8::/32`, a
+  single address). A change that would exclude the address you are making it from is refused.
+- **`TRUSTED_PROXIES`**: the client address is the socket peer, unless the peer is one of these
+  proxies, in which case it is the first `X-Forwarded-For` hop. The default (`loopback,private`: this host
+  and the private network ranges) covers a reverse proxy on the same host or network. Anyone else cannot make the
+  server believe an address by writing that header. The address feeds the throttle, the access log and
+  the ranges above. Behind a proxy that hides the real address (for example a TCP forwarder), every
+  client looks like the proxy; use the session rule there instead of address ranges.
+- **`ADMIN_HOSTS`** and **`VAULT_HOSTS`**, the host-name rules, stay available for setups that prefer a
+  private name.
+
+The checks run in the same place for every door: MCP, the REST door and the web GUI. A tool a caller may
+not use is not listed to them either.
+
 ## Run-time settings
 
 - Changing a setting is an admin action (`admin_setting_set`, `admin_setting_unset`). It needs the

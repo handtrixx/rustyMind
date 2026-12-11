@@ -73,23 +73,68 @@ pub struct SettingKeyParams {
     pub key: String,
 }
 
-/// A change must not take away the access of the host it is made from: the admin module's host
-/// list after the change has to contain the host of this request (or be empty).
-fn lockout_check(
-    request_host: Option<String>,
-) -> impl Fn(&crate::config::LiveSettings) -> Result<(), String> {
+/// Who is making the change, for the lock-out check.
+struct Requester {
+    host: Option<String>,
+    peer: Option<std::net::IpAddr>,
+    forwarded_for: Option<String>,
+    via_session: bool,
+}
+
+impl Requester {
+    fn of(parts: &Parts) -> Requester {
+        let ctx = parts
+            .extensions
+            .get::<crate::modules::AccessCtx>()
+            .cloned()
+            .unwrap_or_default();
+        Requester {
+            host: parts
+                .headers
+                .get(axum::http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            peer: ctx.peer,
+            forwarded_for: ctx.forwarded_for,
+            via_session: ctx.via_session,
+        }
+    }
+}
+
+/// A change must not take away the access of the one making it: after it, the admin module
+/// still has to be served to this host and this address, and `ADMIN_REQUIRE_SESSION` may only
+/// be switched on from a signed-in session (on a server where sign-in is configured).
+fn lockout_check(who: Requester) -> impl Fn(&crate::config::LiveSettings) -> Result<(), String> {
     move |l| {
         let hosts = if l.admin_hosts.is_empty() {
             &l.vault_hosts
         } else {
             &l.admin_hosts
         };
-        match &request_host {
-            Some(h) if !hosts.is_empty() && !crate::config::host_matches(h, hosts) => Err(format!(
-                "this would lock you out: the admin module would no longer be served on {h}. Add it to the host list, or clear the list"
-            )),
-            _ => Ok(()),
+        if let Some(h) = &who.host {
+            if !hosts.is_empty() && !crate::config::host_matches(h, hosts) {
+                return Err(format!(
+                    "this would lock you out: the admin module would no longer be served on {h}. Add it to the host list, or clear the list"
+                ));
+            }
         }
+        // Your address as it would be seen after the change (a new TRUSTED_PROXIES list can
+        // change which X-Forwarded-For you are attributed).
+        let ip =
+            crate::cidr::client_address(who.peer, who.forwarded_for.as_deref(), &l.trusted_proxies);
+        if !l.admin_cidrs.is_empty()
+            && !ip.is_some_and(|ip| crate::cidr::any_contains(&l.admin_cidrs, ip))
+        {
+            return Err(format!(
+                "this would lock you out: your address ({}) would not be in ADMIN_ALLOWED_CIDRS",
+                ip.map(|i| i.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            ));
+        }
+        if l.admin_require_session && !(who.via_session && l.oidc.is_some()) {
+            return Err("ADMIN_REQUIRE_SESSION can only be switched on from a signed-in session, on a server where OpenID Connect sign-in is configured; otherwise nobody could administer it".into());
+        }
+        Ok(())
     }
 }
 
@@ -338,12 +383,10 @@ impl RustyMind {
         if let Err(e) = admin_only(&principal) {
             return error_json(&e);
         }
-        let host = parts
-            .headers
-            .get(axum::http::header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        match self.settings.set(&p.key, &p.value, &lockout_check(host)) {
+        match self
+            .settings
+            .set(&p.key, &p.value, &lockout_check(Requester::of(&parts)))
+        {
             Ok(c) => {
                 self.vault
                     .audit_action(&principal.name, "setting-set", &p.key);
@@ -369,12 +412,10 @@ impl RustyMind {
         if let Err(e) = admin_only(&principal) {
             return error_json(&e);
         }
-        let host = parts
-            .headers
-            .get(axum::http::header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        match self.settings.unset(&p.key, &lockout_check(host)) {
+        match self
+            .settings
+            .unset(&p.key, &lockout_check(Requester::of(&parts)))
+        {
             Ok(c) => {
                 self.vault
                     .audit_action(&principal.name, "setting-unset", &p.key);
