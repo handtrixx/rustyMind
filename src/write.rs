@@ -32,6 +32,12 @@ pub struct Writer {
     cfg: Config,
 }
 
+/// The commit message with the requesting user as a trailer, e.g.
+/// `kb: update memory-system` + blank line + `Written-by: sandbox-agent`.
+fn commit_message(message: &str, by: &str) -> String {
+    format!("{message}\n\nWritten-by: {by}")
+}
+
 fn id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[a-z0-9]+(-[a-z0-9]+)*$").unwrap())
@@ -107,8 +113,11 @@ impl Writer {
         Ok(Some((content, sha)))
     }
 
+    /// Commit one file. `by` is the rustyMind user who asked for it: the git author is the
+    /// shared writer identity, so the user is recorded as a `Written-by` trailer.
     async fn put_file(
         &self,
+        by: &str,
         repo: &str,
         path: &str,
         content: &str,
@@ -122,7 +131,7 @@ impl Writer {
         );
         let mut body = json!({
             "content": base64::engine::general_purpose::STANDARD.encode(content),
-            "message": message,
+            "message": commit_message(message, by),
             "branch": self.cfg.git_ref,
         });
         if let Some(sha) = sha {
@@ -165,6 +174,7 @@ impl Writer {
     #[allow(clippy::too_many_arguments)]
     pub async fn kb_new(
         &self,
+        by: &str,
         id: &str,
         title: &str,
         body: &str,
@@ -200,6 +210,7 @@ impl Writer {
         let content = render_page(title, &tag_list, &head, body);
         self.gate(&content)?;
         self.put_file(
+            by,
             &repo,
             &path,
             &content,
@@ -214,6 +225,7 @@ impl Writer {
     #[allow(clippy::too_many_arguments)]
     pub async fn kb_update(
         &self,
+        by: &str,
         id: &str,
         title: Option<&str>,
         importance: Option<&str>,
@@ -275,6 +287,7 @@ impl Writer {
         self.gate(&rendered)?;
         let kbid = head.get("kb-id").cloned().unwrap_or_else(|| id.to_string());
         self.put_file(
+            by,
             &repo,
             &path,
             &rendered,
@@ -287,7 +300,12 @@ impl Writer {
 
     /// `kb archive`: ARCHIVE: title prefix + archive tag + optional superseded-by.
     /// Archive, never delete.
-    pub async fn kb_archive(&self, id: &str, superseded_by: Option<&str>) -> anyhow::Result<Value> {
+    pub async fn kb_archive(
+        &self,
+        by: &str,
+        id: &str,
+        superseded_by: Option<&str>,
+    ) -> anyhow::Result<Value> {
         let repo = self.repo()?.to_string();
         let path = self.path_for(id)?;
         let (content, sha) = self
@@ -332,7 +350,7 @@ impl Writer {
         if let Some(by) = superseded_by.filter(|b| !b.is_empty()) {
             message.push_str(&format!(" (superseded by {by})"));
         }
-        self.put_file(&repo, &path, &rendered, &message, Some(&sha))
+        self.put_file(by, &repo, &path, &rendered, &message, Some(&sha))
             .await?;
         Ok(json!({"ok": true, "repo": repo, "path": path, "id": id, "archived": true}))
     }
@@ -384,6 +402,14 @@ pub fn now_iso() -> String {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn commit_message_names_the_requesting_user() {
+        assert_eq!(
+            commit_message("kb: update memory-system", "sandbox-agent"),
+            "kb: update memory-system\n\nWritten-by: sandbox-agent"
+        );
+    }
 
     #[test]
     fn render_page_matches_cli_shape() {

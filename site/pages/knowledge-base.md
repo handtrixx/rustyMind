@@ -60,7 +60,9 @@ Writes go through one endpoint so that they can be checked and audited:
 
 - `kb_new`, `kb_update` and `kb_archive` write through the git host's contents API. The
   page is rendered in a fixed shape, committed with a conventional message
-  (`kb: add <id>`, `kb: update <id>`, `kb: archive <id>`), and attributed in the audit log.
+  (`kb: add <id>`, `kb: update <id>`, `kb: archive <id>`), and attributed in the audit log. The git
+  author is the shared writer account, so each commit also ends with a trailer
+  `Written-by: <user>` naming the rustyMind user who made the change; `git log` alone answers who wrote a page.
 - Content is scanned for secret-shaped values before the commit. A finding blocks the write
   and reports line numbers and reasons, never the line itself. `kb_scan` runs the same check
   on arbitrary text.

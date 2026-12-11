@@ -80,8 +80,38 @@ def main():
         tf.addfile(link)
     archive_bytes = buf.getvalue()
 
+    contents = {}  # path -> (bytes, sha) of the stand-in repository acme/kbw
+    puts = []  # every PUT the write point made: (path, body, Authorization header)
+    contents_prefix = "/api/v1/repos/acme/kbw/contents/"
+
     class FakeGit(BaseHTTPRequestHandler):
+        def _json(self, code, obj):
+            raw = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_PUT(self):  # noqa: N802
+            if not self.path.startswith(contents_prefix):
+                return self._json(404, {})
+            path = self.path[len(contents_prefix):].split("?")[0]
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            puts.append((path, body, self.headers.get("Authorization", "")))
+            old = contents.get(path)
+            if (old is None) != (body.get("sha") is None) or (old and old[1] != body.get("sha")):
+                return self._json(422, {"message": "sha does not match"})
+            data = base64.b64decode(body["content"])
+            contents[path] = (data, hashlib.sha1(data).hexdigest())
+            self._json(201 if old is None else 200, {"content": {"path": path}})
+
         def do_GET(self):  # noqa: N802
+            if self.path.startswith(contents_prefix):
+                path = self.path[len(contents_prefix):].split("?")[0]
+                if path not in contents:
+                    return self._json(404, {})
+                data, sha = contents[path]
+                return self._json(200, {"content": base64.b64encode(data).decode(), "sha": sha, "encoding": "base64"})
             if self.path.startswith("/api/v1/repos/acme/cfg/archive/"):
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(archive_bytes)))
@@ -103,6 +133,7 @@ def main():
     bob = "bob-" + hashlib.sha256(os.urandom(8)).hexdigest()
     reader = "reader-" + hashlib.sha256(os.urandom(8)).hexdigest()
     syncer = "syncer-" + hashlib.sha256(os.urandom(8)).hexdigest()
+    scribe = "scribe-" + hashlib.sha256(os.urandom(8)).hexdigest()
     try:
         os.makedirs(os.path.join(work, "data"), mode=0o777)
         os.chmod(os.path.join(work, "data"), 0o777)
@@ -112,6 +143,7 @@ def main():
             {"name": "bob", "token": bob},
             {"name": "reader", "token": reader, "modules": ["kb-read"]},
             {"name": "syncer", "token": syncer, "modules": ["dist"], "bundles": ["skills"]},
+            {"name": "scribe", "token": scribe, "write_repos": ["acme/kbw"]},
         ]}, open(users, "w"))
         os.chmod(users, 0o666)
         sh("docker", "network", "create", net)
@@ -121,6 +153,7 @@ def main():
                "-e", f"GITEA_URL=http://host.docker.internal:{fake_port}",
                "-e", "DIST_BUNDLES=skills=acme/cfg:skills,rules=acme/cfg:rules,whole=acme/cfg",
                "-e", "DIST_MAX_FILE_BYTES=100000", "-e", "DIST_MAX_BUNDLE_BYTES=1000000",
+               "-e", "WRITE_GITEA_TOKEN=writer-token", "-e", "WRITE_REPO=acme/kbw",
                "-e", "GITEA_TOKEN=dummy", "-e", "GIT_REPOS=acme/none", "-e", "EMBED_URL=http://127.0.0.1:1/v1/embeddings",
                "-e", "REDIS_URL=redis://redis:6379/0", "-e", "USERS_FILE=/run/users.json",
                "-e", "VAULT_DB=/data/vault.sqlite3", "-e", "ALLOWED_HOSTS=127.0.0.1,localhost",
@@ -291,7 +324,7 @@ def main():
 
         print("-- admin module: users and tokens without editing files")
         st, r = http("POST", "/v1/tools/admin_users", body={})
-        ok(st == 200 and r["writable"] is True and {u["name"] for u in r["users"]} == {"admin", "bob", "reader", "syncer"}, "admin_users lists users, registry writable", (st, r))
+        ok(st == 200 and r["writable"] is True and {u["name"] for u in r["users"]} == {"admin", "bob", "reader", "syncer", "scribe"}, "admin_users lists users, registry writable", (st, r))
         ok("token" not in json.dumps(r["users"]) or all("token_fp" in u for u in r["users"]), "listing has fingerprints, no tokens")
         st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "ci-bot", "modules": ["vault"], "collections": ["acme/kb-main"]})
         ci = r.get("token", "")
@@ -434,6 +467,29 @@ def main():
         st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "syncer", "bundles": ["typo"]})
         ok(st == 400 and "unknown bundle" in json.dumps(r), "a bundle name that is not configured is refused", r)
         http("POST", "/v1/tools/admin_user_set", body={"name": "syncer", "bundles": ["skills"]})
+
+        print("-- kb write point: one commit per change, the user in a trailer")
+        st, r = http("POST", "/v1/tools/kb_new", token=scribe, body={"id": "smoke-page", "title": "Smoke page", "body": "first line\n", "tags": "smoke"})
+        ok(st == 200 and r.get("ok") is True and r.get("path") == "kb/smoke-page.md", "kb_new commits the page", (st, r))
+        path, body, auth = puts[-1] if puts else (None, {}, "")
+        ok(auth == "token writer-token" and body.get("branch") == "main", "the commit uses the writer token and the configured branch", (auth, body.get("branch")))
+        ok(body.get("message") == "kb: add smoke-page (Smoke page)\n\nWritten-by: scribe", "the commit message carries a Written-by trailer with the user", body.get("message"))
+        ok("kb-id:** `smoke-page`" in contents.get("kb/smoke-page.md", (b"",))[0].decode(), "the page is rendered with its header")
+        ok(http("POST", "/v1/tools/kb_new", token=scribe, body={"id": "smoke-page", "title": "again", "body": "x"})[0] == 400, "creating an existing page is refused")
+        st, r = http("POST", "/v1/tools/kb_update", token=scribe, body={"id": "smoke-page", "body": "second line\n", "append": True})
+        ok(st == 200 and puts[-1][1].get("sha") and puts[-1][1]["message"] == "kb: update smoke-page\n\nWritten-by: scribe", "kb_update commits against the current blob sha", (st, r))
+        ok(b"first line" in contents["kb/smoke-page.md"][0] and b"second line" in contents["kb/smoke-page.md"][0], "append keeps the earlier text")
+        before = len(puts)
+        leak = "pass" + "word = " + "Zq8vN2kLx9Wm4TrPd7YbCc3Hs"
+        st, r = http("POST", "/v1/tools/kb_new", token=scribe, body={"id": "leaky", "title": "Leaky", "body": leak + "\n"})
+        ok(st == 400 and "secret scan" in json.dumps(r) and len(puts) == before and "Zq8vN2" not in json.dumps(r), "a secret-shaped body is refused, nothing is committed, the value is not echoed", (st, r))
+        st, r = http("POST", "/v1/tools/kb_new", token=bob, body={"id": "bobs-page", "title": "Bob", "body": "x"})
+        ok(st == 403 and len(puts) == before, "a user without write scope cannot commit", (st, r))
+        st, r = http("POST", "/v1/tools/kb_archive", token=scribe, body={"id": "smoke-page"})
+        ok(st == 200 and puts[-1][1]["message"] == "kb: archive smoke-page\n\nWritten-by: scribe", "kb_archive commits with the trailer, nothing is deleted", (st, r))
+        ok("kb/smoke-page.md" in contents and not any(b.get("sha") is None and p == "kb/smoke-page.md" for p, b, _ in puts[1:]), "no write ever removed or re-created the page")
+        code, out, err = ctl("new", "cli-page", "--title", "From the CLI", "--body", "cli body", token=scribe)
+        ok(code == 0 and puts[-1][1]["message"].endswith("Written-by: scribe") and puts[-1][0] == "kb/cli-page.md", "rmctl new writes through the same door", out + err)
 
         print("-- rmvault import / export (migrating .env files)")
         envf = os.path.join(work, "legacy.env")

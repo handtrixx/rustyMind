@@ -574,6 +574,7 @@ impl RustyMind {
         }
         match writer
             .kb_new(
+                &principal.name,
                 &p.id,
                 &p.title,
                 &p.body,
@@ -616,6 +617,7 @@ impl RustyMind {
         }
         match writer
             .kb_update(
+                &principal.name,
                 &p.id,
                 p.title.as_deref(),
                 p.importance.as_deref(),
@@ -658,7 +660,10 @@ impl RustyMind {
                 principal.name
             ));
         }
-        match writer.kb_archive(&p.id, p.superseded_by.as_deref()).await {
+        match writer
+            .kb_archive(&principal.name, &p.id, p.superseded_by.as_deref())
+            .await
+        {
             Ok(v) => {
                 self.vault.audit_kb(&principal.name, "kb_archive", &p.id);
                 v.to_string()
