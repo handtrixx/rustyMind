@@ -152,6 +152,8 @@ def main():
 
         # every backed-up principal must authenticate and read its own accessible set
         for u in backed_users:
+            if u.get("modules") and "vault" not in u["modules"]:
+                continue  # a user limited to other modules (an operator, a kb-only agent) has no vault to read
             try:
                 entries(base, u["token"], host="127.0.0.1")
             except urllib.error.HTTPError as e:
