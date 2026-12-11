@@ -118,6 +118,8 @@ const PAGES = [
   { id: "kb", label: "Knowledge base", module: "kb-read" },
   { id: "vault", label: "Vault", module: "vault" },
   { id: "files", label: "Files", module: "dist" },
+  { id: "rules", label: "Rules", module: "agent-config" },
+  { id: "skills", label: "Skills", module: "agent-config" },
   { id: "users", label: "Users", module: "admin" },
   { id: "audit", label: "Audit", module: "admin" },
   { id: "settings", label: "Settings", module: "admin" },
@@ -501,6 +503,158 @@ async function filesView() {
   return out;
 }
 
+// ---------------------------------------------------------------- rules and host notes (agent-config)
+
+async function rulesView() {
+  const canWrite = usable("agent-config-write");
+  const r = await tool("rules_get", { json: true });
+  const out = h("div", {}, h("h1", { text: "Rules" }),
+    h("p", { class: "sub", text: "The rules every agent is told to follow: the shared rules plus a note per host. Agents fetch them with rules_get, so a saved change is live at once." }));
+  if (r.stale) out.append(h("div", { class: "notice warn", text: "The configuration repository cannot be reached; this is the last good copy." }));
+  const rendered = h("pre", { class: "codeblock", id: "rendered" });
+  const size = h("div", { class: "small muted", id: "rendered-size" });
+  async function preview(host) {
+    const x = await run("Preview", () => tool("rules_get", { json: true, host: host || undefined }));
+    if (!x) return;
+    rendered.textContent = x.rendered;
+    const n = new TextEncoder().encode(x.rendered).length;
+    clear(size).append(n + " bytes rendered" + (host ? " for " + host : "") + (n > 12000 ? " - over the 12k budget agents are advised to stay under: move detail into skills" : ""));
+  }
+  if (r.can_edit) {
+    const shared = h("textarea", { id: "shared-rules", rows: 18, spellcheck: false, class: "codearea", "aria-label": "Shared rules" });
+    shared.value = r.shared || "";
+    out.append(h("h2", { text: "Shared rules" }), shared,
+      h("div", { class: "row" }, canWrite ? h("button", { class: "primary", id: "save-shared", on: { click: async () => {
+        const x = await run("Save", () => tool("rules_set", { text: shared.value }));
+        if (x) { toast("Shared rules saved"); preview(hostSel.value); }
+      } } }, "Save shared rules") : h("span", { class: "muted small", text: "Your user may read but not change the rules." })));
+    const hostSel = h("select", { id: "host-pick", "aria-label": "Host" }, h("option", { value: "" }, "(choose a host)"), ...r.hosts_with_note.map((x) => h("option", { value: x, text: x })));
+    const hostName = h("input", { type: "text", id: "host-new", placeholder: "or a new host name" });
+    const note = h("textarea", { id: "host-note", rows: 10, spellcheck: false, class: "codearea", "aria-label": "Host note" });
+    hostSel.addEventListener("change", () => { note.value = r.notes[hostSel.value] || ""; hostName.value = ""; if (hostSel.value) preview(hostSel.value); });
+    out.append(h("h2", { text: "Host notes" }), h("div", { class: "row" }, hostSel, hostName), note,
+      h("div", { class: "row" }, canWrite ? h("button", { class: "primary", id: "save-note", on: { click: async () => {
+        const host = (hostName.value.trim() || hostSel.value);
+        if (!host) { toast("Choose a host or type a new name", true); return; }
+        const x = await run("Save", () => tool("host_note_set", { host, text: note.value }));
+        if (x) { toast("Note for " + host + (x.created ? " created" : " saved")); render(); }
+      } } }, "Save note") : null,
+        h("button", { on: { click: () => preview(hostName.value.trim() || hostSel.value) } }, "Preview as this host")));
+  } else {
+    out.append(h("p", { class: "muted", text: "Only an admin edits the rules. This is what your token receives:" }));
+  }
+  out.append(h("h2", { text: "What an agent receives" }), size, rendered);
+  rendered.textContent = r.rendered;
+  const n0 = new TextEncoder().encode(r.rendered).length;
+  size.append(n0 + " bytes rendered" + (r.host ? " for " + r.host : " (no host)") + (n0 > 12000 ? " - over the 12k budget agents are advised to stay under: move detail into skills" : ""));
+  return out;
+}
+
+// ---------------------------------------------------------------- skills (agent-config)
+
+async function skillsView() {
+  const canWrite = usable("agent-config-write");
+  const r = await tool("skill", { json: true });
+  const detail = h("div", { "aria-live": "polite", id: "skill-detail" });
+  const out = h("div", {}, h("h1", { text: "Skills" }),
+    h("p", { class: "sub", text: "Short procedures agents load when a request matches. The list below is what the skill tool tells each agent; a skill's description is its trigger, so it starts with \"Use when\"." }));
+  if (r.stale) out.append(h("div", { class: "notice warn", text: "The configuration repository cannot be reached; this is the last good copy." }));
+  const audienceChip = (s) => (s.audience.length ? h("span", { class: "chip" }, "for " + s.audience.join(", ")) : h("span", { class: "chip ok" }, "everyone"));
+  async function show(name) {
+    const s = await run("Skill", () => tool("skill", { name, json: true }));
+    if (!s) return;
+    clear(detail).append(h("div", {}, h("h2", {}, h("code", { text: s.name }), " ", audienceChip(s)),
+      h("p", { class: "small", text: s.description }),
+      s.hosts.length ? h("p", { class: "small muted", text: "Listed on hosts: " + s.hosts.join(", ") }) : null,
+      h("pre", { class: "codeblock", text: s.body }),
+      s.files.length ? h("div", {}, h("h3", { text: "Reference files" }), h("div", { class: "tablewrap" }, h("table", {},
+        h("tbody", {}, s.files.map((f) => h("tr", {}, h("td", {}, h("code", { text: f.path })), h("td", { class: "small", text: f.size + " bytes" }),
+          h("td", { class: "actions" }, h("button", { on: { click: async () => {
+            const x = await run("File", () => tool("skill_file", { name: s.name, path: f.path }));
+            if (x) showFile(s.name, f.path, x.text);
+          } } }, "View"), canWrite ? h("button", { on: { click: async () => {
+            const x = await run("File", () => tool("skill_file", { name: s.name, path: f.path }));
+            if (x) fileDialog(s.name, f.path, x.text);
+          } } }, "Edit") : null))))))) : null,
+      canWrite ? h("div", { class: "row" },
+        h("button", { on: { click: () => skillDialog(s) } }, "Edit skill"),
+        h("button", { on: { click: () => fileDialog(s.name, "", "") } }, "Add a reference file"),
+        h("button", { class: "danger", on: { click: () => archive(s.name) } }, "Archive")) : null));
+  }
+  function showFile(name, path, text) {
+    const dlg = h("dialog", {}, h("h2", {}, h("code", { text: name + "/" + path })), h("pre", { class: "codeblock", text: text }),
+      h("div", { class: "row" }, h("button", { on: { click: () => dlg.close() } }, "Close")));
+    dlg.addEventListener("close", () => dlg.remove());
+    document.body.append(dlg); dlg.showModal();
+  }
+  function fileDialog(name, path, text) {
+    const p = h("input", { type: "text", id: "sf-path", value: path, disabled: !!path, placeholder: "references/notes.md" });
+    const c = h("textarea", { id: "sf-content", rows: 14, spellcheck: false, class: "codearea" });
+    c.value = text;
+    const dlg = h("dialog", {}, h("h2", { text: (path ? "Edit " : "Add a file to ") + name }),
+      h("div", { class: "field" }, h("label", { for: "sf-path" }, "Path inside the skill"), p),
+      h("div", { class: "field" }, h("label", { for: "sf-content" }, "Text"), c),
+      h("div", { class: "row" },
+        h("button", { class: "primary", on: { click: async () => {
+          const x = await run("Save", () => tool("skill_file_put", { name, path: p.value.trim(), content: c.value }));
+          if (x) { dlg.close(); toast("File saved"); render(); }
+        } } }, "Save"),
+        h("button", { on: { click: () => dlg.close() } }, "Cancel")));
+    dlg.addEventListener("close", () => dlg.remove());
+    document.body.append(dlg); dlg.showModal();
+  }
+  function skillDialog(s) {
+    const f = {
+      name: h("input", { type: "text", id: "sk-name", value: s ? s.name : "", disabled: !!s, placeholder: "backup-health" }),
+      desc: h("textarea", { id: "sk-desc", rows: 3, placeholder: "Use when ..." }),
+      body: h("textarea", { id: "sk-body", rows: 16, spellcheck: false, class: "codearea" }),
+      aud: h("input", { type: "text", id: "sk-aud", value: s ? s.audience.join(", ") : "", placeholder: "empty = everyone" }),
+      hosts: h("input", { type: "text", id: "sk-hosts", value: s ? s.hosts.join(", ") : "", placeholder: "empty = every host" }),
+    };
+    f.desc.value = s ? s.description : ""; f.body.value = s ? s.body : "";
+    const split = (v) => v.split(",").map((x) => x.trim()).filter(Boolean);
+    const dlg = h("dialog", {}, h("h2", { text: s ? "Edit " + s.name : "New skill" }),
+      h("div", { class: "field" }, h("label", { for: "sk-name" }, "Name (letters, digits, - and _)"), f.name),
+      h("div", { class: "field" }, h("label", { for: "sk-desc" }, "Description: when does it apply? (starts with \"Use when\")"), f.desc),
+      h("div", { class: "field" }, h("label", { for: "sk-body" }, "Instructions (markdown)"), f.body),
+      state.admin ? h("div", { class: "field" }, h("label", { for: "sk-aud" }, "Audience (user names; empty = everyone)"), f.aud) : h("p", { class: "small muted", text: "This skill is private to you. An admin publishes shared skills." }),
+      h("div", { class: "field" }, h("label", { for: "sk-hosts" }, "Only list on these hosts"), f.hosts),
+      h("div", { class: "row" },
+        h("button", { class: "primary", on: { click: async () => {
+          const body = { name: f.name.value.trim(), description: f.desc.value, body: f.body.value, hosts: split(f.hosts.value) };
+          if (state.admin) body.audience = split(f.aud.value);
+          const x = await run("Save", () => tool("skill_put", body));
+          if (x) { dlg.close(); toast("Skill " + (x.created ? "created" : "saved")); render(); }
+        } } }, "Save"),
+        h("button", { on: { click: () => dlg.close() } }, "Cancel")));
+    dlg.addEventListener("close", () => dlg.remove());
+    document.body.append(dlg); dlg.showModal();
+  }
+  function archive(name) {
+    const reason = h("input", { type: "text", id: "sk-reason", placeholder: "why (replaced by x, no longer needed, ...)" });
+    const dlg = h("dialog", {}, h("h2", { text: "Archive " + name + "?" }),
+      h("p", { text: "It stays in git with its history, but agents no longer see it." }),
+      h("div", { class: "field" }, h("label", { for: "sk-reason" }, "Reason"), reason),
+      h("div", { class: "row" },
+        h("button", { class: "danger", on: { click: async () => {
+          const x = await run("Archive", () => tool("skill_archive", { name, reason: reason.value }));
+          if (x) { dlg.close(); toast(name + " archived"); render(); }
+        } } }, "Archive"),
+        h("button", { on: { click: () => dlg.close() } }, "Cancel")));
+    dlg.addEventListener("close", () => dlg.remove());
+    document.body.append(dlg); dlg.showModal();
+  }
+  if (canWrite) out.append(h("div", { class: "row" }, h("button", { class: "primary", id: "new-skill", on: { click: () => skillDialog(null) } }, "New skill")));
+  if (!r.skills.length) out.append(h("p", { class: "muted", text: "No skills are available to your user." }));
+  else out.append(h("div", { class: "tablewrap" }, h("table", {},
+    h("thead", {}, h("tr", {}, ["Skill", "Trigger", "Audience", "Files", ""].map((c) => h("th", { scope: "col" }, c)))),
+    h("tbody", {}, r.skills.map((s) => h("tr", {},
+      h("td", {}, h("strong", { text: s.name })), h("td", { class: "small", text: s.description }), h("td", {}, audienceChip(s)), h("td", { text: String(s.files) }),
+      h("td", { class: "actions" }, h("button", { on: { click: () => show(s.name) } }, "Show"))))))));
+  out.append(detail);
+  return out;
+}
+
 // ---------------------------------------------------------------- users (admin)
 
 let pendingToken = null; // a freshly issued token stays on screen until the user says it is stored
@@ -754,7 +908,7 @@ async function toolsView() {
     h("div", {}, form, result));
 }
 
-const VIEWS = { dashboard: dashboardView, kb: kbView, vault: vaultView, files: filesView, users: usersView, audit: auditView, settings: settingsView, tools: toolsView };
+const VIEWS = { dashboard: dashboardView, kb: kbView, vault: vaultView, files: filesView, rules: rulesView, skills: skillsView, users: usersView, audit: auditView, settings: settingsView, tools: toolsView };
 
 // ---------------------------------------------------------------- start
 

@@ -22,6 +22,8 @@
 <main id="main">
 <h1 id="changelog">Changelog</h1>
 <p>All notable changes to rustyMind are listed here, newest first. Versions follow Cargo (<code>0.x</code>: the interface may still change between minor versions).</p>
+<h2 id="0-12-0"><a class="anchor" href="#0-12-0" aria-label="Link to this section">#</a>0.12.0</h2>
+<ul><li>Web interface: <strong>Rules</strong> page (what an agent receives for a host, with its size against the 12k advice; admins edit the shared rules and the host notes and preview the render per host) and <strong>Skills</strong> page (list with trigger and audience, show with reference files, create, edit, add files, archive). <code>rules_get</code> and <code>skill</code> take <code>json: true</code> and return structured data for the interface and for scripts; the editable sources go only to admins.</li></ul>
 <h2 id="0-11-0"><a class="anchor" href="#0-11-0" aria-label="Link to this section">#</a>0.11.0</h2>
 <ul><li>New module <code>agent-config-write</code>: the rules, host notes and skills change through MCP, as commits by the writer identity with a <code>Written-by</code> trailer, secret-scanned, visible to the next read at once. Tools: <code>rules_set</code> (admins), <code>host_note_set</code> (admins or the token bound to that host), <code>skill_put</code>, <code>skill_file_put</code> and <code>skill_archive</code>. A non-admin's skills are private to the author; shared skills and skills of other users are admin-only. Skill descriptions must start with "Use when" (the trigger). Archived skills stay in git and leave the index. The repository is not a knowledge-base write repository, so <code>kb_new</code> cannot write into it. <code>rmctl stub --host H [--out FILE]</code> prints or writes the fixed <code>AGENTS.md</code> that tells an agent to fetch its rules; its wording passed a test with two local models and the full tool list of the gateway.</li></ul>
 <h2 id="0-10-0"><a class="anchor" href="#0-10-0" aria-label="Link to this section">#</a>0.10.0</h2>
@@ -50,6 +52,6 @@
 <ul><li>Semantic search over a git knowledge base: Markdown pages from Gitea, heading-based chunks, embeddings, Redis vector and keyword search combined by rank fusion.</li><li>Single write point for pages (<code>kb_new</code>, <code>kb_update</code>, <code>kb_archive</code>) with a secret scan, and a deterministic staleness report.</li></ul>
 </main>
 </div>
-<footer class="foot"><p>rustyMind 0.11.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+<footer class="foot"><p>rustyMind 0.12.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
 </body>
 </html>

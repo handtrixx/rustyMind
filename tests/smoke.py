@@ -804,6 +804,14 @@ def main():
         for who in wtok:
             http("POST", "/v1/tools/admin_user_delete", body={"name": who})
 
+        st, r = http("POST", "/v1/tools/skill", token=toks["unbound"], body={"json": True})
+        ok(st == 200 and "alpha" in [x["name"] for x in r["skills"]] and "private" not in [x["name"] for x in r["skills"]] and [x for x in r["skills"] if x["name"] == "alpha"][0]["files"] == 2, "skill with json lists the caller's skills as data", (st, r))
+        st, r = http("POST", "/v1/tools/skill", token=toks["unbound"], body={"name": "alpha", "json": True})
+        ok(st == 200 and r["body"].startswith("# Alpha") and {f["path"] for f in r["files"]} == {"references/api.md", "assets/logo.png"} and r["audience"] == [], "...and one skill with its body and files", (st, r))
+        st, r = http("POST", "/v1/tools/rules_get", token=toks["unbound"], body={"json": True, "host": "alpha-host"})
+        ok(st == 200 and r["host"] == "alpha-host" and "rules, edited" in r["rendered"] and r["can_edit"] is False and r["shared"] is None and r["notes"] == {} and "alpha-host" in r["hosts_with_note"], "rules_get with json gives the render and no editable sources to a non-admin", (st, r))
+        st, r = http("POST", "/v1/tools/rules_get", body={"json": True, "host": "alpha-host"})
+        ok(st == 200 and r["can_edit"] is True and "## Shared" in r["shared"] and "alpha-host" in r["notes"], "...but the sources to an admin", (st, r))
         code, out, err = ctl("stub", "--host", "laptop-x")
         ok(code == 0 and "**laptop-x**" in out and '`{"host": "laptop-x"}`' in out and "rules_get" in out, "rmctl stub prints the fixed AGENTS.md for a host", out + err)
         stub_path = os.path.join(work, "AGENTS.md")

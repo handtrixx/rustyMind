@@ -39,6 +39,8 @@ a section whose module is off on the server is not shown at all.
 | Knowledge base | `kb-read` | search by meaning or by exact pattern, open a page; with `kb-write` also create, edit and archive pages |
 | Vault | `vault` | list namespaces and entries, show or copy a value, add or change an entry, see the version history and restore one, delete, grant or revoke a user's access to a namespace |
 | Files | `dist` | see the file bundles you may sync, with revision, size and the manifest of each file |
+| Rules | `agent-config` | the rules an agent receives for a host (rendered, with its size against the 12k advice); admins also edit the shared rules and the host notes, and preview the render per host |
+| Skills | `agent-config` | the skills you may use with their trigger and audience; show one with its files; with `agent-config-write` create, edit, add reference files and archive (a non-admin's skills are private to them; admins set the audience) |
 | Users | `admin` | create a user, change scopes and modules, bind a user to a host, mark operators, rotate a token, delete a user; elevate an operator for a limited time and end an elevation (see [Administering rustyMind](admin.html)) |
 | Audit | `admin` | read the audit log, filtered by user or action |
 | Settings | `admin` | change the run-time settings (checked, saved in the settings file, applied at once; the ones that decide who gets in are marked session only); read the rest of the configuration, where secrets show only whether they are set |

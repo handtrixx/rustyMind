@@ -487,6 +487,9 @@ pub struct RulesParams {
     /// is bound to.
     #[serde(default)]
     pub host: Option<String>,
+    /// Return structured JSON (for the web interface and scripts) instead of the plain text.
+    #[serde(default)]
+    pub json: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -495,6 +498,9 @@ pub struct SkillParams {
     /// skills you may use.
     #[serde(default)]
     pub name: Option<String>,
+    /// Return structured JSON (audience, hosts, files, the body) instead of the plain text.
+    #[serde(default)]
+    pub json: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -546,6 +552,27 @@ impl RustyMind {
         }
         self.vault
             .audit_action(&principal.name, "rules-get", host.as_deref().unwrap_or("-"));
+        if p.json.unwrap_or(false) {
+            // The editable sources go only to an admin; anyone else gets the render, and the note
+            // of the host they are bound to.
+            let notes: BTreeMap<&String, &String> = cfg
+                .hosts
+                .iter()
+                .filter(|(h, _)| {
+                    principal.admin || (!principal.host.is_empty() && **h == principal.host)
+                })
+                .collect();
+            return serde_json::json!({
+                "host": host,
+                "rendered": render_rules(&cfg, host.as_deref()),
+                "stale": stale,
+                "can_edit": principal.admin,
+                "shared": if principal.admin { Some(cfg.rules.clone()) } else { None },
+                "notes": notes,
+                "hosts_with_note": cfg.hosts.keys().collect::<Vec<_>>(),
+            })
+            .to_string();
+        }
         format!(
             "{}{}",
             stale_note(stale),
@@ -604,7 +631,23 @@ impl RustyMind {
             Err(e) => return error_json(&e),
         };
         let name = p.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        let as_json = p.json.unwrap_or(false);
         let Some(name) = name else {
+            if as_json {
+                let skills: Vec<serde_json::Value> = cfg
+                    .skills
+                    .values()
+                    .filter(|s| skill_listed(s, &principal))
+                    .map(|s| {
+                        serde_json::json!({
+                            "name": s.name, "description": s.description,
+                            "audience": s.audience, "hosts": s.hosts, "origin": s.origin,
+                            "files": s.files.len(),
+                        })
+                    })
+                    .collect();
+                return serde_json::json!({"skills": skills, "stale": stale}).to_string();
+            }
             let mut out = String::from(stale_note(stale));
             let mut any = false;
             for s in cfg.skills.values().filter(|s| skill_listed(s, &principal)) {
@@ -634,6 +677,15 @@ impl RustyMind {
         };
         self.vault
             .audit_action(&principal.name, "skill-get", &skill.name);
+        if as_json {
+            return serde_json::json!({
+                "name": skill.name, "description": skill.description,
+                "audience": skill.audience, "hosts": skill.hosts, "origin": skill.origin,
+                "body": skill.body, "stale": stale,
+                "files": skill.files.iter().map(|f| serde_json::json!({"path": f.path, "size": f.data.len()})).collect::<Vec<_>>(),
+            })
+            .to_string();
+        }
         let mut out = format!(
             "{}# Skill: {} (configuration revision {}{})\n\n{}\n",
             stale_note(stale),

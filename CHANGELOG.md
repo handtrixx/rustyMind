@@ -3,6 +3,14 @@
 All notable changes to rustyMind are listed here, newest first. Versions follow Cargo
 (`0.x`: the interface may still change between minor versions).
 
+## 0.12.0
+
+- Web interface: **Rules** page (what an agent receives for a host, with its size against the 12k advice; admins
+  edit the shared rules and the host notes and preview the render per host) and **Skills** page (list with
+  trigger and audience, show with reference files, create, edit, add files, archive). `rules_get` and `skill`
+  take `json: true` and return structured data for the interface and for scripts; the editable sources go
+  only to admins.
+
 ## 0.11.0
 
 - New module `agent-config-write`: the rules, host notes and skills change through MCP, as commits by the
