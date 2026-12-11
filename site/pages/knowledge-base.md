@@ -68,9 +68,12 @@ Writes go through one endpoint so that they can be checked and audited:
   on arbitrary text.
 - Nothing is ever deleted: archiving marks a page, it does not remove it.
 
-Writes are **off** unless `WRITE_GITEA_TOKEN` and `WRITE_REPO` are both set. A user can write
-only to repositories in their `write_repos`, and only to the one repository named in
-`WRITE_REPO`. Use a dedicated git identity with write access to that repository only.
+Writes are **off** unless `WRITE_GITEA_TOKEN` and `WRITE_REPOS` (or its single-repo alias
+`WRITE_REPO`) are both set. A user can write only to repositories that are both in the server's
+`WRITE_REPOS` and in their own `write_repos`. When a user can write to exactly one repository the
+write tools need no more; when several are possible the tools take `repo` (`rmctl new --repo R`),
+and without it the error lists the choices. Use a dedicated git identity with write access to
+those repositories only.
 
 ## Staleness report
 

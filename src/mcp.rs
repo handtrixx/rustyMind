@@ -120,6 +120,9 @@ pub struct KbNewParams {
     /// Origin of the fact: user | agent-run | external:<url> (default agent-run).
     #[serde(default)]
     pub origin: Option<String>,
+    /// Target repository. Optional when you can write to exactly one repository of this server.
+    #[serde(default)]
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -150,6 +153,9 @@ pub struct KbUpdateParams {
     /// Append the body instead of replacing it.
     #[serde(default)]
     pub append: Option<bool>,
+    /// Repository of the page. Optional when you can write to exactly one repository.
+    #[serde(default)]
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -159,6 +165,9 @@ pub struct KbArchiveParams {
     /// Optional id of the page that supersedes this one.
     #[serde(default)]
     pub superseded_by: Option<String>,
+    /// Repository of the page. Optional when you can write to exactly one repository.
+    #[serde(default)]
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -565,16 +574,14 @@ impl RustyMind {
         let Some(writer) = &self.writer else {
             return error_json("writes are disabled on this instance");
         };
-        let repo = self.cfg.write_repo.clone().unwrap_or_default();
-        if !principal.can_write(&repo) {
-            return error_json(&format!(
-                "user {} has no write scope for {repo}",
-                principal.name
-            ));
-        }
+        let repo = match resolve_write_repo(&self.cfg.write_repos, &principal, p.repo.as_deref()) {
+            Ok(r) => r,
+            Err(e) => return error_json(&e),
+        };
         match writer
             .kb_new(
                 &principal.name,
+                &repo,
                 &p.id,
                 &p.title,
                 &p.body,
@@ -586,7 +593,8 @@ impl RustyMind {
             .await
         {
             Ok(v) => {
-                self.vault.audit_kb(&principal.name, "kb_new", &p.id);
+                self.vault
+                    .audit_kb(&principal.name, "kb_new", &format!("{repo}:{}", p.id));
                 v.to_string()
             }
             Err(e) => error_json(&format!("{e:#}")),
@@ -608,16 +616,14 @@ impl RustyMind {
         let Some(writer) = &self.writer else {
             return error_json("writes are disabled on this instance");
         };
-        let repo = self.cfg.write_repo.clone().unwrap_or_default();
-        if !principal.can_write(&repo) {
-            return error_json(&format!(
-                "user {} has no write scope for {repo}",
-                principal.name
-            ));
-        }
+        let repo = match resolve_write_repo(&self.cfg.write_repos, &principal, p.repo.as_deref()) {
+            Ok(r) => r,
+            Err(e) => return error_json(&e),
+        };
         match writer
             .kb_update(
                 &principal.name,
+                &repo,
                 &p.id,
                 p.title.as_deref(),
                 p.importance.as_deref(),
@@ -631,7 +637,8 @@ impl RustyMind {
             .await
         {
             Ok(v) => {
-                self.vault.audit_kb(&principal.name, "kb_update", &p.id);
+                self.vault
+                    .audit_kb(&principal.name, "kb_update", &format!("{repo}:{}", p.id));
                 v.to_string()
             }
             Err(e) => error_json(&format!("{e:#}")),
@@ -653,19 +660,17 @@ impl RustyMind {
         let Some(writer) = &self.writer else {
             return error_json("writes are disabled on this instance");
         };
-        let repo = self.cfg.write_repo.clone().unwrap_or_default();
-        if !principal.can_write(&repo) {
-            return error_json(&format!(
-                "user {} has no write scope for {repo}",
-                principal.name
-            ));
-        }
+        let repo = match resolve_write_repo(&self.cfg.write_repos, &principal, p.repo.as_deref()) {
+            Ok(r) => r,
+            Err(e) => return error_json(&e),
+        };
         match writer
-            .kb_archive(&principal.name, &p.id, p.superseded_by.as_deref())
+            .kb_archive(&principal.name, &repo, &p.id, p.superseded_by.as_deref())
             .await
         {
             Ok(v) => {
-                self.vault.audit_kb(&principal.name, "kb_archive", &p.id);
+                self.vault
+                    .audit_kb(&principal.name, "kb_archive", &format!("{repo}:{}", p.id));
                 v.to_string()
             }
             Err(e) => error_json(&format!("{e:#}")),
@@ -1130,6 +1135,54 @@ impl ServerHandler for RustyMind {
 /// The principal the auth middleware attached to the HTTP request. rmcp injects the
 /// request Parts into every tool call (stateless included), so this is task-safe -
 /// unlike a task-local, which does not cross rmcp's spawned handler tasks.
+/// Which repository a write goes to. `configured` is `WRITE_REPOS`. With an explicit
+/// `requested` repo it must be configured AND in the user's `write_repos`. Without one, the
+/// user must be able to write to exactly one configured repository; otherwise the error
+/// lists the choices, so an agent can retry with `repo`.
+pub(crate) fn resolve_write_repo(
+    configured: &[String],
+    principal: &Principal,
+    requested: Option<&str>,
+) -> Result<String, String> {
+    if configured.is_empty() {
+        return Err("writes are disabled on this instance".into());
+    }
+    if let Some(r) = requested.map(str::trim).filter(|r| !r.is_empty()) {
+        if !configured.iter().any(|c| c == r) {
+            return Err(format!(
+                "{r} is not a write repository of this server (configured: {})",
+                configured.join(", ")
+            ));
+        }
+        if !principal.can_write(r) {
+            return Err(format!(
+                "user {} has no write scope for {r}",
+                principal.name
+            ));
+        }
+        return Ok(r.to_string());
+    }
+    let allowed: Vec<&String> = configured
+        .iter()
+        .filter(|c| principal.can_write(c))
+        .collect();
+    match allowed.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Err(format!(
+            "user {} has no write scope for any write repository (configured: {})",
+            principal.name,
+            configured.join(", ")
+        )),
+        many => Err(format!(
+            "you can write to several repositories ({}); pass repo",
+            many.iter()
+                .map(|r| r.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
 pub(crate) fn principal_of(parts: &Parts) -> Result<Arc<Principal>, String> {
     parts
         .extensions
@@ -1146,6 +1199,55 @@ pub(crate) fn error_json(msg: &str) -> String {
 #[cfg(test)]
 mod module_tests {
     use super::*;
+
+    fn writer(name: &str, repos: &[&str]) -> Principal {
+        Principal {
+            name: name.into(),
+            admin: false,
+            collections: vec![],
+            write_repos: repos.iter().map(|r| r.to_string()).collect(),
+            modules: vec![],
+            bundles: vec![],
+        }
+    }
+
+    #[test]
+    fn write_repo_resolution() {
+        let conf: Vec<String> = vec!["acme/a".into(), "acme/b".into()];
+        // exactly one writable repository: no need to name it
+        assert_eq!(
+            resolve_write_repo(&conf, &writer("u", &["acme/b"]), None).unwrap(),
+            "acme/b"
+        );
+        // a repository outside the user's scope is refused even when it is configured
+        assert!(
+            resolve_write_repo(&conf, &writer("u", &["acme/b"]), Some("acme/a"))
+                .unwrap_err()
+                .contains("no write scope")
+        );
+        // a repository that is not configured is refused even when the user lists it
+        assert!(
+            resolve_write_repo(&conf, &writer("u", &["acme/z"]), Some("acme/z"))
+                .unwrap_err()
+                .contains("not a write repository")
+        );
+        // two writable repositories: the error lists them, naming one works
+        let both = writer("u", &["acme/a", "acme/b"]);
+        assert!(resolve_write_repo(&conf, &both, None)
+            .unwrap_err()
+            .contains("acme/a, acme/b"));
+        assert_eq!(
+            resolve_write_repo(&conf, &both, Some("acme/a")).unwrap(),
+            "acme/a"
+        );
+        // no scope at all, and writes off
+        assert!(resolve_write_repo(&conf, &writer("u", &[]), None)
+            .unwrap_err()
+            .contains("no write scope"));
+        assert!(resolve_write_repo(&[], &both, None)
+            .unwrap_err()
+            .contains("disabled"));
+    }
 
     /// The router, the module table and the REST dispatcher must list exactly the same
     /// tools; adding a tool in one place and forgetting another fails here.

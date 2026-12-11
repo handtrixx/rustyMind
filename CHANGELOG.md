@@ -14,6 +14,8 @@ All notable changes to rustyMind are listed here, newest first. Versions follow 
   first, verifies every sha256, writes atomically, sets the file mode, refuses to write through
   symbolic links and deletes only files an earlier sync wrote. `rmctl bundles` lists and inspects.
   `rmctl users set --bundles`.
+- Knowledge-base write point: `WRITE_REPOS` takes several repositories (`WRITE_REPO` still works),
+  the write tools take an optional `repo`, and the user's `write_repos` is checked per repository.
 - Knowledge-base write point: every commit ends with a `Written-by: <user>` trailer, because the git
   author is the shared writer account.
 - Web GUI: a Files page and a bundles field on the Users page.

@@ -23,9 +23,9 @@
 //!   memories [--min-importance M] [--tag T] [--include-archived] [--json]
 //!   read <doc_id> [--section S]
 //!   browse [collection] [--prefix P]
-//!   new <id> --title T (--body B | --body-file F | stdin) [--importance I] [--tags T] [--summary S] [--origin O]
-//!   update <id> [--title T] [--body B | --body-file F | stdin] [--append] [--importance I] [--tags T] [--summary S]
-//!   archive <id> --superseded-by X
+//!   new <id> --title T (--body B | --body-file F | stdin) [--importance I] [--tags T] [--summary S] [--origin O] [--repo R]
+//!   update <id> [--title T] [--body B | --body-file F | stdin] [--append] [--importance I] [--tags T] [--summary S] [--repo R]
+//!   archive <id> --superseded-by X [--repo R]
 //!   scan [--body T | --body-file F | stdin]
 //!   cleanup | grep <pattern> [--collection C] [-i] [--max N] [--include-archived]
 //!   users | users set <name> [--admin|--no-admin] [--collections a,b] [--write-repos a,b] [--modules m,n] [--bundles b,c]
@@ -422,6 +422,7 @@ async fn run(
                 "tags": extract(&mut args, "--tags"),
                 "summary": extract(&mut args, "--summary"),
                 "origin": extract(&mut args, "--origin"),
+                "repo": extract(&mut args, "--repo"),
             });
             emit(&call!("kb_new", a).await?);
             Ok(())
@@ -438,6 +439,7 @@ async fn run(
                 "importance": extract(&mut args, "--importance"),
                 "tags": extract(&mut args, "--tags"),
                 "summary": extract(&mut args, "--summary"),
+                "repo": extract(&mut args, "--repo"),
             });
             emit(&call!("kb_update", a).await?);
             Ok(())
@@ -446,10 +448,11 @@ async fn run(
             let id = positional(&mut args).ok_or("usage: rmctl archive <id> --superseded-by X")?;
             let superseded_by =
                 extract(&mut args, "--superseded-by").ok_or("--superseded-by is required")?;
+            let repo = extract(&mut args, "--repo");
             emit(
                 &call!(
                     "kb_archive",
-                    json!({"id": id, "superseded_by": superseded_by}),
+                    json!({"id": id, "superseded_by": superseded_by, "repo": repo}),
                 )
                 .await?,
             );

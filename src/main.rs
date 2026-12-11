@@ -560,7 +560,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.embed_model,
         cfg.redis_url,
         if cfg.writes_enabled() {
-            format!("on ({})", cfg.write_repo.clone().unwrap_or_default())
+            format!("on ({})", cfg.write_repos.join(","))
         } else {
             "off".to_string()
         },

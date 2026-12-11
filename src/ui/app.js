@@ -183,6 +183,7 @@ async function loadMe() {
   const me = await api("/v1/me");
   state.me = me.name;
   state.admin = me.admin;
+  state.writeRepos = me.write_repos || [];
 }
 
 // ---------------------------------------------------------------- dashboard
@@ -268,6 +269,7 @@ async function kbView() {
       h("div", { class: "small muted" }, r.collection, " . score ", String(r.score), " . ", (r.matched_by || []).join(" + ")),
       h("p", { text: r.snippet }));
   }
+  const repoOf = (id) => (id.split(":")[1] || "");
   async function editPage(id, text) {
     const slug = (id.split("/").pop() || "").replace(/\.md$/, "");
     const body = h("textarea", { id: "body", rows: 16 });
@@ -277,7 +279,7 @@ async function kbView() {
       h("div", { class: "field" }, h("label", { for: "body" }, "Body"), body),
       h("div", { class: "row" },
         h("button", { class: "primary", on: { click: async () => {
-          const ok = await run("Update", async () => { await tool("kb_update", { id: slug, body: body.value }); return true; });
+          const ok = await run("Update", async () => { await tool("kb_update", { id: slug, body: body.value, repo: repoOf(id) }); return true; });
           if (ok) { dlg.close(); toast("Page updated"); } } } }, "Save"),
         h("button", { on: { click: () => dlg.close() } }, "Cancel")));
     dlg.addEventListener("close", () => dlg.remove());
@@ -286,18 +288,19 @@ async function kbView() {
   async function archivePage(id) {
     const slug = (id.split("/").pop() || "").replace(/\.md$/, "");
     if (!(await confirmDialog("Archive page?", "Archived pages stay in git but are hidden from search and listings. " + slug, "Archive", true))) return;
-    await run("Archive", async () => { await tool("kb_archive", { id: slug }); toast("Archived"); });
+    await run("Archive", async () => { await tool("kb_archive", { id: slug, repo: repoOf(id) }); toast("Archived"); });
   }
   function newPage() {
     const f = { id: h("input", { type: "text", id: "nid", placeholder: "kebab-case-id" }), title: h("input", { type: "text", id: "ntitle" }),
       imp: h("select", { id: "nimp" }, ["medium", "low", "high", "critical"].map((v) => h("option", { value: v }, v))),
+      repo: h("select", { id: "nrepo" }, (state.writeRepos || []).map((v) => h("option", { value: v }, v))),
       tags: h("input", { type: "text", id: "ntags", placeholder: "comma, separated" }), summary: h("input", { type: "text", id: "nsum" }), body: h("textarea", { id: "nbody", rows: 12 }) };
     const dlg = h("dialog", {}, h("h2", { text: "New page" }),
-      ...[["Id", "nid", f.id], ["Title", "ntitle", f.title], ["Importance", "nimp", f.imp], ["Tags", "ntags", f.tags], ["Summary", "nsum", f.summary], ["Body", "nbody", f.body]]
+      ...[...((state.writeRepos || []).length > 1 ? [["Repository", "nrepo", f.repo]] : []), ["Id", "nid", f.id], ["Title", "ntitle", f.title], ["Importance", "nimp", f.imp], ["Tags", "ntags", f.tags], ["Summary", "nsum", f.summary], ["Body", "nbody", f.body]]
         .map(([l, id, el]) => h("div", { class: "field" }, h("label", { for: id }, l), el)),
       h("div", { class: "row" },
         h("button", { class: "primary", on: { click: async () => {
-          const ok = await run("Create", async () => { await tool("kb_new", { id: f.id.value, title: f.title.value, body: f.body.value, importance: f.imp.value, tags: f.tags.value, summary: f.summary.value, origin: "user" }); return true; });
+          const ok = await run("Create", async () => { await tool("kb_new", { id: f.id.value, title: f.title.value, body: f.body.value, importance: f.imp.value, tags: f.tags.value, summary: f.summary.value, origin: "user", repo: (state.writeRepos || []).length > 1 ? f.repo.value : undefined }); return true; });
           if (ok) { dlg.close(); toast("Page created"); } } } }, "Create"),
         h("button", { on: { click: () => dlg.close() } }, "Cancel")));
     dlg.addEventListener("close", () => dlg.remove());

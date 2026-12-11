@@ -68,7 +68,9 @@ pub struct Config {
     /// read-only forever. Unset => all write tools refuse.
     pub write_gitea_token: Option<String>,
     /// The one repo write tools may touch (e.g. "acme/kb-main"). Unset => writes disabled.
-    pub write_repo: Option<String>,
+    /// Repositories the write tools may commit to (`WRITE_REPOS`; the single-repo alias
+    /// `WRITE_REPO` is still read). A user also needs the repository in their `write_repos`.
+    pub write_repos: Vec<String>,
     // --- Embeddings (any OpenAI-compatible endpoint) ---
     pub embed_url: String,
     /// Optional Bearer key for the embeddings endpoint (the deployed Python client
@@ -170,13 +172,20 @@ impl Config {
                     Some(v)
                 }
             },
-            write_repo: {
-                let v = env_str("WRITE_REPO", "");
-                if v.is_empty() {
-                    None
-                } else {
-                    Some(v.trim_end_matches('/').to_string())
+            write_repos: {
+                let mut repos = env_list("WRITE_REPOS", "");
+                let single = env_str("WRITE_REPO", "");
+                if !single.is_empty() {
+                    repos.push(single);
                 }
+                let mut out: Vec<String> = Vec::new();
+                for r in repos {
+                    let r = r.trim_end_matches('/').to_string();
+                    if !out.contains(&r) {
+                        out.push(r);
+                    }
+                }
+                out
             },
             embed_url: env_str("EMBED_URL", "http://llama-embed:8080/v1/embeddings"),
             embed_api_key: {
@@ -296,7 +305,7 @@ impl Config {
     }
 
     pub fn writes_enabled(&self) -> bool {
-        self.write_gitea_token.is_some() && self.write_repo.is_some()
+        self.write_gitea_token.is_some() && !self.write_repos.is_empty()
     }
 
     pub fn module_enabled(&self, m: crate::modules::Module) -> bool {
@@ -344,7 +353,8 @@ impl Config {
             plain("GIT_REF", self.git_ref.clone()),
             plain("GIT_PREFIX", self.git_prefix.clone()),
             secret("WRITE_GITEA_TOKEN", self.write_gitea_token.is_some()),
-            plain("WRITE_REPO", self.write_repo.clone().unwrap_or_default()),
+            plain("WRITE_REPOS", list(&self.write_repos)),
+            plain("WRITE_REPO", "(alias of WRITE_REPOS)".to_string()),
             plain("EMBED_URL", self.embed_url.clone()),
             secret("EMBED_API_KEY", self.embed_api_key.is_some()),
             plain("EMBED_MODEL", self.embed_model.clone()),

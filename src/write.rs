@@ -56,15 +56,21 @@ impl Writer {
         self.cfg
             .write_gitea_token
             .as_deref()
-            .context("writes are disabled (WRITE_GITEA_TOKEN/WRITE_REPO unset)")
+            .context("writes are disabled (WRITE_GITEA_TOKEN/WRITE_REPOS unset)")
     }
 
-    fn repo(&self) -> anyhow::Result<&str> {
-        let repo = self
-            .cfg
-            .write_repo
-            .as_deref()
-            .context("writes are disabled (WRITE_REPO unset)")?;
+    /// `repo` must be one of the configured write repositories: the tool layer resolves
+    /// which one is meant, this is the second line of defence.
+    fn repo<'a>(&self, repo: &'a str) -> anyhow::Result<&'a str> {
+        if self.cfg.write_repos.is_empty() {
+            anyhow::bail!("writes are disabled (WRITE_REPOS unset)");
+        }
+        if !self.cfg.write_repos.iter().any(|r| r == repo) {
+            anyhow::bail!(
+                "{repo} is not a write repository of this server (configured: {})",
+                self.cfg.write_repos.join(", ")
+            );
+        }
         Ok(repo)
     }
 
@@ -175,6 +181,7 @@ impl Writer {
     pub async fn kb_new(
         &self,
         by: &str,
+        repo: &str,
         id: &str,
         title: &str,
         body: &str,
@@ -183,7 +190,7 @@ impl Writer {
         summary: &str,
         origin: &str,
     ) -> anyhow::Result<Value> {
-        let repo = self.repo()?.to_string();
+        let repo = self.repo(repo)?.to_string();
         let path = self.path_for(id)?;
         if self.get_file(&repo, &path).await?.is_some() {
             anyhow::bail!("page {id} already exists - use kb_update");
@@ -226,6 +233,7 @@ impl Writer {
     pub async fn kb_update(
         &self,
         by: &str,
+        repo: &str,
         id: &str,
         title: Option<&str>,
         importance: Option<&str>,
@@ -236,7 +244,7 @@ impl Writer {
         body: Option<&str>,
         append: bool,
     ) -> anyhow::Result<Value> {
-        let repo = self.repo()?.to_string();
+        let repo = self.repo(repo)?.to_string();
         let path = self.path_for(id)?;
         let (content, sha) = self
             .get_file(&repo, &path)
@@ -303,10 +311,11 @@ impl Writer {
     pub async fn kb_archive(
         &self,
         by: &str,
+        repo: &str,
         id: &str,
         superseded_by: Option<&str>,
     ) -> anyhow::Result<Value> {
-        let repo = self.repo()?.to_string();
+        let repo = self.repo(repo)?.to_string();
         let path = self.path_for(id)?;
         let (content, sha) = self
             .get_file(&repo, &path)
@@ -447,7 +456,7 @@ mod tests {
     fn id_validation() {
         let cfg = Config {
             write_gitea_token: Some("t".into()),
-            write_repo: Some("acme/x".into()),
+            write_repos: vec!["acme/x".into(), "acme/y".into()],
             ..Default::default()
         };
         let w = Writer {

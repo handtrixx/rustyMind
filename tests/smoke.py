@@ -82,7 +82,15 @@ def main():
 
     contents = {}  # path -> (bytes, sha) of the stand-in repository acme/kbw
     puts = []  # every PUT the write point made: (path, body, Authorization header)
-    contents_prefix = "/api/v1/repos/acme/kbw/contents/"
+    contents2, puts2 = {}, []  # the same for a second write repository, acme/kbw2
+    repo_stores = {"acme/kbw": (contents, puts), "acme/kbw2": (contents2, puts2)}
+
+    def split_contents(raw_path):
+        for repo in repo_stores:
+            prefix = f"/api/v1/repos/{repo}/contents/"
+            if raw_path.startswith(prefix):
+                return repo, raw_path[len(prefix):].split("?")[0]
+        return None, None
 
     class FakeGit(BaseHTTPRequestHandler):
         def _json(self, code, obj):
@@ -93,24 +101,26 @@ def main():
             self.wfile.write(raw)
 
         def do_PUT(self):  # noqa: N802
-            if not self.path.startswith(contents_prefix):
+            repo, path = split_contents(self.path)
+            if repo is None:
                 return self._json(404, {})
-            path = self.path[len(contents_prefix):].split("?")[0]
+            store, log = repo_stores[repo]
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-            puts.append((path, body, self.headers.get("Authorization", "")))
-            old = contents.get(path)
+            log.append((path, body, self.headers.get("Authorization", "")))
+            old = store.get(path)
             if (old is None) != (body.get("sha") is None) or (old and old[1] != body.get("sha")):
                 return self._json(422, {"message": "sha does not match"})
             data = base64.b64decode(body["content"])
-            contents[path] = (data, hashlib.sha1(data).hexdigest())
+            store[path] = (data, hashlib.sha1(data).hexdigest())
             self._json(201 if old is None else 200, {"content": {"path": path}})
 
         def do_GET(self):  # noqa: N802
-            if self.path.startswith(contents_prefix):
-                path = self.path[len(contents_prefix):].split("?")[0]
-                if path not in contents:
+            repo, path = split_contents(self.path)
+            if repo is not None:
+                store = repo_stores[repo][0]
+                if path not in store:
                     return self._json(404, {})
-                data, sha = contents[path]
+                data, sha = store[path]
                 return self._json(200, {"content": base64.b64encode(data).decode(), "sha": sha, "encoding": "base64"})
             if self.path.startswith("/api/v1/repos/acme/cfg/archive/"):
                 self.send_response(200)
@@ -134,6 +144,7 @@ def main():
     reader = "reader-" + hashlib.sha256(os.urandom(8)).hexdigest()
     syncer = "syncer-" + hashlib.sha256(os.urandom(8)).hexdigest()
     scribe = "scribe-" + hashlib.sha256(os.urandom(8)).hexdigest()
+    dual = "dual-" + hashlib.sha256(os.urandom(8)).hexdigest()
     try:
         os.makedirs(os.path.join(work, "data"), mode=0o777)
         os.chmod(os.path.join(work, "data"), 0o777)
@@ -144,6 +155,7 @@ def main():
             {"name": "reader", "token": reader, "modules": ["kb-read"]},
             {"name": "syncer", "token": syncer, "modules": ["dist"], "bundles": ["skills"]},
             {"name": "scribe", "token": scribe, "write_repos": ["acme/kbw"]},
+            {"name": "dual", "token": dual, "write_repos": ["acme/kbw", "acme/kbw2"]},
         ]}, open(users, "w"))
         os.chmod(users, 0o666)
         sh("docker", "network", "create", net)
@@ -153,7 +165,7 @@ def main():
                "-e", f"GITEA_URL=http://host.docker.internal:{fake_port}",
                "-e", "DIST_BUNDLES=skills=acme/cfg:skills,rules=acme/cfg:rules,whole=acme/cfg",
                "-e", "DIST_MAX_FILE_BYTES=100000", "-e", "DIST_MAX_BUNDLE_BYTES=1000000",
-               "-e", "WRITE_GITEA_TOKEN=writer-token", "-e", "WRITE_REPO=acme/kbw",
+               "-e", "WRITE_GITEA_TOKEN=writer-token", "-e", "WRITE_REPOS=acme/kbw,acme/kbw2",
                "-e", "GITEA_TOKEN=dummy", "-e", "GIT_REPOS=acme/none", "-e", "EMBED_URL=http://127.0.0.1:1/v1/embeddings",
                "-e", "REDIS_URL=redis://redis:6379/0", "-e", "USERS_FILE=/run/users.json",
                "-e", "VAULT_DB=/data/vault.sqlite3", "-e", "ALLOWED_HOSTS=127.0.0.1,localhost",
@@ -324,7 +336,7 @@ def main():
 
         print("-- admin module: users and tokens without editing files")
         st, r = http("POST", "/v1/tools/admin_users", body={})
-        ok(st == 200 and r["writable"] is True and {u["name"] for u in r["users"]} == {"admin", "bob", "reader", "syncer", "scribe"}, "admin_users lists users, registry writable", (st, r))
+        ok(st == 200 and r["writable"] is True and {u["name"] for u in r["users"]} == {"admin", "bob", "reader", "syncer", "scribe", "dual"}, "admin_users lists users, registry writable", (st, r))
         ok("token" not in json.dumps(r["users"]) or all("token_fp" in u for u in r["users"]), "listing has fingerprints, no tokens")
         st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "ci-bot", "modules": ["vault"], "collections": ["acme/kb-main"]})
         ci = r.get("token", "")
@@ -490,6 +502,23 @@ def main():
         ok("kb/smoke-page.md" in contents and not any(b.get("sha") is None and p == "kb/smoke-page.md" for p, b, _ in puts[1:]), "no write ever removed or re-created the page")
         code, out, err = ctl("new", "cli-page", "--title", "From the CLI", "--body", "cli body", token=scribe)
         ok(code == 0 and puts[-1][1]["message"].endswith("Written-by: scribe") and puts[-1][0] == "kb/cli-page.md", "rmctl new writes through the same door", out + err)
+
+        print("-- kb write point: more than one repository")
+        n1, n2 = len(puts), len(puts2)
+        st, r = http("POST", "/v1/tools/kb_new", token=dual, body={"id": "two-repos", "title": "Two repos", "body": "x\n"})
+        ok(st == 400 and "acme/kbw, acme/kbw2" in json.dumps(r) and "pass repo" in json.dumps(r) and len(puts) == n1 and len(puts2) == n2,
+           "a user who can write to two repositories must say which; the error lists them", (st, r))
+        st, r = http("POST", "/v1/tools/kb_new", token=dual, body={"id": "two-repos", "title": "Two repos", "body": "x\n", "repo": "acme/kbw2"})
+        ok(st == 200 and r.get("repo") == "acme/kbw2" and len(puts2) == n2 + 1 and len(puts) == n1, "repo selects the repository; only that one gets the commit", (st, r))
+        ok(puts2[-1][1]["message"].endswith("Written-by: dual") and puts2[-1][2] == "token writer-token", "the second repository gets the same trailer and the same writer token")
+        st, r = http("POST", "/v1/tools/kb_update", token=dual, body={"id": "two-repos", "body": "more\n", "append": True, "repo": "acme/kbw2"})
+        ok(st == 200 and b"more" in contents2["kb/two-repos.md"][0], "kb_update follows the repo argument")
+        st, r = http("POST", "/v1/tools/kb_new", token=scribe, body={"id": "not-mine", "title": "x", "body": "x", "repo": "acme/kbw2"})
+        ok(st == 403 and len(puts2) == n2 + 2, "a user cannot name a repository outside their write scope", (st, r))
+        st, r = http("POST", "/v1/tools/kb_new", token=dual, body={"id": "elsewhere", "title": "x", "body": "x", "repo": "acme/other"})
+        ok(st == 400 and "not a write repository" in json.dumps(r), "a repository that is not configured is refused even when named", (st, r))
+        code, out, err = ctl("new", "via-cli", "--title", "Via CLI", "--body", "b", "--repo", "acme/kbw2", token=dual)
+        ok(code == 0 and "kb/via-cli.md" in contents2, "rmctl new --repo", out + err)
 
         print("-- rmvault import / export (migrating .env files)")
         envf = os.path.join(work, "legacy.env")
