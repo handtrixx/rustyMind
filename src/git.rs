@@ -92,6 +92,11 @@ impl Git {
         Ok(Some(bytes))
     }
 
+    /// Drop the cached archive of `repo` (after a write, so the next read sees it).
+    pub(crate) fn forget(&self, repo: &str) {
+        self.cache.lock().unwrap().remove(repo);
+    }
+
     async fn repo_is_empty(&self, repo: &str) -> anyhow::Result<bool> {
         let url = format!("{}/api/v1/repos/{}", self.cfg.gitea_url, repo);
         let Ok(resp) = self.auth(self.http.get(&url)).send().await else {

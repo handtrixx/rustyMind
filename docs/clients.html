@@ -78,6 +78,6 @@ bearer_token_env_var = "RUSTYMIND_KEY"</code></pre>
 <div class="table-wrap"><table><thead><tr><th scope="col">Symptom</th><th scope="col">Likely cause</th></tr></thead><tbody><tr><td>401 on every call</td><td>wrong token, or the client did not send the header (check variable expansion)</td></tr><tr><td>403 with a host message</td><td>the URL's host is not in <code>ALLOWED_HOSTS</code>, or the module is limited by <code>VAULT_HOSTS</code> or <code>ADMIN_HOSTS</code></td></tr><tr><td>a tool is missing from the list</td><td>the module is off in <code>MODULES</code>, not in the user's <code>modules</code>, or not served on this endpoint</td></tr><tr><td>client asks to log in with a browser</td><td>it found no <code>Authorization</code> header and fell back to OAuth</td></tr><tr><td><code>no access to namespace</code></td><td>the user has no grant on that vault namespace</td></tr></tbody></table></div>
 </main>
 </div>
-<footer class="foot"><p>rustyMind 0.10.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+<footer class="foot"><p>rustyMind 0.11.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
 </body>
 </html>

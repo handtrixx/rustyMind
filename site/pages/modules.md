@@ -18,6 +18,7 @@ three levels allow it.
 | `vault` | store, read, version, restore and share secrets | no |
 | `dist` | serve git-backed file bundles (skills, rules, configuration templates) to the hosts that sync them | no |
 | `agent-config` | the agent rules (rendered per host), host notes and skills from one git repository, over MCP only; served where `AGENT_CONFIG_REPO` is set (see [Rules, host notes and skills](skills.html)) | no |
+| `agent-config-write` | change the agent rules, host notes and skills through the audited write point: shared rules and shared skills by admins, a host's own note by its token, private skills by their author (see [Rules, host notes and skills](skills.html)) | no |
 | `mirror` | the optional one-way mirrors (vault to Vaultwarden, repositories to a git remote) | yes |
 | `admin` | users and tokens, audit log, effective configuration, key re-wrap | yes |
 
@@ -26,7 +27,7 @@ parameters. It is generated from the code, so it is always current.
 
 ## Level 1: the instance
 
-Set `MODULES` to a comma-separated list. An empty value enables all seven.
+Set `MODULES` to a comma-separated list. An empty value enables all eight.
 
 ```bash
 # a read-only knowledge-base server: no writes, no vault, no admin
@@ -45,7 +46,7 @@ Every enabled module also has its own MCP endpoint, next to the combined one:
 | URL | Serves |
 |---|---|
 | `/mcp` | every enabled module the caller may use |
-| `/mcp/kb-read`, `/mcp/kb-write`, `/mcp/vault`, `/mcp/dist`, `/mcp/agent-config`, `/mcp/mirror`, `/mcp/admin` | only that module |
+| `/mcp/kb-read`, `/mcp/kb-write`, `/mcp/vault`, `/mcp/dist`, `/mcp/agent-config`, `/mcp/agent-config-write`, `/mcp/mirror`, `/mcp/admin` | only that module |
 
 The path of `/mcp` is `MCP_PATH`. A client that only needs to search the knowledge base can be
 pointed at `/mcp/kb-read`: the model never sees a vault tool, and the server would refuse the

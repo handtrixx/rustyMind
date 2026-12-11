@@ -22,6 +22,8 @@
 <main id="main">
 <h1 id="changelog">Changelog</h1>
 <p>All notable changes to rustyMind are listed here, newest first. Versions follow Cargo (<code>0.x</code>: the interface may still change between minor versions).</p>
+<h2 id="0-11-0"><a class="anchor" href="#0-11-0" aria-label="Link to this section">#</a>0.11.0</h2>
+<ul><li>New module <code>agent-config-write</code>: the rules, host notes and skills change through MCP, as commits by the writer identity with a <code>Written-by</code> trailer, secret-scanned, visible to the next read at once. Tools: <code>rules_set</code> (admins), <code>host_note_set</code> (admins or the token bound to that host), <code>skill_put</code>, <code>skill_file_put</code> and <code>skill_archive</code>. A non-admin's skills are private to the author; shared skills and skills of other users are admin-only. Skill descriptions must start with "Use when" (the trigger). Archived skills stay in git and leave the index. The repository is not a knowledge-base write repository, so <code>kb_new</code> cannot write into it. <code>rmctl stub --host H [--out FILE]</code> prints or writes the fixed <code>AGENTS.md</code> that tells an agent to fetch its rules; its wording passed a test with two local models and the full tool list of the gateway.</li></ul>
 <h2 id="0-10-0"><a class="anchor" href="#0-10-0" aria-label="Link to this section">#</a>0.10.0</h2>
 <ul><li>New module <code>agent-config</code>: the agent rules, per-host notes and skills are served over MCP from one git repository (<code>AGENT_CONFIG_REPO</code>, laid out as <code>rules/agents.md</code>, <code>hosts/&lt;host&gt;.md</code>, <code>skills/&lt;name&gt;/</code>), with no files on the hosts and no sync. Tools: <code>rules_get</code> (shared rules plus the caller's host note, rendered like the old <code>mem render</code>), <code>host_note_get</code>, <code>skill</code> (its description is the index of the skills the caller may use, generated per caller on every tool listing) and <code>skill_file</code> (reference files, paged). Skills can carry <code>audience</code> and <code>hosts</code> in their frontmatter; an unreachable repository is served from the last good copy, flagged. Users can be bound to a host (<code>host</code>, <code>rmctl users set --host</code>). <code>rmctl rules</code>, <code>host-note</code>, <code>skills</code> and <code>skill</code>. Tool listings are marked <code>Private</code> for caching now that they differ by caller.</li></ul>
 <h2 id="0-9-1"><a class="anchor" href="#0-9-1" aria-label="Link to this section">#</a>0.9.1</h2>
@@ -48,6 +50,6 @@
 <ul><li>Semantic search over a git knowledge base: Markdown pages from Gitea, heading-based chunks, embeddings, Redis vector and keyword search combined by rank fusion.</li><li>Single write point for pages (<code>kb_new</code>, <code>kb_update</code>, <code>kb_archive</code>) with a secret scan, and a deterministic staleness report.</li></ul>
 </main>
 </div>
-<footer class="foot"><p>rustyMind 0.10.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+<footer class="foot"><p>rustyMind 0.11.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
 </body>
 </html>

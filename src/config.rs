@@ -520,7 +520,11 @@ impl Config {
                     l.admin_hosts.clone()
                 }
             }
-            Module::KbRead | Module::KbWrite | Module::Dist | Module::AgentConfig => Vec::new(),
+            Module::KbRead
+            | Module::KbWrite
+            | Module::Dist
+            | Module::AgentConfig
+            | Module::AgentConfigWrite => Vec::new(),
         }
     }
 

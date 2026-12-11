@@ -93,19 +93,23 @@ def main():
         "skills/maconly/SKILL.md": b"---\nname: maconly\ndescription: Use when on a Mac.\nhosts: alpha-host\n---\nmac procedure\n",
         "skills/broken/SKILL.md": b"---\nname: other\ndescription: x\n---\nbody\n",
     }
-    cbuf = io.BytesIO()
-    with tarfile.open(fileobj=cbuf, mode="w:gz") as tf:
-        for path, data in cfg_files.items():
-            ti = tarfile.TarInfo("agentcfg-main/" + path)
-            ti.size, ti.mode = len(data), 0o644
-            tf.addfile(ti, io.BytesIO(data))
-    cfg_archive = cbuf.getvalue()
+    cfg_contents = {p_: (d_, hashlib.sha1(d_).hexdigest()) for p_, d_ in cfg_files.items()}  # path -> (bytes, sha), changed by writes
+    cfg_puts = []
+
+    def cfg_archive_bytes():
+        cbuf = io.BytesIO()
+        with tarfile.open(fileobj=cbuf, mode="w:gz") as tf:
+            for path, (data, _sha) in cfg_contents.items():
+                ti = tarfile.TarInfo("agentcfg-main/" + path)
+                ti.size, ti.mode = len(data), 0o644
+                tf.addfile(ti, io.BytesIO(data))
+        return cbuf.getvalue()
     cfg_down = {"on": False}  # flip to simulate an unreachable configuration repository
 
     contents = {}  # path -> (bytes, sha) of the stand-in repository acme/kbw
     puts = []  # every PUT the write point made: (path, body, Authorization header)
     contents2, puts2 = {}, []  # the same for a second write repository, acme/kbw2
-    repo_stores = {"acme/kbw": (contents, puts), "acme/kbw2": (contents2, puts2)}
+    repo_stores = {"acme/kbw": (contents, puts), "acme/kbw2": (contents2, puts2), "acme/agentcfg": (cfg_contents, cfg_puts)}
 
     def split_contents(raw_path):
         for repo in repo_stores:
@@ -149,10 +153,11 @@ def main():
                     self.send_response(500)
                     self.end_headers()
                     return
+                raw_ = cfg_archive_bytes()
                 self.send_response(200)
-                self.send_header("Content-Length", str(len(cfg_archive)))
+                self.send_header("Content-Length", str(len(raw_)))
                 self.end_headers()
-                self.wfile.write(cfg_archive)
+                self.wfile.write(raw_)
             elif self.path.startswith("/api/v1/repos/acme/cfg/archive/"):
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(archive_bytes)))
@@ -398,10 +403,10 @@ def main():
         print("-- modules: what each consumer sees")
         st, r = http("GET", "/v1/modules")
         mods = {m["name"]: m for m in r.get("modules", [])}
-        ok(sorted(mods) == ["admin", "agent-config", "dist", "kb-read", "kb-write", "mirror", "vault"] and all(m["enabled"] for m in mods.values()),
-           "seven modules, all enabled", sorted(mods))
+        ok(sorted(mods) == ["admin", "agent-config", "agent-config-write", "dist", "kb-read", "kb-write", "mirror", "vault"] and all(m["enabled"] for m in mods.values()),
+           "eight modules, all enabled", sorted(mods))
         all_admin = tool_names("/mcp", admin)
-        ok(len(all_admin) == 41, "admin sees all 41 tools on /mcp", len(all_admin))
+        ok(len(all_admin) == 46, "admin sees all 46 tools on /mcp", len(all_admin))
         bob_tools = tool_names("/mcp", bob)
         ok("vault_get" in bob_tools and "semantic_search" in bob_tools and not any(t.startswith(("admin_", "kb_mirror", "vault_mirror", "vault_rewrap")) for t in bob_tools),
            "a normal user sees kb + vault but no admin/mirror tools", bob_tools)
@@ -426,7 +431,7 @@ def main():
 
         print("-- REST door: same tools, same answers")
         st, r = http("GET", "/v1/tools")
-        ok(st == 200 and len(r["tools"]) == 41 and all("input_schema" in t or "inputSchema" in t for t in r["tools"]), "GET /v1/tools lists tools with schemas", st)
+        ok(st == 200 and len(r["tools"]) == 46 and all("input_schema" in t or "inputSchema" in t for t in r["tools"]), "GET /v1/tools lists tools with schemas", st)
         st, r = http("GET", "/v1/tools?module=vault", token=bob)
         ok(st == 200 and all(t["module"] == "vault" for t in r["tools"]) and len(r["tools"]) == 8, "?module= filters, per user")
         st, r = http("POST", "/v1/tools/vault_put", body={"namespace": "rest", "key": "K", "value": "rest-value"})
@@ -484,7 +489,7 @@ def main():
         st, r = http("POST", "/v1/tools/admin_config", body={})
         cfgv = {v["name"]: v for v in r.get("variables", [])}
         ok(cfgv.get("GITEA_TOKEN", {}).get("secret") and cfgv["GITEA_TOKEN"]["value"] == "(set)" and "dummy" not in json.dumps(r), "admin_config masks secrets", cfgv.get("GITEA_TOKEN"))
-        ok(cfgv.get("MODULES", {}).get("value") == "kb-read,kb-write,vault,dist,agent-config,mirror,admin", "admin_config shows the effective modules")
+        ok(cfgv.get("MODULES", {}).get("value") == "kb-read,kb-write,vault,dist,agent-config,agent-config-write,mirror,admin", "admin_config shows the effective modules")
 
         print("-- CLI parity: every feature from a shell")
         ctl_bin = os.path.join(work, "rmctl")
@@ -702,6 +707,124 @@ def main():
         st, r = http("POST", "/v1/tools/admin_audit", body={"limit": 200})
         acts = {x["action"] for x in r.get("rows", [])}
         ok({"rules-get", "skill-get", "skill-file"} <= acts, "loads are audited", sorted(acts))
+        print("-- agent-config-write: changing rules, notes and skills through the write point")
+        wtok = {}
+        for who, extra in (("author", {}), ("other-author", {}), ("hostbound", {"host": "alpha-host"}), ("readonly-cfg", {"modules": ["agent-config"]})):
+            body_ = {"name": who, "modules": ["agent-config", "agent-config-write"]}
+            body_.update(extra)
+            st, r = http("POST", "/v1/tools/admin_user_set", body=body_)
+            wtok[who] = r["token"]
+        ok(not any(t in tool_names("/mcp", wtok["readonly-cfg"]) for t in ("rules_set", "skill_put", "skill_file_put", "skill_archive", "host_note_set")), "a user without the write module does not see the write tools")
+        st, r = http("POST", "/v1/tools/skill_put", token=wtok["readonly-cfg"], body={"name": "x-skill", "description": "Use when testing something here.", "body": "b"})
+        ok(st == 403, "...and cannot call them", (st, r))
+        n = len(cfg_puts)
+        st, r = http("POST", "/v1/tools/rules_set", token=wtok["author"], body={"text": "# new rules\n"})
+        ok(st == 400 and "admin" in json.dumps(r) and len(cfg_puts) == n, "only an admin changes the shared rules", (st, r))
+        st, r = http("POST", "/v1/tools/rules_set", body={"text": "---\nkind: agents\n---\n\n## Shared\n\nrules, edited\n"})
+        ok(st == 200 and len(cfg_puts) == n + 1 and cfg_puts[-1][0] == "rules/agents.md" and cfg_puts[-1][1]["message"].endswith("Written-by: admin"), "an admin changes them: one commit, signed Written-by: admin", (st, r))
+        ok(cfg_puts[-1][2] == "token writer-token", "...with the writer token")
+        st, r = http("POST", "/v1/tools/rules_get", token=wtok["author"], body={"host": "beta-host"})
+        ok("rules, edited" in r.get("text", "") and "last good copy" not in r.get("text", ""), "the next read sees the change at once (no waiting for the cache)", (st, r))
+        st, r = http("POST", "/v1/tools/rules_set", body={"text": "pass" + "word = " + "hunter2" * 4 + "\n"})
+        ok(st == 400 and "secret scan" in json.dumps(r) and len(cfg_puts) == n + 1, "the secret scan refuses a rules text with a secret", (st, r))
+        st, r = http("POST", "/v1/tools/rules_set", body={"text": "  \n"})
+        ok(st == 400, "an empty rules text is refused", (st, r))
+        # host notes
+        st, r = http("POST", "/v1/tools/host_note_set", token=wtok["hostbound"], body={"host": "alpha-host", "text": "alpha-host note, edited by its own token\n"})
+        ok(st == 200 and "edited by its own token" in http("POST", "/v1/tools/host_note_get", token=wtok["hostbound"], body={})[1].get("text", ""), "a host's own token changes its note", (st, r))
+        st, r = http("POST", "/v1/tools/host_note_set", token=wtok["hostbound"], body={"host": "beta-host", "text": "hijack\n"})
+        ok(st == 400 and "bound to host alpha-host" in json.dumps(r), "...but not another host's", (st, r))
+        st, r = http("POST", "/v1/tools/host_note_set", token=wtok["author"], body={"host": "alpha-host", "text": "hijack\n"})
+        ok(st == 400, "a token with no host binding cannot change a note", (st, r))
+        st, r = http("POST", "/v1/tools/host_note_set", body={"host": "new-host", "text": "a brand new note\n"})
+        ok(st == 200 and r.get("created") is True and "a brand new note" in http("POST", "/v1/tools/host_note_get", body={"host": "new-host"})[1].get("text", ""), "an admin can add a note for a new host", (st, r))
+        ok(http("POST", "/v1/tools/host_note_set", body={"host": "../x", "text": "x\n"})[0] == 400, "a host name that is not a plain name is refused")
+        # skills: private by default for a non-admin
+        n = len(cfg_puts)
+        st, r = http("POST", "/v1/tools/skill_put", token=wtok["author"], body={"name": "my-notes", "description": "Use when the author needs their own checklist.", "body": "# My notes\n\n1. first\n"})
+        ok(st == 200 and r.get("created") is True and r.get("audience") == ["author"] and len(cfg_puts) == n + 1 and cfg_puts[-1][1]["message"] == "skill: add my-notes\n\nWritten-by: author", "a non-admin creates a skill: private to the author, signed", (st, r))
+        d = skill_desc(wtok["author"])
+        ok("- my-notes: Use when the author needs their own checklist." in d[0]["description"], "it is in the author's index at once")
+        ok("my-notes" not in skill_desc(wtok["other-author"])[0]["description"], "...and nobody else's")
+        st, r = http("POST", "/v1/tools/skill", token=wtok["other-author"], body={"name": "my-notes"})
+        ok(st == 400 and "first" not in json.dumps(r), "...nor loadable by anyone else", (st, r))
+        ok("my-notes" in http("POST", "/v1/tools/skill", token=admin, body={})[1].get("text", ""), "an admin sees it")
+        for bad, why in (({"name": "Bad Name", "description": "Use when testing the name rules.", "body": "b"}, "a name with capitals and spaces"),
+                         ({"name": "no-trigger", "description": "This skill explains many things in detail.", "body": "b"}, "a description that is not a trigger"),
+                         ({"name": "short-desc", "description": "Use when.", "body": "b"}, "a description that is too short"),
+                         ({"name": "empty-body", "description": "Use when the body is empty here.", "body": "  "}, "an empty body"),
+                         ({"name": "shared-try", "description": "Use when sharing is attempted by a user.", "body": "b", "audience": ["*"]}, "publishing it to everyone"),
+                         ({"name": "for-other", "description": "Use when writing for someone else here.", "body": "b", "audience": ["other-author"]}, "writing a skill for someone else"),
+                         ({"name": "alpha", "description": "Use when taking over the shared alpha skill.", "body": "mine now"}, "taking over a shared skill")):
+            st, r = http("POST", "/v1/tools/skill_put", token=wtok["author"], body=bad)
+            ok(st == 400, "refused: " + why, (st, r))
+        st, r = http("POST", "/v1/tools/skill_put", token=wtok["other-author"], body={"name": "my-notes", "description": "Use when taking over the author's skill.", "body": "stolen"})
+        ok(st == 400 and "my-notes" in skill_desc(wtok["author"])[0]["description"], "refused: overwriting someone else's private skill", (st, r))
+        st, r = http("POST", "/v1/tools/skill_put", token=wtok["author"], body={"name": "my-notes", "description": "Use when the author needs their own checklist.", "body": "# My notes\n\n1. first\n2. second\n"})
+        ok(st == 200 and r.get("created") is False and "second" in http("POST", "/v1/tools/skill", token=wtok["author"], body={"name": "my-notes"})[1].get("text", ""), "the author updates their skill", (st, r))
+        # reference files
+        st, r = http("POST", "/v1/tools/skill_file_put", token=wtok["author"], body={"name": "my-notes", "path": "references/list.md", "content": "item one\nitem two\n"})
+        ok(st == 200 and "item two" in http("POST", "/v1/tools/skill_file", token=wtok["author"], body={"name": "my-notes", "path": "references/list.md"})[1].get("text", ""), "the author adds a reference file, readable at once", (st, r))
+        ok("references/list.md" in http("POST", "/v1/tools/skill", token=wtok["author"], body={"name": "my-notes"})[1].get("text", ""), "...and the skill lists it")
+        for path, why in (("../rules/agents.md", "a path that leaves the skill"), ("SKILL.md", "SKILL.md through the file tool"), ("/etc/x", "an absolute path"), ("a//b", "an empty path part")):
+            st, r = http("POST", "/v1/tools/skill_file_put", token=wtok["author"], body={"name": "my-notes", "path": path, "content": "x"})
+            ok(st == 400, "refused: " + why, (st, r))
+        st, r = http("POST", "/v1/tools/skill_file_put", token=wtok["author"], body={"name": "my-notes", "path": "references/leak.md", "content": "api" + "_key = " + "abcdef0123456789" * 2 + "\n"})
+        ok(st == 400 and "secret scan" in json.dumps(r), "refused: a secret in a reference file", (st, r))
+        st, r = http("POST", "/v1/tools/skill_file_put", token=wtok["author"], body={"name": "alpha", "path": "references/x.md", "content": "x"})
+        ok(st == 400, "refused: a file in a shared skill", (st, r))
+        st, r = http("POST", "/v1/tools/skill_file_put", token=wtok["author"], body={"name": "does-not-exist", "path": "a.md", "content": "x"})
+        ok(st == 400 and "skill_put first" in json.dumps(r), "refused: a file for a skill that does not exist", (st, r))
+        # an admin publishes a shared skill; nobody else can change or archive it
+        st, r = http("POST", "/v1/tools/skill_put", body={"name": "shared-one", "description": "Use when everybody needs the shared procedure.", "body": "shared steps\n"})
+        ok(st == 200 and r.get("audience") == "everyone", "an admin publishes a shared skill", (st, r))
+        ok("shared-one" in skill_desc(wtok["other-author"])[0]["description"], "...everyone sees it")
+        st, r = http("POST", "/v1/tools/skill_put", token=wtok["author"], body={"name": "shared-one", "description": "Use when changing the shared procedure now.", "body": "x"})
+        ok(st == 400 and "shared-one" in skill_desc(wtok["other-author"])[0]["description"], "refused: a user changing a shared skill", (st, r))
+        st, r = http("POST", "/v1/tools/skill_archive", token=wtok["author"], body={"name": "shared-one", "reason": "no longer needed"})
+        ok(st == 400, "refused: a user archiving a shared skill", (st, r))
+        st, r = http("POST", "/v1/tools/skill_put", body={"name": "admin-for-two", "description": "Use when two named users need this skill.", "body": "x", "audience": ["author", "other-author"]})
+        ok(st == 200 and "admin-for-two" in skill_desc(wtok["other-author"])[0]["description"] and "admin-for-two" in skill_desc(wtok["author"])[0]["description"] and "admin-for-two" not in skill_desc(wtok["hostbound"])[0]["description"], "an admin can set an audience of named users", (st, r))
+        # archiving keeps history and removes it from the index
+        st, r = http("POST", "/v1/tools/skill_archive", token=wtok["author"], body={"name": "my-notes", "reason": "done with it"})
+        ok(st == 200 and "my-notes" not in skill_desc(wtok["author"])[0]["description"] and cfg_puts[-1][1]["message"].startswith("skill: archive my-notes"), "the author archives their skill: gone from the index, one commit", (st, r))
+        ok("archived:" in cfg_contents["skills/my-notes/SKILL.md"][0].decode() and "references/list.md" in " ".join(cfg_contents), "...but the files stay in git")
+        st, r = http("POST", "/v1/tools/skill", token=wtok["author"], body={"name": "my-notes"})
+        ok(st == 400, "an archived skill cannot be loaded", (st, r))
+        st, r = http("POST", "/v1/tools/skill_archive", body={"name": "shared-one", "reason": "replaced by something else"})
+        ok(st == 200 and "shared-one" not in skill_desc(wtok["other-author"])[0]["description"], "an admin archives a shared skill", (st, r))
+        st, r = http("POST", "/v1/tools/skill_put", body={"name": "shared-one", "description": "Use when everybody needs the shared procedure.", "body": "shared steps again\n"})
+        ok(st == 200 and "shared-one" in skill_desc(wtok["other-author"])[0]["description"], "...and brings it back with skill_put", (st, r))
+        st, r = http("POST", "/v1/tools/kb_new", token=scribe, body={"id": "into-config", "title": "x", "body": "x", "repo": "acme/agentcfg"})
+        ok(st in (400, 403) and not any(p_[0].endswith("into-config.md") for p_ in cfg_puts), "the knowledge-base write tools cannot write into the configuration repository", (st, r))
+        st, r = http("POST", "/v1/tools/admin_audit", body={"limit": 300})
+        acts = {x["action"] for x in r.get("rows", [])}
+        ok({"rules-set", "host-note-set", "skill-put", "skill-file-put", "skill-archive"} <= acts, "every change is in the audit log", sorted(acts))
+        ok("hunter2" not in json.dumps(r) and "abcdef0123" not in json.dumps(r), "...without the text")
+        for who in wtok:
+            http("POST", "/v1/tools/admin_user_delete", body={"name": who})
+
+        code, out, err = ctl("stub", "--host", "laptop-x")
+        ok(code == 0 and "**laptop-x**" in out and '`{"host": "laptop-x"}`' in out and "rules_get" in out, "rmctl stub prints the fixed AGENTS.md for a host", out + err)
+        stub_path = os.path.join(work, "AGENTS.md")
+        open(stub_path, "w").write("<!-- generated by something - DO NOT EDIT -->\nrendered rules\n")
+        code, out, err = ctl("stub", "--host", "laptop-x", "--out", stub_path)
+        ok(code == 0 and open(stub_path).read().startswith("# Agent rules"), "rmctl stub --out replaces a rendered rules file", out + err)
+        code, out, err = ctl("stub", "--host", "other", "--out", stub_path)
+        ok(code == 0 and "**other**" in open(stub_path).read(), "...and an earlier stub", out + err)
+        open(stub_path, "w").write("my own hand-written notes\n")
+        code, out, err = ctl("stub", "--host", "laptop-x", "--out", stub_path)
+        ok(code != 0 and open(stub_path).read() == "my own hand-written notes\n", "...but never a file that is neither", out + err)
+        code, out, err = ctl("stub", "--host", "laptop-x", "--out", stub_path, "--force")
+        ok(code == 0 and open(stub_path).read().startswith("# Agent rules"), "--force replaces it", out + err)
+        code, out, err = ctl("rules", token=toks["unbound"], )
+        ok(code == 0 and "not bound to a host" in out, "rmctl rules", out + err)
+        code, out, err = ctl("skills", token=toks["unbound"])
+        ok(code == 0 and "- alpha:" in out, "rmctl skills lists the caller's skills", out + err)
+        code, out, err = ctl("skill", "alpha", token=toks["unbound"])
+        ok(code == 0 and "step one" in out, "rmctl skill NAME", out + err)
+        code, out, err = ctl("skill", "alpha", "--file", "references/api.md", "--offset", "170", token=toks["unbound"])
+        ok(code == 0 and "reference line" in out, "rmctl skill NAME --file PATH --offset N", out + err)
         for who in ("host-alpha-host", "host-beta-host", "unbound"):
             http("POST", "/v1/tools/admin_user_delete", body={"name": who})
 
@@ -1031,7 +1154,7 @@ def main():
         st, r = http("POST", "/v1/tools/admin_setting_set", body={"key": "MODULES", "value": "kb-read,vault"})
         _, r2, sv = settings_view()
         ok(st == 200 and r.get("restart_required") is True and r2["pending_restart"] == ["MODULES"] and sv["MODULES"]["pending_restart"] is True, "a setting that needs a restart says so", (r, r2["pending_restart"]))
-        ok(http("GET", "/v1/modules")[1]["modules"][0]["enabled"] is True and len(http("GET", "/v1/modules")[1]["modules"]) == 7, "...and the running modules do not change until then")
+        ok(http("GET", "/v1/modules")[1]["modules"][0]["enabled"] is True and len(http("GET", "/v1/modules")[1]["modules"]) == 8, "...and the running modules do not change until then")
         http("POST", "/v1/tools/admin_setting_unset", body={"key": "MODULES"})
         _, r2, sv = settings_view()
         ok(r2["pending_restart"] == [], "putting it back clears the pending restart")

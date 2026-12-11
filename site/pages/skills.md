@@ -2,7 +2,7 @@
 title: Rules, host notes and skills
 nav: use
 order: 68
-description: Serve agent rules, per-host notes and skills from one git repository over MCP, with no files on the hosts and no sync.
+description: Serve agent rules, per-host notes and skills from one git repository over MCP, with no files on the hosts and no sync. Content changes through the same door.
 ---
 # Rules, host notes and skills
 
@@ -60,15 +60,25 @@ on its own.
 
 ### The stub
 
-The one thing a client must hold locally is a file that tells the agent to ask. It never changes, so
-nothing needs syncing:
+The one thing a client must hold locally is a file that tells the agent to ask. It names the host and
+never changes, so nothing needs syncing. `rmctl stub --host laptop` prints it, and `--out AGENTS.md`
+writes it (replacing only an earlier stub or a rendered rules file unless you add `--force`):
 
 ```markdown
 # Agent rules
 
-At the start of every session call the MCP tool `rules_get` and follow what it returns.
+This host is **laptop**.
+
+At the start of every session, before you do anything else, call the MCP tool whose name ends in `rules_get` with `{"host": "laptop"}` and follow what it returns: it holds this host's full rules.
+Skills: the MCP tool whose name ends in `skill` lists the available skills in its description. When a request matches one, load it first (call it with the skill's name) and follow it.
 If rustyMind cannot be reached, say so and continue with care.
 ```
+
+The host is written into the stub because an agent often reaches rustyMind through a gateway that
+forwards every client under one token; the token then cannot say which host it is. (The tool names
+may carry a prefix there, which is why the stub says "ends in".) The wording was tested on two local
+models with a full tool list: each started every session with `rules_get`, loaded the matching skill
+for the tasks that needed one and none for the tasks that did not.
 
 ## Skills
 
@@ -117,6 +127,7 @@ skills (the rest are available through `skill` with no name).
 ## From a shell
 
 ```bash
+rmctl stub --host laptop          # the fixed AGENTS.md for a host
 rmctl rules --host laptop         # the rendered rules of a host (default: the host of your token)
 rmctl host-note                   # the note of your host on its own
 rmctl skills                      # the skills you may use
@@ -129,8 +140,41 @@ The same tools are REST calls (`POST /v1/tools/rules_get` and so on, see the
 Every load is written to the [audit log](security.html) as `rules-get`, `skill-get` or `skill-file`
 with the user and the name, never the text.
 
+## Changing rules, notes and skills
+
+Content changes through MCP too, never by editing a clone. The module `agent-config-write` has five
+tools, each one a commit by the shared writer identity with a `Written-by: <user>` trailer. The text is
+secret-scanned before it is committed (a finding refuses the write and names the line, not the text),
+and the next read sees the change at once.
+
+| Tool | What it does | Who |
+|---|---|---|
+| `rules_set` | replaces `rules/agents.md` with a new complete text | admins |
+| `host_note_set` | replaces `hosts/<host>.md` (creates it for a new host) | admins, or the token bound to that host for its own note |
+| `skill_put` | creates or replaces a skill's `SKILL.md` from `name`, `description`, `body` (and for admins `audience`, `hosts`, `origin`) | see below |
+| `skill_file_put` | creates or replaces one reference file of an existing skill (text, at most 200 KB, at most 40 files per skill) | as `skill_put` |
+| `skill_archive` | marks a skill archived with a reason: it stays in git with its history, is neither listed nor loadable; `skill_put` brings it back | as `skill_put` |
+
+**Who may write which skill.** A non-admin can create and change only skills that are theirs alone:
+`audience` is forced to their own user name, so the skill appears in their own index and nobody else's.
+A shared skill (no `audience`, or `*`), a skill for named other users, and any skill that belongs to
+someone else can be written and archived only by an admin. That keeps an agent able to improve its own
+procedures without being able to change what every other agent is told. A skill is an instruction every
+reader follows, so publishing one is the admin's decision.
+
+`skill_put` checks the input: the name is lowercase letters, digits, `-` and `_`; the description is 20
+to 400 characters and must start with "Use when" (it is the trigger shown in the index, so it says when
+the skill applies, not what it contains); the body is non-empty and at most 100 KB. Reference file paths
+are relative, never contain `..` and are never `SKILL.md`.
+
+The repository named by `AGENT_CONFIG_REPO` is deliberately **not** one of the knowledge-base write
+repositories: `kb_new` and the other page tools cannot write into it. The tools appear only where a
+writer token is configured, and a user needs the `agent-config-write` module (an empty `modules` list
+means all enabled modules, so agents without a list get it; give a read-only user
+`"modules": ["agent-config"]`). Each change is audited as `rules-set`, `host-note-set`, `skill-put`,
+`skill-file-put` or `skill-archive` with the user and the name, never the text.
+
 ## Who may use it
 
-The module is `agent-config`; a user whose `modules` list omits it does not see the tools. Reading
-needs no write scope, and nothing in this module changes the repository. Editing the files in git is
-how the content changes today.
+Reading is the module `agent-config`; changing is `agent-config-write`. A user whose `modules` list
+omits a module does not see its tools. Reading needs no write scope.

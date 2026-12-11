@@ -3,6 +3,18 @@
 All notable changes to rustyMind are listed here, newest first. Versions follow Cargo
 (`0.x`: the interface may still change between minor versions).
 
+## 0.11.0
+
+- New module `agent-config-write`: the rules, host notes and skills change through MCP, as commits by the
+  writer identity with a `Written-by` trailer, secret-scanned, visible to the next read at once. Tools:
+  `rules_set` (admins), `host_note_set` (admins or the token bound to that host), `skill_put`,
+  `skill_file_put` and `skill_archive`. A non-admin's skills are private to the author; shared skills and
+  skills of other users are admin-only. Skill descriptions must start with "Use when" (the trigger).
+  Archived skills stay in git and leave the index. The repository is not a knowledge-base write
+  repository, so `kb_new` cannot write into it. `rmctl stub --host H [--out FILE]` prints or writes the fixed
+  `AGENTS.md` that tells an agent to fetch its rules; its wording passed a test with two local models and
+  the full tool list of the gateway.
+
 ## 0.10.0
 
 - New module `agent-config`: the agent rules, per-host notes and skills are served over MCP from one git

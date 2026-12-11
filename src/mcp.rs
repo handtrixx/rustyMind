@@ -1012,6 +1012,7 @@ impl RustyMind {
             + Self::admin_tool_router()
             + Self::dist_tool_router()
             + Self::agentcfg_tool_router()
+            + Self::agentcfg_write_tool_router()
     }
 
     /// May the caller use `tool` on this endpoint right now? The single gate behind
@@ -1041,11 +1042,18 @@ impl RustyMind {
         }
         modules::check_tool_ctx(&self.cfg, self.scope, principal, host, tool, &ctx)?;
         // A module that serves a repository is not advertised where none is configured.
-        if modules::module_of(tool) == Some(Module::AgentConfig)
+        let module = modules::module_of(tool);
+        if matches!(module, Some(Module::AgentConfig | Module::AgentConfigWrite))
             && self.cfg.live_settings().agent_config_repo.is_empty()
         {
             return Err(
                 "the agent-config module is not configured on this server (AGENT_CONFIG_REPO)"
+                    .to_string(),
+            );
+        }
+        if module == Some(Module::AgentConfigWrite) && self.writer.is_none() {
+            return Err(
+                "writing the agent configuration is not enabled on this server (no writer token)"
                     .to_string(),
             );
         }
@@ -1120,6 +1128,11 @@ impl RustyMind {
             "host_note_get" => run!(host_note_get),
             "skill" => run!(skill),
             "skill_file" => run!(skill_file),
+            "rules_set" => run!(rules_set),
+            "host_note_set" => run!(host_note_set),
+            "skill_put" => run!(skill_put),
+            "skill_file_put" => run!(skill_file_put),
+            "skill_archive" => run!(skill_archive),
             "dist_list" => run!(dist_list, none),
             "dist_manifest" => run!(dist_manifest),
             "dist_get" => run!(dist_get),

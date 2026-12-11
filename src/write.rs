@@ -175,6 +175,39 @@ impl Writer {
         Ok(())
     }
 
+    /// The current text of a file of any repository the writer token can see, or None.
+    pub async fn read_text_file(&self, repo: &str, path: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.get_file(repo, path).await?.map(|(c, _)| c))
+    }
+
+    /// Create or replace one text file in the agent-config repository (which is deliberately not
+    /// one of the kb write repositories). Secret-scanned like a kb page; `by` becomes the
+    /// `Written-by` trailer. Returns true when the file was created.
+    pub async fn put_text_file(
+        &self,
+        by: &str,
+        repo: &str,
+        path: &str,
+        content: &str,
+        message: &str,
+    ) -> anyhow::Result<bool> {
+        self.gate(content)?;
+        let current = self.get_file(repo, path).await?;
+        if current.as_ref().is_some_and(|(c, _)| c == content) {
+            return Ok(false);
+        }
+        self.put_file(
+            by,
+            repo,
+            path,
+            content,
+            message,
+            current.as_ref().map(|(_, sha)| sha.as_str()),
+        )
+        .await?;
+        Ok(current.is_none())
+    }
+
     /// `kb new`: create a page. Refuses when it already exists.
     /// (The 8 args mirror the page schema 1:1 - a params struct would add indirection, not value.)
     #[allow(clippy::too_many_arguments)]

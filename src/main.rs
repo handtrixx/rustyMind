@@ -9,6 +9,7 @@
 
 mod admin;
 mod agentcfg;
+mod agentcfg_write;
 mod chunker;
 mod cidr;
 mod cleanup;

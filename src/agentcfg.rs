@@ -80,7 +80,12 @@ pub fn parse_frontmatter(text: &str) -> (BTreeMap<String, String>, String) {
                 .to_string()
         } else {
             let b = v.as_bytes();
-            if b.len() >= 2 && b[0] == b[b.len() - 1] && (b[0] == b'"' || b[0] == b'\'') {
+            if b.len() >= 2 && b[0] == b'"' && b[b.len() - 1] == b'"' {
+                // YAML double-quoted: \" and \\ are the escapes the writer produces
+                v[1..v.len() - 1]
+                    .replace("\\\"", "\"")
+                    .replace("\\\\", "\\")
+            } else if b.len() >= 2 && b[0] == b'\'' && b[b.len() - 1] == b'\'' {
                 v[1..v.len() - 1].to_string()
             } else {
                 v
@@ -136,6 +141,8 @@ pub struct ConfigSnapshot {
     pub skills: BTreeMap<String, Skill>,
     /// Skills that could not be read, with the reason (never served).
     pub problems: Vec<String>,
+    /// Names of archived skills.
+    pub archived: Vec<String>,
 }
 
 fn valid_skill_name(n: &str) -> bool {
@@ -200,6 +207,10 @@ pub fn config_from_files(snap: &Snapshot) -> ConfigSnapshot {
             out.problems.push(format!(
                 "skills/{name}: no description (the index needs one)"
             ));
+            continue;
+        }
+        if meta.get("archived").is_some_and(|a| !a.trim().is_empty()) {
+            out.archived.push(name);
             continue;
         }
         out.skills.insert(
@@ -351,6 +362,10 @@ impl AgentConfigCache {
         g.as_ref()
             .filter(|c| c.repo == repo)
             .map(|c| c.snap.clone())
+    }
+    /// Forget the parsed copy (after a write), so the next read asks the repository.
+    pub fn invalidate(&self) {
+        *self.0.lock().unwrap() = None;
     }
     fn put(&self, repo: &str, snap: Arc<ConfigSnapshot>) {
         *self.0.lock().unwrap() = Some(Cached {

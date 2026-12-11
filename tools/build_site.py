@@ -8,7 +8,7 @@ Standard library only. Hand-written pages are Markdown in site/pages/; the refer
 pages are GENERATED from the code (site/RULES.md, rule C1):
 
   reference-tools.html    <- #[tool(...)] blocks + their parameter structs in src/mcp.rs,
-                             src/admin.rs, src/dist.rs and src/agentcfg.rs, grouped by the module tables in src/modules.rs
+                             src/admin.rs, src/dist.rs, src/agentcfg.rs and src/agentcfg_write.rs, grouped by the module tables in src/modules.rs
   reference-cli.html      <- the //! headers of src/bin/rmvault.rs and src/bin/rmctl.rs
   reference-settings.html <- the KEYS table in src/settings.rs
   reference-config.html   <- .env.example (variables, defaults, the comments above them)
@@ -208,7 +208,7 @@ def doc_comment_of_fields(struct_src):
 
 
 def parse_tools():
-    s = read("src", "mcp.rs") + "\n" + read("src", "admin.rs") + "\n" + read("src", "dist.rs") + "\n" + read("src", "agentcfg.rs")
+    s = read("src", "mcp.rs") + "\n" + read("src", "admin.rs") + "\n" + read("src", "dist.rs") + "\n" + read("src", "agentcfg.rs") + "\n" + read("src", "agentcfg_write.rs")
     structs = {}
     for m in re.finditer(r"pub struct (\w+)\s*\{(.*?)\n\}", s, re.S):
         structs[m.group(1)] = m.group(2)

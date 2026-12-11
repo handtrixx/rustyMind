@@ -23,6 +23,7 @@
 //!   memories [--min-importance M] [--tag T] [--include-archived] [--json]
 //!   read <doc_id> [--section S]
 //!   browse [collection] [--prefix P]
+//!   stub --host H [--out FILE] [--force]   (the fixed AGENTS.md that tells an agent to fetch its rules; replaces only a stub or a rendered rules file)
 //!   rules [--host H] | host-note [--host H]   (the agent rules rendered for a host; the host's note alone)
 //!   skills | skill <name> [--file PATH [--offset N]]   (the skills you may use; one skill; one of its reference files)
 //!   new <id> --title T (--body B | --body-file F | stdin) [--importance I] [--tags T] [--summary S] [--origin O] [--repo R]
@@ -58,7 +59,7 @@ read:   status | tools | search <query> [--collection C] [--limit N]
         [--include-archived] [--json] | memories [--min-importance M] [--tag T]
         [--include-archived] [--json] | read <doc_id> [--section S] | browse
         [collection] [--prefix P]
-rules:  rules [--host H] | host-note [--host H] | skills | skill <name> [--file PATH [--offset N]]
+rules:  stub --host H [--out FILE] [--force] | rules [--host H] | host-note [--host H] | skills | skill <name> [--file PATH [--offset N]]
 write:  new <id> --title T (--body B | --body-file F | stdin) [--importance I]
         [--tags T] [--summary S] [--origin O]
         | update <id> [same body flags] [--append] [--importance I] [--tags T]
@@ -407,6 +408,32 @@ async fn run(
             let doc_id = positional(&mut args).ok_or("usage: rmctl read <doc_id> [--section S]")?;
             let a = json!({"doc_id": doc_id, "section": extract(&mut args, "--section")});
             emit(&call!("kb_read_page", a).await?);
+            Ok(())
+        }
+        "stub" => {
+            let host = extract(&mut args, "--host")
+                .ok_or("usage: rmctl stub --host H [--out FILE] [--force]")?;
+            let out = extract(&mut args, "--out");
+            let force = has_flag(&mut args, "--force");
+            finish(&args)?;
+            let text = stub_text(&host);
+            match out {
+                None => print!("{text}"),
+                Some(path) => {
+                    // Replace only what is ours: an earlier stub or a rendered rules file.
+                    if let Ok(old) = std::fs::read_to_string(&path) {
+                        if !force
+                            && !(old.starts_with(STUB_MARK) || old.starts_with("<!-- generated"))
+                        {
+                            return Err(format!("{path} exists and is not a stub or a rendered rules file; use --force to replace it"));
+                        }
+                    }
+                    let tmp = format!("{path}.tmp");
+                    std::fs::write(&tmp, &text).map_err(|e| format!("write {tmp}: {e}"))?;
+                    std::fs::rename(&tmp, &path).map_err(|e| format!("replace {path}: {e}"))?;
+                    println!("wrote {path} ({} bytes)", text.len());
+                }
+            }
             Ok(())
         }
         "rules" => {
@@ -1319,6 +1346,18 @@ fn vault_pair(args: &mut Vec<String>) -> Result<(String, String), String> {
 }
 
 /// Leftover args after a command consumed its flags = usage error.
+/// First line of every stub, so a later `rmctl stub --out` knows the file is its own.
+const STUB_MARK: &str = "# Agent rules";
+
+/// The only agent-rules file a client needs locally: it never changes (it names the host and
+/// says where the rules are), so nothing has to be kept in step. The wording was checked against
+/// the local models with every tool of the gateway present.
+fn stub_text(host: &str) -> String {
+    format!(
+        "{STUB_MARK}\n\nThis host is **{host}**.\n\nAt the start of every session, before you do anything else, call the MCP tool whose name ends in `rules_get` with `{{\"host\": \"{host}\"}}` and follow what it returns: it holds this host's full rules.\nSkills: the MCP tool whose name ends in `skill` lists the available skills in its description. When a request matches one, load it first (call it with the skill's name) and follow it.\nIf rustyMind cannot be reached, say so and continue with care.\n"
+    )
+}
+
 fn finish(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         Ok(())
@@ -1378,6 +1417,15 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_stub_names_the_host_and_the_tool_and_marks_itself() {
+        let t = stub_text("laptop");
+        assert!(t.starts_with(STUB_MARK));
+        assert!(t.contains("**laptop**") && t.contains(r#"{"host": "laptop"}"#));
+        assert!(t.contains("ends in `rules_get`") && t.contains("ends in `skill`"));
+        assert!(t.len() < 1200, "the stub stays small: {}", t.len());
+    }
+
     use super::*;
 
     fn scratch(name: &str) -> std::path::PathBuf {

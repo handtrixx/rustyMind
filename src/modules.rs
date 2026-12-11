@@ -24,6 +24,7 @@ pub enum Module {
     Vault,
     Dist,
     AgentConfig,
+    AgentConfigWrite,
     Mirror,
     Admin,
 }
@@ -58,6 +59,12 @@ pub const MODULES: &[(Module, &str, &str, bool)] = &[
         Module::AgentConfig,
         "agent-config",
         "Serve the agent rules (rendered per host), host notes and skills from one configuration repository, over MCP only.",
+        false,
+    ),
+    (
+        Module::AgentConfigWrite,
+        "agent-config-write",
+        "Change the agent rules, host notes and skills through the audited write point: shared rules and shared skills by admins, a host's own note by its token, private skills by their author.",
         false,
     ),
     (
@@ -102,6 +109,11 @@ pub const TOOL_MODULES: &[(&str, Module)] = &[
     ("host_note_get", Module::AgentConfig),
     ("skill", Module::AgentConfig),
     ("skill_file", Module::AgentConfig),
+    ("rules_set", Module::AgentConfigWrite),
+    ("host_note_set", Module::AgentConfigWrite),
+    ("skill_put", Module::AgentConfigWrite),
+    ("skill_file_put", Module::AgentConfigWrite),
+    ("skill_archive", Module::AgentConfigWrite),
     ("vault_mirror", Module::Mirror),
     ("kb_mirror", Module::Mirror),
     ("admin_users", Module::Admin),

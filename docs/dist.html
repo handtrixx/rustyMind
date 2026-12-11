@@ -60,6 +60,6 @@ rmctl bundles skills     # the manifest: every file with size, mode and sha256</
 <ul><li><strong>Symbolic links and special files.</strong> They are listed under <code>skipped</code> in the manifest with the reason, and never written to a host.</li><li>**Files above <code>DIST_MAX_FILE_BYTES</code>.** They are skipped, not truncated.</li><li>**Bundles above <code>DIST_MAX_BUNDLE_BYTES</code>.** That is an error; split the bundle.</li><li><strong>Binaries and large files.</strong> Compiled programs, archives, disk images and media belong to tools built for them (a release registry, a file-sync client, backups). <code>dist</code> has no cache of its own and reads the whole repository archive for each bundle, which suits configuration, not artifacts.</li><li><strong>Secrets.</strong> Do not commit them into a bundle. Use the <a href="vault.html">vault</a>; a configuration template can contain <code>{{vault:NS/KEY}}</code> placeholders that <code>rmvault render</code> fills on the host.</li></ul>
 </main>
 </div>
-<footer class="foot"><p>rustyMind 0.10.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+<footer class="foot"><p>rustyMind 0.11.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
 </body>
 </html>

@@ -61,7 +61,7 @@ const fn key(
 /// Every setting that can be edited at run time. Secrets are not here: they stay in the
 /// environment (or a secrets file) and are never shown or stored by this mechanism.
 pub const KEYS: &[KeyDef] = &[
-    key("MODULES", Kind::List, true, "", "Modules this instance serves (kb-read, kb-write, vault, dist, agent-config, mirror, admin). Empty = all."),
+    key("MODULES", Kind::List, true, "", "Modules this instance serves (kb-read, kb-write, vault, dist, agent-config, agent-config-write, mirror, admin). Empty = all."),
     key("UI_ENABLED", Kind::Bool, true, "true", "Serve the web GUI at /ui."),
     key("WRITE_REPOS", Kind::List, false, "", "Repositories the knowledge-base write tools may commit to. A user also needs the repository in their own write_repos."),
     key("VAULT_HOSTS", Kind::List, false, "", "Hosts that may reach the vault and the mirrors. Empty = every allowed host."),
