@@ -78,6 +78,11 @@ in [`site/RULES.md`](site/RULES.md) and [`tools/site_check.py`](tools/site_check
 | `site/`, `docs/` | documentation sources and the generated GitHub Pages site |
 | `compose.yml` | quickstart stack: rustyMind and its own Redis |
 
+## Questions and bugs
+
+Open an [issue on GitHub](https://github.com/handtrixx/rustyMind/issues). For a security problem use a private
+security advisory instead (see the [security model](https://handtrixx.github.io/rustyMind/security.html)).
+
 ## License
 
 MIT. See [`LICENSE`](LICENSE). Changes are listed in [`CHANGELOG.md`](CHANGELOG.md).
