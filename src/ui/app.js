@@ -104,6 +104,7 @@ const PAGES = [
   { id: "dashboard", label: "Dashboard", module: null },
   { id: "kb", label: "Knowledge base", module: "kb-read" },
   { id: "vault", label: "Vault", module: "vault" },
+  { id: "files", label: "Files", module: "dist" },
   { id: "users", label: "Users", module: "admin" },
   { id: "audit", label: "Audit", module: "admin" },
   { id: "settings", label: "Settings", module: "admin" },
@@ -443,6 +444,41 @@ async function vaultView() {
   return view;
 }
 
+// ---------------------------------------------------------------- files (dist)
+
+async function filesView() {
+  const r = await tool("dist_list");
+  const detail = h("div", { "aria-live": "polite" });
+  const out = h("div", {}, h("h1", { text: "Files" }),
+    h("p", { class: "sub", text: "File bundles this server hands out to hosts: skills, rules and configuration templates from git. A host syncs one with rmctl sync." }));
+  if (!r.bundles.length) {
+    out.append(h("p", { class: "muted", text: "No bundles are available to your user." }));
+    return out;
+  }
+  async function show(name) {
+    await run("Manifest", async () => {
+      const m = await tool("dist_manifest", { bundle: name });
+      clear(detail).append(h("h2", { text: name + ", revision " + m.revision }),
+        h("p", { class: "small muted" }, "On a host: ", h("code", { text: "rmctl sync " + name + " --to <directory>" })),
+        h("div", { class: "tablewrap" }, h("table", {},
+          h("thead", {}, h("tr", {}, ["File", "Size", "Mode", "sha256"].map((c) => h("th", { scope: "col" }, c)))),
+          h("tbody", {}, m.files.map((f) => h("tr", {},
+            h("td", {}, h("code", { text: f.path })), h("td", { text: String(f.size) }), h("td", { class: "mono small", text: f.mode }),
+            h("td", { class: "mono small", text: f.sha256.slice(0, 12) })))))),
+        ...m.skipped.map((k) => h("div", { class: "notice warn", text: "Not served: " + k.path + " (" + k.reason + ")" })));
+    });
+  }
+  out.append(h("div", { class: "tablewrap" }, h("table", {},
+    h("thead", {}, h("tr", {}, ["Bundle", "Repository", "Path", "Files", "Bytes", "Revision", ""].map((c) => h("th", { scope: "col" }, c)))),
+    h("tbody", {}, r.bundles.map((b) => h("tr", {},
+      h("td", {}, h("strong", { text: b.name })), h("td", { class: "small", text: b.repo }), h("td", { class: "small", text: b.path || "(whole repository)" }),
+      b.error ? h("td", { colspan: "3" }, h("span", { class: "chip off", text: b.error })) : h("td", { text: String(b.files) }),
+      b.error ? null : h("td", { text: String(b.bytes) }), b.error ? null : h("td", {}, h("code", { text: b.revision })),
+      h("td", { class: "actions" }, b.error ? null : h("button", { on: { click: () => show(b.name) } }, "Show files"))))))),
+    detail);
+  return out;
+}
+
 // ---------------------------------------------------------------- users (admin)
 
 let pendingToken = null; // a freshly issued token stays on screen until the user says it is stored
@@ -465,12 +501,13 @@ async function usersView() {
   };
   out.append(secret, h("div", { class: "row" }, h("button", { class: "primary", on: { click: () => userDialog(null) } }, "New user")),
     h("div", { class: "tablewrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, ["Name", "Admin", "Modules", "Read scope", "Write scope", "Token", ""].map((c) => h("th", { scope: "col" }, c)))),
+      h("thead", {}, h("tr", {}, ["Name", "Admin", "Modules", "Read scope", "Write scope", "Bundles", "Token", ""].map((c) => h("th", { scope: "col" }, c)))),
       h("tbody", {}, r.users.map((u) => h("tr", {},
         h("td", {}, h("strong", { text: u.name })), h("td", {}, u.admin ? h("span", { class: "chip ok" }, "admin") : "-"),
         h("td", {}, u.modules.length ? u.modules.map((m) => h("span", { class: "chip", text: m })) : h("span", { class: "muted small" }, "all")),
         h("td", { class: "small", text: u.collections.length ? u.collections.join(", ") : "all repositories" }),
         h("td", { class: "small", text: u.write_repos.length ? u.write_repos.join(", ") : "none" }),
+        h("td", { class: "small", text: u.bundles.length ? u.bundles.join(", ") : "all" }),
         h("td", {}, h("code", { text: u.token_fp })),
         h("td", { class: "actions" }, h("button", { on: { click: () => userDialog(u) } }, "Edit"), " ",
           h("button", { on: { click: () => rotate(u.name) } }, "Rotate token"), " ",
@@ -495,6 +532,7 @@ async function usersView() {
       admin: h("input", { type: "checkbox", id: "ua", checked: u ? u.admin : false }),
       cols: h("input", { type: "text", id: "uc", value: u ? u.collections.join(", ") : "", placeholder: "empty = all repositories" }),
       writes: h("input", { type: "text", id: "uw", value: u ? u.write_repos.join(", ") : "", placeholder: "empty = none" }),
+      bundles: h("input", { type: "text", id: "ub", value: u ? u.bundles.join(", ") : "", placeholder: "empty = every bundle" }),
     };
     const mods = state.modules.map((m) => ({ m, box: h("input", { type: "checkbox", id: "um-" + m.name, checked: u ? u.modules.includes(m.name) : false }) }));
     const split = (s) => s.split(",").map((x) => x.trim()).filter(Boolean);
@@ -503,11 +541,12 @@ async function usersView() {
       h("div", { class: "field" }, h("label", { class: "check" }, f.admin, "Admin (full read scope, vault grants, admin tools)")),
       h("div", { class: "field" }, h("label", { for: "uc" }, "Read scope (repositories)"), f.cols),
       h("div", { class: "field" }, h("label", { for: "uw" }, "Write scope (repositories)"), f.writes),
+      h("div", { class: "field" }, h("label", { for: "ub" }, "File bundles (dist module)"), f.bundles),
       h("fieldset", {}, h("legend", { text: "Modules" }), h("p", { class: "small muted" }, "Tick the modules this user may use. Nothing ticked means every enabled module."),
         ...mods.map(({ m, box }) => h("div", { class: "field" }, h("label", { class: "check", for: "um-" + m.name }, box, h("span", {}, h("code", { text: m.name }), " " + m.description))))),
       h("div", { class: "row" },
         h("button", { class: "primary", on: { click: async () => {
-          const body = { name: f.name.value.trim(), admin: f.admin.checked, collections: split(f.cols.value), write_repos: split(f.writes.value), modules: mods.filter((x) => x.box.checked).map((x) => x.m.name) };
+          const body = { name: f.name.value.trim(), admin: f.admin.checked, collections: split(f.cols.value), write_repos: split(f.writes.value), bundles: split(f.bundles.value), modules: mods.filter((x) => x.box.checked).map((x) => x.m.name) };
           const x = await run("Save", () => tool("admin_user_set", body));
           if (x) {
             dlg.close();
@@ -618,7 +657,7 @@ async function toolsView() {
     h("div", {}, form, result));
 }
 
-const VIEWS = { dashboard: dashboardView, kb: kbView, vault: vaultView, users: usersView, audit: auditView, settings: settingsView, tools: toolsView };
+const VIEWS = { dashboard: dashboardView, kb: kbView, vault: vaultView, files: filesView, users: usersView, audit: auditView, settings: settingsView, tools: toolsView };
 
 // ---------------------------------------------------------------- start
 

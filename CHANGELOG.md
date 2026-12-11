@@ -3,6 +3,20 @@
 All notable changes to rustyMind are listed here, newest first. Versions follow Cargo
 (`0.x`: the interface may still change between minor versions).
 
+## 0.6.0
+
+- New module `dist`: serves git-backed file bundles (skills, rules, configuration templates) with
+  sha256 and file modes. Bundles are defined with `DIST_BUNDLES` (`name=owner/repo[:path]`), capped
+  by `DIST_MAX_FILE_BYTES` and `DIST_MAX_BUNDLE_BYTES`, and granted per user with `bundles` in the
+  user registry. Tools `dist_list`, `dist_manifest`, `dist_get`. Links, special files and oversize
+  files are listed as skipped, never served.
+- `rmctl sync <bundle> --to DIR [--dry-run] [--delete]` materialises a bundle: validates the manifest
+  first, verifies every sha256, writes atomically, sets the file mode, refuses to write through
+  symbolic links and deletes only files an earlier sync wrote. `rmctl bundles` lists and inspects.
+  `rmctl users set --bundles`.
+- Web GUI: a Files page and a bundles field on the Users page.
+- Documentation: a page for syncing files to hosts; modules, users, security and GUI pages updated.
+
 ## 0.5.0
 
 - Modules: every tool belongs to one of `kb-read`, `kb-write`, `vault`, `mirror` and `admin`.

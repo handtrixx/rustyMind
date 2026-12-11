@@ -17,10 +17,12 @@ It is **modular** and reachable four ways, all running the same code with the sa
 limits:
 
 - **MCP** for agents: one endpoint for everything, or one per module (`/mcp/kb-read`, ...), so an
-  agent gets only the features it needs. Modules: `kb-read`, `kb-write`, `vault`, `mirror`, `admin`.
+  agent gets only the features it needs. Modules: `kb-read`, `kb-write`, `vault`, `dist`, `mirror`, `admin`.
   Switch them off per instance (`MODULES`) or per user.
 - **REST and CLI** for pipelines and servers: `POST /v1/tools/<name>` runs any tool, `rmctl` runs
   any tool or administers users, `rmvault` delivers secrets.
+- **File distribution**: `dist` serves small git-backed bundles (skills, rules, config templates) with
+  hashes and file modes; `rmctl sync` writes them to a host, verified and atomic.
 - **Web GUI** at `/ui`: search and edit pages, manage secrets and versions, users, audit log,
   settings, and a form for every tool.
 

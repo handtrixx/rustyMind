@@ -64,7 +64,7 @@ has to name what it protects:
 ## Content (C)
 
 - **C1 Docs cannot drift from the code.** Reference pages are generated: the MCP tool and
-  module list from `src/mcp.rs`, `src/admin.rs` and `src/modules.rs`, the CLI usage from `src/bin/rmvault.rs` and `src/bin/rmctl.rs`, the
+  module list from `src/mcp.rs`, `src/admin.rs`, `src/dist.rs` and `src/modules.rs`, the CLI usage from `src/bin/rmvault.rs` and `src/bin/rmctl.rs`, the
   configuration table from `.env.example`. `./run site` regenerates `docs/`; the checker
   fails when the committed `docs/` differs from a fresh build.
 - **C2 Everything is documented.** Every MCP tool, every `rmvault` and `rmctl` command and

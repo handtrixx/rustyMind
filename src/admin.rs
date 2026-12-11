@@ -31,6 +31,9 @@ pub struct UserSetParams {
     /// Modules the user may use (kb-read, kb-write, vault, mirror, admin). Empty list = all enabled.
     #[serde(default)]
     pub modules: Option<Vec<String>>,
+    /// File bundles of the dist module the user may sync. Empty list = all configured bundles.
+    #[serde(default)]
+    pub bundles: Option<Vec<String>>,
 }
 
 #[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -95,6 +98,22 @@ impl RustyMind {
         if let Err(e) = admin_only(&principal) {
             return error_json(&e);
         }
+        if let Some(wanted) = &p.bundles {
+            if let Some(bad) = wanted
+                .iter()
+                .find(|b| !self.cfg.dist_bundles.iter().any(|c| &c.name == *b))
+            {
+                return error_json(&format!(
+                    "unknown bundle {bad:?} (configured: {})",
+                    self.cfg
+                        .dist_bundles
+                        .iter()
+                        .map(|c| c.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
         let name = p.name.clone();
         let spec = UserSpec {
             name: p.name,
@@ -102,6 +121,7 @@ impl RustyMind {
             collections: p.collections,
             write_repos: p.write_repos,
             modules: p.modules,
+            bundles: p.bundles,
         };
         match self.registry.set_user(spec).await {
             Ok(Some(token)) => {

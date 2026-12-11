@@ -1691,6 +1691,7 @@ mod tests {
     pub(super) fn principal(name: &str, admin: bool) -> Principal {
         Principal {
             modules: vec![],
+            bundles: vec![],
             name: name.into(),
             admin,
             collections: vec![],

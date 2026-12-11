@@ -986,9 +986,9 @@ impl RustyMind {
 }
 
 impl RustyMind {
-    /// All tools: the core router plus the admin module's own router.
+    /// All tools: the core router plus the admin and dist modules' own routers.
     pub fn build_router() -> ToolRouter<RustyMind> {
-        Self::tool_router() + Self::admin_tool_router()
+        Self::tool_router() + Self::admin_tool_router() + Self::dist_tool_router()
     }
 
     /// May the caller use `tool` on this endpoint right now? The single gate behind
@@ -1056,6 +1056,9 @@ impl RustyMind {
             "vault_rewrap" => run!(vault_rewrap),
             "vault_mirror" => run!(vault_mirror),
             "kb_mirror" => run!(kb_mirror),
+            "dist_list" => run!(dist_list, none),
+            "dist_manifest" => run!(dist_manifest),
+            "dist_get" => run!(dist_get),
             "admin_users" => run!(admin_users, none),
             "admin_user_set" => run!(admin_user_set),
             "admin_user_rotate" => run!(admin_user_rotate),

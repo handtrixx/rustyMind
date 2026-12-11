@@ -28,13 +28,15 @@
 //!   archive <id> --superseded-by X
 //!   scan [--body T | --body-file F | stdin]
 //!   cleanup | grep <pattern> [--collection C] [-i] [--max N] [--include-archived]
-//!   users | users set <name> [--admin|--no-admin] [--collections a,b] [--write-repos a,b] [--modules m,n]
+//!   users | users set <name> [--admin|--no-admin] [--collections a,b] [--write-repos a,b] [--modules m,n] [--bundles b,c]
 //!   users rotate <name> | users delete <name>
 //!   audit [--limit N] [--user U] [--action A] | config
 //!   vault history <ns> <key> | vault restore <ns> <key> <version> | vault rewrap stage|commit|abort <user>
 //!   vault list [ns] | vault get <ns> <key> | vault put <ns> <key> [--no-mirror] (stdin)
 //!   vault delete <ns> <key> | vault grant <ns> <user> | vault revoke <ns> <user>
 //!   mirror vault [--dry-run] | mirror kb [--dry-run] [--repo R]
+//!   bundles [<bundle>]   (the file bundles you may sync; with a name: its manifest)
+//!   sync <bundle> --to DIR [--dry-run] [--delete]   (materialise a bundle: sha256-verified, atomic)
 
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Read};
@@ -61,10 +63,11 @@ vault:  vault list [ns] | vault get <ns> <key> | vault put <ns> <key>
         [--no-mirror] (value on stdin) | vault delete <ns> <key> | vault grant
         <ns> <user> | vault revoke <ns> <user>
 mirror: mirror vault [--dry-run] | mirror kb [--dry-run] [--repo R]
+files:  bundles [<bundle>] | sync <bundle> --to DIR [--dry-run] [--delete]
 more:   me | modules | tools [--module M] | grep <pattern> [-i] [--collection C] [--max N]
         call <tool> [--json OBJ | --arg key=value ...] [--module M]  (any tool)
         users | users set <name> [--admin|--no-admin] [--collections a,b] [--write-repos a,b]
-        [--modules m,n] | users rotate <name> | users delete <name> | audit [--limit N]
+        [--modules m,n] [--bundles b,c] | users rotate <name> | users delete <name> | audit [--limit N]
         [--user U] [--action A] | config | vault history <ns> <key> | vault restore <ns>
         <key> <version> | vault rewrap stage|commit|abort <user>
 
@@ -593,13 +596,14 @@ async fn run(
                             }
                         };
                         println!(
-                            "{:<20} {:<6} fp={}  modules={}  read={}  write={}",
+                            "{:<20} {:<6} fp={}  modules={}  read={}  write={}  bundles={}",
                             u["name"].as_str().unwrap_or(""),
                             if u["admin"] == true { "admin" } else { "-" },
                             u["token_fp"].as_str().unwrap_or(""),
                             list("modules", "all"),
                             list("collections", "all"),
-                            list("write_repos", "none")
+                            list("write_repos", "none"),
+                            list("bundles", "all")
                         );
                     }
                     Ok(())
@@ -618,6 +622,7 @@ async fn run(
                         ("--collections", "collections"),
                         ("--write-repos", "write_repos"),
                         ("--modules", "modules"),
+                        ("--bundles", "bundles"),
                     ] {
                         if let Some(v) = extract(&mut args, flag) {
                             body[key] = json!(v
@@ -784,7 +789,327 @@ async fn run(
                 other => Err(format!("unknown mirror target {other:?} (vault|kb)")),
             }
         }
+        "bundles" => {
+            match positional(&mut args) {
+                Some(b) => emit(&call!("dist_manifest", json!({"bundle": b})).await?),
+                None => emit(&call!("dist_list", json!({})).await?),
+            }
+            finish(&args)?;
+            Ok(())
+        }
+        "sync" => {
+            let bundle = positional(&mut args)
+                .ok_or("usage: rmctl sync <bundle> --to DIR [--dry-run] [--delete]")?;
+            let to = extract(&mut args, "--to").ok_or("sync needs --to DIR")?;
+            let dry = has_flag(&mut args, "--dry-run");
+            let delete = has_flag(&mut args, "--delete");
+            finish(&args)?;
+            let manifest = call!("dist_manifest", json!({"bundle": bundle})).await?;
+            let files = parse_manifest(&manifest)?;
+            let dir = std::path::PathBuf::from(&to);
+            let state = SyncState::load(&dir, &bundle)?;
+            let mut updated = 0usize;
+            let mut unchanged = 0usize;
+            for f in &files {
+                if !dry && local_matches(&dir, f) {
+                    unchanged += 1;
+                    continue;
+                }
+                if dry {
+                    if local_matches(&dir, f) {
+                        unchanged += 1;
+                    } else {
+                        println!("would update {}", f.path);
+                        updated += 1;
+                    }
+                    continue;
+                }
+                let got = call!("dist_get", json!({"bundle": bundle, "path": f.path})).await?;
+                let data = decode_content(&got)?;
+                write_file_atomic(&dir, f, &data)?;
+                println!("updated {}", f.path);
+                updated += 1;
+            }
+            let keep: std::collections::BTreeSet<&str> =
+                files.iter().map(|f| f.path.as_str()).collect();
+            let stale: Vec<String> = state
+                .files
+                .keys()
+                .filter(|p| !keep.contains(p.as_str()))
+                .cloned()
+                .collect();
+            let mut removed = 0usize;
+            for p in &stale {
+                if delete && !dry {
+                    remove_tracked(&dir, p)?;
+                    println!("removed {p}");
+                    removed += 1;
+                } else if delete {
+                    println!("would remove {p}");
+                } else {
+                    println!("stale (kept, use --delete): {p}");
+                }
+            }
+            if !dry {
+                let mut next = SyncState {
+                    revision: manifest["revision"].as_str().unwrap_or("").to_string(),
+                    ..Default::default()
+                };
+                for f in &files {
+                    next.files.insert(f.path.clone(), f.sha256.clone());
+                }
+                if !delete {
+                    for p in &stale {
+                        if let Some(h) = state.files.get(p) {
+                            next.files.insert(p.clone(), h.clone());
+                        }
+                    }
+                }
+                next.save(&dir, &bundle)?;
+            }
+            for sk in manifest["skipped"].as_array().cloned().unwrap_or_default() {
+                eprintln!(
+                    "skipped by the server: {} ({})",
+                    sk["path"].as_str().unwrap_or(""),
+                    sk["reason"].as_str().unwrap_or("")
+                );
+            }
+            println!(
+                "bundle {bundle} revision {}: {updated} {}, {unchanged} unchanged, {removed} removed",
+                manifest["revision"].as_str().unwrap_or("?"),
+                if dry { "to update" } else { "updated" }
+            );
+            Ok(())
+        }
         other => Err(format!("unknown command {other:?} - rmctl help")),
+    }
+}
+
+// --- sync: verified, atomic materialisation of a bundle ------------------------------
+
+#[derive(Debug, Clone)]
+struct ManifestFile {
+    path: String,
+    size: u64,
+    sha256: String,
+    mode: u32,
+}
+
+/// Same rule as the server: relative, `/`-separated, no `.`/`..`/empty component.
+fn safe_rel_path(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.contains('\\')
+        && !p.contains('\0')
+        && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+/// Validate the manifest BEFORE anything is written: a hostile or broken server must not
+/// be able to name a path outside the target directory or an odd mode.
+fn parse_manifest(v: &Value) -> Result<Vec<ManifestFile>, String> {
+    let mut out = Vec::new();
+    for f in v["files"].as_array().ok_or("manifest has no files list")? {
+        let path = f["path"].as_str().unwrap_or("").to_string();
+        if !safe_rel_path(&path) {
+            return Err(format!(
+                "manifest names an unsafe path {path:?}; nothing written"
+            ));
+        }
+        let sha = f["sha256"].as_str().unwrap_or("").to_string();
+        if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "manifest has a bad sha256 for {path}; nothing written"
+            ));
+        }
+        let mode = match f["mode"].as_str() {
+            Some("0755") => 0o755,
+            Some("0644") => 0o644,
+            other => {
+                return Err(format!(
+                    "manifest has an unsupported mode {other:?} for {path}"
+                ))
+            }
+        };
+        out.push(ManifestFile {
+            path,
+            size: f["size"].as_u64().unwrap_or(0),
+            sha256: sha,
+            mode,
+        });
+    }
+    Ok(out)
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(data))
+}
+
+fn decode_content(got: &Value) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    let content = got["content"]
+        .as_str()
+        .ok_or("dist_get returned no content")?;
+    match got["encoding"].as_str() {
+        Some("utf8") => Ok(content.as_bytes().to_vec()),
+        Some("base64") => base64::engine::general_purpose::STANDARD
+            .decode(content)
+            .map_err(|e| format!("bad base64 from the server: {e}")),
+        other => Err(format!("unknown encoding {other:?}")),
+    }
+}
+
+/// Is the local file already exactly what the manifest says (regular file, hash, mode)?
+fn local_matches(dir: &std::path::Path, f: &ManifestFile) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join(&f.path);
+    let Ok(meta) = std::fs::symlink_metadata(&p) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != f.size {
+        return false;
+    }
+    let exec = meta.permissions().mode() & 0o111 != 0;
+    if exec != (f.mode == 0o755) {
+        return false;
+    }
+    std::fs::read(&p)
+        .map(|d| sha256_hex(&d) == f.sha256)
+        .unwrap_or(false)
+}
+
+/// Create the parent directories of `rel` under `dir`, refusing to pass through a symlink
+/// (a symlinked directory could redirect the write outside `dir`).
+fn ensure_parent(dir: &std::path::Path, rel: &str) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let mut cur = dir.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for part in &parts[..parts.len() - 1] {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!(
+                    "{} is a symlink; refusing to write through it",
+                    cur.display()
+                ))
+            }
+            Ok(m) if !m.is_dir() => {
+                return Err(format!("{} exists and is not a directory", cur.display()))
+            }
+            Ok(_) => {}
+            Err(_) => {
+                std::fs::create_dir(&cur).map_err(|e| format!("create {}: {e}", cur.display()))?
+            }
+        }
+    }
+    Ok(cur.join(parts[parts.len() - 1]))
+}
+
+/// Verify, then write via a temporary file in the same directory and rename: a reader never
+/// sees a half-written file, and a hash mismatch writes nothing.
+fn write_file_atomic(dir: &std::path::Path, f: &ManifestFile, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if sha256_hex(data) != f.sha256 {
+        return Err(format!(
+            "{}: content does not match its sha256; nothing written",
+            f.path
+        ));
+    }
+    let target = ensure_parent(dir, &f.path)?;
+    if let Ok(m) = std::fs::symlink_metadata(&target) {
+        if !m.is_file() {
+            return Err(format!(
+                "{} exists and is not a regular file",
+                target.display()
+            ));
+        }
+    }
+    let tmp = target.with_file_name(format!(".rmsync-tmp-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let res = (|| -> std::io::Result<()> {
+        let mut fh = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(f.mode)
+            .open(&tmp)?;
+        fh.write_all(data)?;
+        fh.sync_all()?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(f.mode))?;
+        std::fs::rename(&tmp, &target)
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", target.display()));
+    }
+    Ok(())
+}
+
+/// Remove a file this tool wrote earlier, and prune directories that became empty.
+fn remove_tracked(dir: &std::path::Path, rel: &str) -> Result<(), String> {
+    if !safe_rel_path(rel) {
+        return Err(format!("state file names an unsafe path {rel:?}"));
+    }
+    let p = dir.join(rel);
+    match std::fs::symlink_metadata(&p) {
+        Ok(m) if m.is_file() => {
+            std::fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?
+        }
+        Ok(_) => {
+            return Err(format!(
+                "{} is not a regular file; not removing",
+                p.display()
+            ))
+        }
+        Err(_) => return Ok(()),
+    }
+    let mut cur = p.parent().map(|x| x.to_path_buf());
+    while let Some(d) = cur {
+        if d == dir || !d.starts_with(dir) || std::fs::remove_dir(&d).is_err() {
+            break;
+        }
+        cur = d.parent().map(|x| x.to_path_buf());
+    }
+    Ok(())
+}
+
+/// What a previous sync wrote: only these files may be deleted later, never anything else.
+#[derive(Debug, Default)]
+struct SyncState {
+    revision: String,
+    files: std::collections::BTreeMap<String, String>,
+}
+
+impl SyncState {
+    fn path(dir: &std::path::Path, bundle: &str) -> std::path::PathBuf {
+        dir.join(format!(".rmsync-{bundle}.json"))
+    }
+
+    fn load(dir: &std::path::Path, bundle: &str) -> Result<SyncState, String> {
+        let p = Self::path(dir, bundle);
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            return Ok(SyncState::default());
+        };
+        let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+        let mut st = SyncState {
+            revision: v["revision"].as_str().unwrap_or("").to_string(),
+            ..Default::default()
+        };
+        for (k, h) in v["files"].as_object().cloned().unwrap_or_default() {
+            st.files.insert(k, h.as_str().unwrap_or("").to_string());
+        }
+        Ok(st)
+    }
+
+    fn save(&self, dir: &std::path::Path, bundle: &str) -> Result<(), String> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let p = Self::path(dir, bundle);
+        let tmp = p.with_extension("json.tmp");
+        let body =
+            serde_json::to_string_pretty(&json!({"revision": self.revision, "files": self.files}))
+                .map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &p).map_err(|e| format!("write {}: {e}", p.display()))
     }
 }
 
@@ -857,6 +1182,103 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("rmctl-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn mf(path: &str, data: &[u8], mode: u32) -> ManifestFile {
+        ManifestFile {
+            path: path.into(),
+            size: data.len() as u64,
+            sha256: sha256_hex(data),
+            mode,
+        }
+    }
+
+    #[test]
+    fn manifest_with_a_hostile_path_or_mode_is_refused_before_any_write() {
+        let good = json!({"files": [{"path": "a/b.md", "size": 1, "sha256": "a".repeat(64), "mode": "0644"}]});
+        assert_eq!(parse_manifest(&good).unwrap().len(), 1);
+        for (path, mode) in [
+            ("../x", "0644"),
+            ("/etc/passwd", "0644"),
+            ("a//b", "0644"),
+            ("ok", "4755"),
+        ] {
+            let v = json!({"files": [{"path": path, "size": 1, "sha256": "a".repeat(64), "mode": mode}]});
+            assert!(parse_manifest(&v).is_err(), "{path} {mode}");
+        }
+        let bad_hash =
+            json!({"files": [{"path": "ok", "size": 1, "sha256": "zz", "mode": "0644"}]});
+        assert!(parse_manifest(&bad_hash).is_err());
+    }
+
+    #[test]
+    fn atomic_write_sets_the_mode_and_a_tampered_file_writes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("write");
+        let f = mf("skill/run.sh", b"#!/bin/sh\n", 0o755);
+        write_file_atomic(&d, &f, b"#!/bin/sh\n").unwrap();
+        let meta = std::fs::metadata(d.join("skill/run.sh")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        assert!(local_matches(&d, &f));
+        // wrong content: refused, the good file stays
+        assert!(write_file_atomic(&d, &f, b"evil").is_err());
+        assert_eq!(
+            std::fs::read(d.join("skill/run.sh")).unwrap(),
+            b"#!/bin/sh\n"
+        );
+        // no temp files left behind
+        let leftovers: Vec<_> = std::fs::read_dir(d.join("skill"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".rmsync-tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_symlinked_directory_cannot_redirect_a_write() {
+        let d = scratch("symlink");
+        let outside = scratch("outside");
+        std::os::unix::fs::symlink(&outside, d.join("link")).unwrap();
+        let f = mf("link/pwn.txt", b"x", 0o644);
+        assert!(write_file_atomic(&d, &f, b"x")
+            .unwrap_err()
+            .contains("symlink"));
+        assert!(!outside.join("pwn.txt").exists());
+        // an existing symlink at the file's own path is refused as well
+        std::os::unix::fs::symlink(outside.join("target"), d.join("file.txt")).unwrap();
+        assert!(write_file_atomic(&d, &mf("file.txt", b"x", 0o644), b"x").is_err());
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn only_tracked_files_are_removed_and_empty_directories_pruned() {
+        let d = scratch("remove");
+        write_file_atomic(&d, &mf("a/b/c.txt", b"1", 0o644), b"1").unwrap();
+        std::fs::write(d.join("a/keep.txt"), "mine").unwrap();
+        remove_tracked(&d, "a/b/c.txt").unwrap();
+        assert!(!d.join("a/b").exists(), "empty directory is pruned");
+        assert!(d.join("a/keep.txt").exists(), "untracked file stays");
+        assert!(remove_tracked(&d, "../escape").is_err());
+        let mut st = SyncState {
+            revision: "r1".into(),
+            ..Default::default()
+        };
+        st.files.insert("a/keep.txt".into(), "h".into());
+        st.save(&d, "skills").unwrap();
+        let back = SyncState::load(&d, "skills").unwrap();
+        assert_eq!(back.revision, "r1");
+        assert_eq!(back.files.len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn tool_errors_are_detected_in_the_content() {

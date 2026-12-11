@@ -34,7 +34,7 @@ ALLOWED_DOMAINS = (
     "huggingface.co", "ollama.com", "llama.cpp", "wikipedia.org", "ietf.org", "rfc-editor.org",
     "w3.org", "mozilla.org", "apache.org", "gnu.org", "opensource.org", "schemastore.org",
     "ghcr.io", "debian.org", "ubuntu.com", "alpinelinux.org", "traefik.io", "caddyserver.com",
-    "nginx.org", "keepachangelog.com", "semver.org",
+    "nginx.org", "keepachangelog.com", "semver.org", "host.docker.internal",
 )
 # file-name-like tokens that look like domains (code identifiers, file names)
 NOT_DOMAINS = {
@@ -245,7 +245,7 @@ def check_public_safety(root, files, rep, denylist):
 
 
 def parse_for_c2(root):
-    src = (read_text(root, "src/mcp.rs") or "") + "\n" + (read_text(root, "src/admin.rs") or "")
+    src = "\n".join(read_text(root, f"src/{n}.rs") or "" for n in ("mcp", "admin", "dist"))
     tools = re.findall(r'#\[tool\(\s*description\s*=\s*"(?:[^"\\]|\\.)*"\s*,?\s*\)\]\s*(?:pub(?:\([^)]*\))?\s+)?async fn (\w+)\(', src, re.S)
     cfg = read_text(root, "src/config.rs") or ""
     envs = sorted(e for e in set(re.findall(r'env_(?:str|list|u64|usize|f32|bool)\(\s*"([A-Z][A-Z0-9_]+)"', cfg))

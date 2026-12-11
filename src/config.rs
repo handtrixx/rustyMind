@@ -98,6 +98,11 @@ pub struct Config {
     /// the same hosts as the vault (`VAULT_HOSTS`), and when that is empty too, every
     /// allowed host.
     pub admin_hosts: Vec<String>,
+    /// File bundles the `dist` module serves (`name=owner/repo[:path]`).
+    pub dist_bundles: Vec<crate::dist::Bundle>,
+    /// Largest single file, and largest bundle, the `dist` module serves.
+    pub dist_max_file_bytes: u64,
+    pub dist_max_bundle_bytes: u64,
     /// Serve the web GUI at `/ui`.
     pub ui_enabled: bool,
     /// Hosts that may reach the vault (REST `/v1/vault/*` and the `vault_*` MCP
@@ -196,6 +201,10 @@ impl Config {
             vault_hosts: env_list("VAULT_HOSTS", ""),
             admin_hosts: env_list("ADMIN_HOSTS", ""),
             ui_enabled: env_bool("UI_ENABLED", true),
+            dist_bundles: crate::dist::parse_bundles(&env_list("DIST_BUNDLES", ""))
+                .map_err(|e| anyhow::anyhow!("DIST_BUNDLES: {e}"))?,
+            dist_max_file_bytes: env_u64("DIST_MAX_FILE_BYTES", 2 * 1024 * 1024),
+            dist_max_bundle_bytes: env_u64("DIST_MAX_BUNDLE_BYTES", 20 * 1024 * 1024),
             modules: {
                 let names = env_list("MODULES", "");
                 if names.is_empty() {
@@ -306,7 +315,7 @@ impl Config {
                     &self.admin_hosts
                 }
             }
-            Module::KbRead | Module::KbWrite => &[],
+            Module::KbRead | Module::KbWrite | Module::Dist => &[],
         }
     }
 
@@ -359,6 +368,25 @@ impl Config {
             ),
             plain("ADMIN_HOSTS", list(&self.admin_hosts)),
             plain("UI_ENABLED", self.ui_enabled.to_string()),
+            plain(
+                "DIST_BUNDLES",
+                self.dist_bundles
+                    .iter()
+                    .map(|b| {
+                        if b.path.is_empty() {
+                            format!("{}={}", b.name, b.repo)
+                        } else {
+                            format!("{}={}:{}", b.name, b.repo, b.path)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            plain("DIST_MAX_FILE_BYTES", self.dist_max_file_bytes.to_string()),
+            plain(
+                "DIST_MAX_BUNDLE_BYTES",
+                self.dist_max_bundle_bytes.to_string(),
+            ),
             plain("VAULT_HOSTS", list(&self.vault_hosts)),
             plain("PORT", self.port.to_string()),
             plain("CLEANUP_STALE_DAYS", self.cleanup_stale_days.to_string()),

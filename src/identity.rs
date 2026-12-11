@@ -34,6 +34,9 @@ pub struct UserEntry {
     /// Modules this user may use (see `modules.rs`). Empty = every enabled module.
     #[serde(default)]
     pub modules: Vec<String>,
+    /// `dist` bundles this user may sync (see `dist.rs`). Empty = every configured bundle.
+    #[serde(default)]
+    pub bundles: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +47,8 @@ pub struct Principal {
     pub write_repos: Vec<String>,
     /// Empty = every enabled module.
     pub modules: Vec<Module>,
+    /// Empty = every configured `dist` bundle.
+    pub bundles: Vec<String>,
 }
 
 impl Principal {
@@ -55,6 +60,11 @@ impl Principal {
     /// May this principal write to repo `repo`?
     pub fn can_write(&self, repo: &str) -> bool {
         self.write_repos.iter().any(|r| r == repo)
+    }
+
+    /// May this principal sync bundle `name`? (empty list = all bundles)
+    pub fn may_use_bundle(&self, name: &str) -> bool {
+        self.bundles.is_empty() || self.bundles.iter().any(|b| b == name)
     }
 
     /// May this principal use `module` (user allow-list and the admin requirement)?
@@ -75,6 +85,7 @@ pub struct UserView {
     pub collections: Vec<String>,
     pub write_repos: Vec<String>,
     pub modules: Vec<String>,
+    pub bundles: Vec<String>,
     pub token_fp: String,
 }
 
@@ -91,6 +102,8 @@ pub struct UserSpec {
     pub write_repos: Option<Vec<String>>,
     #[serde(default)]
     pub modules: Option<Vec<String>>,
+    #[serde(default)]
+    pub bundles: Option<Vec<String>>,
 }
 
 pub fn token_fingerprint(token: &str) -> String {
@@ -221,6 +234,7 @@ impl Registry {
                 collections: u.collections,
                 write_repos: u.write_repos,
                 modules: u.modules,
+                bundles: u.bundles,
             })
             .collect()
     }
@@ -287,6 +301,9 @@ impl Registry {
                 if let Some(m) = spec.modules {
                     u.modules = m;
                 }
+                if let Some(b) = spec.bundles {
+                    u.bundles = b;
+                }
             }
             None => {
                 created = true;
@@ -299,6 +316,7 @@ impl Registry {
                     write_repos: spec.write_repos.unwrap_or_default(),
                     admin: spec.admin.unwrap_or(false),
                     modules: spec.modules.unwrap_or_default(),
+                    bundles: spec.bundles.unwrap_or_default(),
                 });
             }
         }
@@ -356,6 +374,7 @@ impl Registry {
                     collections: entry.collections.clone(),
                     write_repos: entry.write_repos.clone(),
                     modules: modules::parse_list(&entry.modules).unwrap_or_default(),
+                    bundles: entry.bundles.clone(),
                 });
             }
         }
@@ -439,6 +458,7 @@ mod tests {
             collections: collections.iter().map(|s| s.to_string()).collect(),
             write_repos: writes.iter().map(|s| s.to_string()).collect(),
             modules: vec![],
+            bundles: vec![],
         }
     }
 

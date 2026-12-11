@@ -11,6 +11,7 @@ mod admin;
 mod chunker;
 mod cleanup;
 mod config;
+mod dist;
 mod embed;
 mod git;
 mod header;

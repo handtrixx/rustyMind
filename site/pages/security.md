@@ -73,6 +73,21 @@ Practical consequences:
 - Audit rows are written for user creation, change, rotation and deletion, with the names
   involved and never a token.
 
+## File distribution
+
+- The `dist` module is read-only and serves paths of git repositories that the operator named in
+  `DIST_BUNDLES`; a user sees only the bundles in their `bundles` list (empty means all).
+- It serves regular files only. Symbolic links and special files are listed as skipped, files above
+  `DIST_MAX_FILE_BYTES` are skipped rather than truncated, and a bundle above `DIST_MAX_BUNDLE_BYTES`
+  is an error, so a host never syncs half of one.
+- Modes are normalised to `0644` or `0755`; setuid and group or world write bits are never served.
+- The client does not trust the server for paths: `rmctl sync` rejects any manifest path that is
+  absolute or contains `..`, refuses to write through a symbolic link, verifies the sha256 of every
+  file before writing it, writes through a temporary file and a rename, and deletes only files it
+  wrote itself in an earlier sync.
+- A bundle is code and instructions that your hosts and agents will act on. Whoever can push to the
+  repository decides what they receive, so protect the branch like a deployment branch.
+
 ## The web GUI
 
 - The files are served without authentication and carry no data; every value comes from a call

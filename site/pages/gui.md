@@ -31,6 +31,7 @@ a section whose module is off on the server is not shown at all.
 | Dashboard | any | see index counters, the last sync, which modules are available to you, and which clients called recently |
 | Knowledge base | `kb-read` | search by meaning or by exact pattern, open a page; with `kb-write` also create, edit and archive pages |
 | Vault | `vault` | list namespaces and entries, show or copy a value, add or change an entry, see the version history and restore one, delete, grant or revoke a user's access to a namespace |
+| Files | `dist` | see the file bundles you may sync, with revision, size and the manifest of each file |
 | Users | `admin` | create a user, change scopes and modules, rotate a token, delete a user |
 | Audit | `admin` | read the audit log, filtered by user or action |
 | Settings | `admin` | read the effective configuration; secrets show only whether they are set |

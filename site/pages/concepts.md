@@ -38,7 +38,7 @@ is authorised. Admins can manage it from the service itself; see [Users and toke
 
 ## Modules
 
-The tools are grouped into five **modules**: `kb-read`, `kb-write`, `vault`, `mirror` and
+The tools are grouped into six **modules**: `kb-read`, `kb-write`, `vault`, `dist`, `mirror` and
 `admin`. A module can be switched off for the whole instance, served on its own endpoint, and
 restricted per user, so an agent gets exactly the features it needs. See [Modules](modules.html).
 

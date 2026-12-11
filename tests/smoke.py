@@ -9,17 +9,22 @@ Needs Docker. Everything it creates (containers, network, temp dir) is removed a
 Exit code 0 = all checks passed.
 """
 import argparse
+import base64
 import hashlib
+import io
 import json
 import os
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAILS = 0
@@ -53,11 +58,51 @@ def main():
             sys.exit("build failed:\n" + r.stderr[-800:])
 
     work = tempfile.mkdtemp(prefix="rm-smoke-")
+    # A stand-in git host for the dist module: serves one repository archive, like Gitea's
+    # /api/v1/repos/<repo>/archive/<ref>.tar.gz (entries prefixed with "<repo>-<ref>/").
+    png = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0x00, 0xFE])
+    fixtures = {
+        "skills/demo/SKILL.md": (b"# demo skill\n", 0o644),
+        "skills/demo/run.sh": (b"#!/bin/sh\necho hi\n", 0o755),
+        "skills/demo/logo.png": (png, 0o644),
+        "skills/demo/huge.bin": (b"x" * 200000, 0o644),
+        "rules/agents.md": (b"rules for everyone\n", 0o644),
+        "other/private.md": (b"not in any bundle\n", 0o644),
+    }
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for path, (data, mode) in fixtures.items():
+            ti = tarfile.TarInfo("cfg-main/" + path)
+            ti.size, ti.mode = len(data), mode
+            tf.addfile(ti, io.BytesIO(data))
+        link = tarfile.TarInfo("cfg-main/skills/demo/link")
+        link.type, link.linkname = tarfile.SYMTYPE, "/etc/passwd"
+        tf.addfile(link)
+    archive_bytes = buf.getvalue()
+
+    class FakeGit(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            if self.path.startswith("/api/v1/repos/acme/cfg/archive/"):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(archive_bytes)))
+                self.end_headers()
+                self.wfile.write(archive_bytes)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, *a):  # silence
+            pass
+
+    fake = ThreadingHTTPServer(("0.0.0.0", 0), FakeGit)
+    threading.Thread(target=fake.serve_forever, daemon=True).start()
+    fake_port = fake.server_address[1]
     name = f"rm-smoke-{os.getpid()}"
     net = name + "-net"
     admin = "admin-" + hashlib.sha256(os.urandom(8)).hexdigest()
     bob = "bob-" + hashlib.sha256(os.urandom(8)).hexdigest()
     reader = "reader-" + hashlib.sha256(os.urandom(8)).hexdigest()
+    syncer = "syncer-" + hashlib.sha256(os.urandom(8)).hexdigest()
     try:
         os.makedirs(os.path.join(work, "data"), mode=0o777)
         os.chmod(os.path.join(work, "data"), 0o777)
@@ -66,11 +111,16 @@ def main():
             {"name": "admin", "token": admin, "admin": True},
             {"name": "bob", "token": bob},
             {"name": "reader", "token": reader, "modules": ["kb-read"]},
+            {"name": "syncer", "token": syncer, "modules": ["dist"], "bundles": ["skills"]},
         ]}, open(users, "w"))
         os.chmod(users, 0o666)
         sh("docker", "network", "create", net)
         sh("docker", "run", "-d", "--name", name + "-redis", "--network", net, "--network-alias", "redis", "redis:8")
         r = sh("docker", "run", "-d", "--name", name, "--network", net, "-p", "127.0.0.1::8000",
+               "--add-host", "host.docker.internal:host-gateway",
+               "-e", f"GITEA_URL=http://host.docker.internal:{fake_port}",
+               "-e", "DIST_BUNDLES=skills=acme/cfg:skills,rules=acme/cfg:rules,whole=acme/cfg",
+               "-e", "DIST_MAX_FILE_BYTES=100000", "-e", "DIST_MAX_BUNDLE_BYTES=1000000",
                "-e", "GITEA_TOKEN=dummy", "-e", "GIT_REPOS=acme/none", "-e", "EMBED_URL=http://127.0.0.1:1/v1/embeddings",
                "-e", "REDIS_URL=redis://redis:6379/0", "-e", "USERS_FILE=/run/users.json",
                "-e", "VAULT_DB=/data/vault.sqlite3", "-e", "ALLOWED_HOSTS=127.0.0.1,localhost",
@@ -194,10 +244,10 @@ def main():
         print("-- modules: what each consumer sees")
         st, r = http("GET", "/v1/modules")
         mods = {m["name"]: m for m in r.get("modules", [])}
-        ok(sorted(mods) == ["admin", "kb-read", "kb-write", "mirror", "vault"] and all(m["enabled"] for m in mods.values()),
-           "five modules, all enabled", sorted(mods))
+        ok(sorted(mods) == ["admin", "dist", "kb-read", "kb-write", "mirror", "vault"] and all(m["enabled"] for m in mods.values()),
+           "six modules, all enabled", sorted(mods))
         all_admin = tool_names("/mcp", admin)
-        ok(len(all_admin) == 28, "admin sees all 28 tools on /mcp", len(all_admin))
+        ok(len(all_admin) == 31, "admin sees all 31 tools on /mcp", len(all_admin))
         bob_tools = tool_names("/mcp", bob)
         ok("vault_get" in bob_tools and "semantic_search" in bob_tools and not any(t.startswith(("admin_", "kb_mirror", "vault_mirror", "vault_rewrap")) for t in bob_tools),
            "a normal user sees kb + vault but no admin/mirror tools", bob_tools)
@@ -222,7 +272,7 @@ def main():
 
         print("-- REST door: same tools, same answers")
         st, r = http("GET", "/v1/tools")
-        ok(st == 200 and len(r["tools"]) == 28 and all("input_schema" in t or "inputSchema" in t for t in r["tools"]), "GET /v1/tools lists tools with schemas", st)
+        ok(st == 200 and len(r["tools"]) == 31 and all("input_schema" in t or "inputSchema" in t for t in r["tools"]), "GET /v1/tools lists tools with schemas", st)
         st, r = http("GET", "/v1/tools?module=vault", token=bob)
         ok(st == 200 and all(t["module"] == "vault" for t in r["tools"]) and len(r["tools"]) == 8, "?module= filters, per user")
         st, r = http("POST", "/v1/tools/vault_put", body={"namespace": "rest", "key": "K", "value": "rest-value"})
@@ -241,7 +291,7 @@ def main():
 
         print("-- admin module: users and tokens without editing files")
         st, r = http("POST", "/v1/tools/admin_users", body={})
-        ok(st == 200 and r["writable"] is True and {u["name"] for u in r["users"]} == {"admin", "bob", "reader"}, "admin_users lists users, registry writable", (st, r))
+        ok(st == 200 and r["writable"] is True and {u["name"] for u in r["users"]} == {"admin", "bob", "reader", "syncer"}, "admin_users lists users, registry writable", (st, r))
         ok("token" not in json.dumps(r["users"]) or all("token_fp" in u for u in r["users"]), "listing has fingerprints, no tokens")
         st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "ci-bot", "modules": ["vault"], "collections": ["acme/kb-main"]})
         ci = r.get("token", "")
@@ -280,7 +330,7 @@ def main():
         st, r = http("POST", "/v1/tools/admin_config", body={})
         cfgv = {v["name"]: v for v in r.get("variables", [])}
         ok(cfgv.get("GITEA_TOKEN", {}).get("secret") and cfgv["GITEA_TOKEN"]["value"] == "(set)" and "dummy" not in json.dumps(r), "admin_config masks secrets", cfgv.get("GITEA_TOKEN"))
-        ok(cfgv.get("MODULES", {}).get("value") == "kb-read,kb-write,vault,mirror,admin", "admin_config shows the effective modules")
+        ok(cfgv.get("MODULES", {}).get("value") == "kb-read,kb-write,vault,dist,mirror,admin", "admin_config shows the effective modules")
 
         print("-- CLI parity: every feature from a shell")
         ctl_bin = os.path.join(work, "rmctl")
@@ -294,7 +344,7 @@ def main():
         code, out, _ = ctl("me")
         ok(code == 0 and json.loads(out)["name"] == "admin" and json.loads(out)["admin"] is True, "rmctl me")
         code, out, _ = ctl("modules")
-        ok(code == 0 and all(m in out for m in ("kb-read", "kb-write", "vault", "mirror", "admin")), "rmctl modules lists the five modules", out)
+        ok(code == 0 and all(m in out for m in ("kb-read", "kb-write", "vault", "dist", "mirror", "admin")), "rmctl modules lists the six modules", out)
         code, out, _ = ctl("tools", "--module", "vault")
         ok(code == 0 and sorted(out.split()) == sorted(["vault_put", "vault_get", "vault_list", "vault_delete", "vault_history", "vault_restore", "vault_grant", "vault_revoke"]), "rmctl tools --module vault")
         code, out, _ = ctl("call", "vault_put", "--arg", "namespace=cli", "--arg", "key=K", "--arg", "value=cli-value")
@@ -330,6 +380,60 @@ def main():
         ok(code == 0 and json.loads(out)["deleted"] is True, "rmctl users delete")
         code, out, err = ctl("users", "delete", "admin")
         ok(code != 0 and "refusing to remove the user you are authenticated as" in err, "rmctl exits non-zero when a tool reports an error (cannot delete yourself)", (code, out, err))
+
+        print("-- dist: file bundles (skills, rules, config templates) from git")
+        st, r = http("POST", "/v1/tools/dist_list", body={})
+        by = {b["name"]: b for b in r.get("bundles", [])}
+        ok(st == 200 and sorted(by) == ["rules", "skills", "whole"], "dist_list shows the configured bundles", r)
+        ok(by["skills"]["files"] == 3 and by["skills"]["skipped"] == 2, "skills: 3 files served, the link and the oversize file are skipped", by["skills"])
+        st, m = http("POST", "/v1/tools/dist_manifest", body={"bundle": "skills"})
+        files = {f["path"]: f for f in m.get("files", [])}
+        ok(sorted(files) == ["demo/SKILL.md", "demo/logo.png", "demo/run.sh"], "manifest paths are relative to the bundle", sorted(files))
+        ok(files["demo/run.sh"]["mode"] == "0755" and files["demo/SKILL.md"]["mode"] == "0644", "the executable bit survives, nothing else does")
+        ok(files["demo/logo.png"]["sha256"] == hashlib.sha256(png).hexdigest(), "manifest sha256 is of the raw bytes")
+        reasons = {k["path"]: k["reason"] for k in m.get("skipped", [])}
+        ok("link" in reasons.get("demo/link", "") and "DIST_MAX_FILE_BYTES" in reasons.get("demo/huge.bin", ""), "skipped files are listed with the reason", reasons)
+        st, g = http("POST", "/v1/tools/dist_get", body={"bundle": "skills", "path": "demo/logo.png"})
+        ok(st == 200 and g["encoding"] == "base64" and base64.b64decode(g["content"]) == png, "a binary file comes back as base64, byte-identical")
+        st, g = http("POST", "/v1/tools/dist_get", body={"bundle": "skills", "path": "demo/SKILL.md"})
+        ok(g["encoding"] == "utf8" and g["content"] == "# demo skill\n", "a text file comes back as utf8")
+        ok(http("POST", "/v1/tools/dist_get", body={"bundle": "skills", "path": "demo/huge.bin"})[0] == 400, "a skipped file cannot be fetched")
+        ok(http("POST", "/v1/tools/dist_get", body={"bundle": "skills", "path": "../other/private.md"})[0] == 400, "a path outside the bundle is not a file of it")
+        ok(http("POST", "/v1/tools/dist_manifest", body={"bundle": "nope"})[0] == 400, "an unknown bundle is refused")
+        st, wm = http("POST", "/v1/tools/dist_manifest", body={"bundle": "whole"})
+        ok("other/private.md" in {f["path"] for f in wm.get("files", [])}, "a bundle without a path is the whole repository")
+        # per-user bundles
+        ok(http("POST", "/v1/tools/dist_manifest", token=syncer, body={"bundle": "skills"})[0] == 200, "a user granted 'skills' can read it")
+        st, r = http("POST", "/v1/tools/dist_manifest", token=syncer, body={"bundle": "rules"})
+        ok(st == 403 and "no access to bundle" in json.dumps(r), "...and gets a 403 for a bundle that was not granted", (st, r))
+        st, r = http("POST", "/v1/tools/dist_list", token=syncer, body={})
+        ok([b["name"] for b in r.get("bundles", [])] == ["skills"], "dist_list only shows granted bundles", r)
+        ok(http("POST", "/v1/tools/vault_list", token=syncer, body={})[0] == 403, "a dist-only user cannot use the vault")
+        # rmctl sync
+        target = os.path.join(work, "synced")
+        code, out, err = ctl("sync", "skills", "--to", target, "--dry-run")
+        ok(code == 0 and "would update demo/run.sh" in out and not os.path.exists(os.path.join(target, "demo", "run.sh")), "rmctl sync --dry-run writes nothing", out + err)
+        code, out, err = ctl("sync", "skills", "--to", target)
+        ok(code == 0 and "3 updated" in out, "rmctl sync materialises the bundle", out + err)
+        got = lambda n: open(os.path.join(target, n), "rb").read()
+        ok(got("demo/logo.png") == png and got("demo/SKILL.md") == b"# demo skill\n", "synced files are byte-identical")
+        ok(os.stat(os.path.join(target, "demo", "run.sh")).st_mode & 0o111 != 0 and os.stat(os.path.join(target, "demo", "SKILL.md")).st_mode & 0o111 == 0, "synced file modes match the manifest")
+        ok(not os.path.exists(os.path.join(target, "demo", "link")) and not os.path.exists(os.path.join(target, "demo", "huge.bin")), "skipped files are not written")
+        code, out, _ = ctl("sync", "skills", "--to", target)
+        ok(code == 0 and "0 updated, 3 unchanged" in out, "a second sync changes nothing")
+        open(os.path.join(target, "demo", "SKILL.md"), "w").write("locally edited\n")
+        code, out, _ = ctl("sync", "skills", "--to", target)
+        ok(code == 0 and "1 updated" in out and got("demo/SKILL.md") == b"# demo skill\n", "a locally changed file is restored from the bundle")
+        code, out, err = ctl("sync", "rules", "--to", os.path.join(work, "no"), token=syncer)
+        ok(code != 0 and not os.path.exists(os.path.join(work, "no", "agents.md")), "rmctl sync of a bundle you were not granted fails and writes nothing", out + err)
+        code, out, _ = ctl("bundles")
+        ok(code == 0 and "skills" in out and "rules" in out, "rmctl bundles lists them")
+        # admin can grant bundles; unknown names are refused
+        st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "syncer", "bundles": ["skills", "rules"]})
+        ok(st == 200 and http("POST", "/v1/tools/dist_manifest", token=syncer, body={"bundle": "rules"})[0] == 200, "an admin can change a user's bundles")
+        st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "syncer", "bundles": ["typo"]})
+        ok(st == 400 and "unknown bundle" in json.dumps(r), "a bundle name that is not configured is refused", r)
+        http("POST", "/v1/tools/admin_user_set", body={"name": "syncer", "bundles": ["skills"]})
 
         print("-- rmvault import / export (migrating .env files)")
         envf = os.path.join(work, "legacy.env")

@@ -58,7 +58,7 @@ impl Git {
 
     /// Fetch (and briefly cache) a repo tree tarball. Returns None for an empty repo
     /// (no commits yet) - that is not a fetch failure.
-    async fn tarball(&self, repo: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    pub(crate) async fn tarball(&self, repo: &str) -> anyhow::Result<Option<Vec<u8>>> {
         {
             let cache = self.cache.lock().unwrap();
             if let Some((at, bytes)) = cache.get(repo) {

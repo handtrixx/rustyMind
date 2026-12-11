@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sync files to hosts - rustyMind</title>
+<meta name="description" content="Serve skills, rules and configuration templates from git to your hosts with the dist module and rmctl sync.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body class="doc">
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <a class="brand" href="index.html" aria-label="rustyMind home"><img src="assets/logo.svg" alt="" width="28" height="28"><span>rustyMind</span></a>
+  <nav class="top-nav" aria-label="Primary"><a href="quickstart.html">Quickstart</a><a href="security.html">Security</a><a href="reference-tools.html">Reference</a><a href="https://github.com/handtrixx/rustyMind">GitHub</a></nav>
+</header>
+<div class="layout">
+<nav class="side" aria-label="Documentation">
+<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="clients.html">Connect a client</a></li><li><a href="modules.html">Modules</a></li><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="vault.html">Vault</a></li><li><a href="ci.html">Use it from CI and scripts</a></li><li><a href="dist.html" aria-current="page">Sync files to hosts</a></li><li><a href="gui.html">Web GUI</a></li><li><a href="users.html">Users and tokens</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html">Security model</a></li><li><a href="operations.html">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools and modules</a></li><li><a href="reference-cli.html">CLI</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
+</nav>
+<main id="main">
+<h1 id="sync-files-to-hosts">Sync files to hosts</h1>
+<p>Agents and servers need more than knowledge and secrets: they need <strong>files</strong> in place. An agent's skills are directories with a script and an image, a rules file has to exist as a file for the editor to read it, a configuration template belongs in a known folder. The <code>dist</code> module serves such files from git and <code>rmctl sync</code> puts them on a host.</p>
+<p>Git stays the store and the source of truth. rustyMind reads the repository's archive and serves it; it keeps no copy of its own. A change you push is visible to hosts within about a minute.</p>
+<p>This module is for <strong>small, text-like bundles</strong> and the occasional image. Large files and binaries are not its job; use a tool made for that, and see <a href="#what-is-not-served">what is not served</a>.</p>
+<h2 id="define-a-bundle"><a class="anchor" href="#define-a-bundle" aria-label="Link to this section">#</a>Define a bundle</h2>
+<p>A bundle is a path in a repository. Set <code>DIST_BUNDLES</code> to a comma-separated list of <code>name=owner/repo:path</code>; leave out <code>:path</code> to serve the whole repository.</p>
+<pre class="lang-bash"><code>DIST_BUNDLES=skills=acme/agent-config:skills,rules=acme/agent-config:agents.md,hosts=acme/agent-config:hosts</code></pre>
+<p>The path can be a directory or a single file. The name is 1-64 characters of <code>a-z</code>, <code>0-9</code>, <code>.</code>, <code>_</code> and <code>-</code>. A malformed list stops the service at start with a message, so a typo cannot silently drop a bundle. The token in <code>GITEA_TOKEN</code> must be able to read each repository.</p>
+<p>Two limits apply, both in bytes: <code>DIST_MAX_FILE_BYTES</code> (default 2 MiB) for one file and <code>DIST_MAX_BUNDLE_BYTES</code> (default 20 MiB) for a whole bundle.</p>
+<h2 id="grant-a-bundle"><a class="anchor" href="#grant-a-bundle" aria-label="Link to this section">#</a>Grant a bundle</h2>
+<p>The <code>dist</code> module is on for everyone by default, like the other modules. To narrow it, list the bundles in the user's registry entry; an empty or missing list means every configured bundle.</p>
+<pre class="lang-bash"><code>rmctl users set host-a --modules dist --bundles skills,rules</code></pre>
+<p>A host that only keeps skills in step needs nothing else: no knowledge-base scope, no vault.</p>
+<h2 id="sync-a-bundle"><a class="anchor" href="#sync-a-bundle" aria-label="Link to this section">#</a>Sync a bundle</h2>
+<pre class="lang-bash"><code>export RUSTYMIND_URL=https://kb.example.com
+export RUSTYMIND_TOKEN=&lt;token&gt;
+
+rmctl sync skills --to /srv/agents/skills --dry-run   # show what would change
+rmctl sync skills --to /srv/agents/skills             # write it
+rmctl sync skills --to /srv/agents/skills --delete    # also remove files deleted in git</code></pre>
+<p>What <code>rmctl sync</code> does, in order:</p>
+<ol><li>Fetches the manifest and checks it. A path that is absolute, empty or contains <code>..</code>, a mode other than <code>0644</code> or <code>0755</code>, or a malformed hash stops the run before anything is written.</li><li>Compares each file with the local copy by content and mode, and fetches only what differs.</li><li>Verifies the sha256 of every file against the manifest, writes it through a temporary file in the same directory and renames it into place. A reader never sees a half-written file, and a file that fails verification is not written.</li><li>Sets the file mode from the manifest: <code>0755</code> for files that are executable in git, <code>0644</code> for the rest.</li><li>Records what it wrote in <code>.rmsync-&lt;bundle&gt;.json</code> in the target directory. Only files listed there are ever deleted, and only with <code>--delete</code>. Files you added yourself are left alone.</li></ol>
+<p>It refuses to write through a symbolic link or into a path that exists as something other than a regular file, and it exits non-zero on any failure, so <code>set -e</code> and your scheduler notice.</p>
+<p>A local edit to a synced file is overwritten at the next sync. Edit the file in git instead.</p>
+<h3 id="keep-a-host-in-step"><a class="anchor" href="#keep-a-host-in-step" aria-label="Link to this section">#</a>Keep a host in step</h3>
+<p>Run the sync from your scheduler. A systemd timer, a cron line or a macOS LaunchAgent that calls the command above every few minutes is enough. If rustyMind cannot be reached the command fails and the files already on disk stay as they are, so a host keeps working with its last good copy.</p>
+<h2 id="look-without-syncing"><a class="anchor" href="#look-without-syncing" aria-label="Link to this section">#</a>Look without syncing</h2>
+<pre class="lang-bash"><code>rmctl bundles            # the bundles you may sync, with file count, size and revision
+rmctl bundles skills     # the manifest: every file with size, mode and sha256</code></pre>
+<p>The <strong>revision</strong> is a short hash of the manifest. Two hosts with the same revision hold the same files. The <a href="gui.html">web GUI</a> shows the same on its Files page.</p>
+<h2 id="the-tools"><a class="anchor" href="#the-tools" aria-label="Link to this section">#</a>The tools</h2>
+<p>The module has three tools, listed in the <a href="reference-tools.html">tool reference</a>: <code>dist_list</code>, <code>dist_manifest</code> and <code>dist_get</code>. Over REST:</p>
+<pre class="lang-bash"><code>curl -s -X POST https://kb.example.com/v1/tools/dist_manifest \
+  -H "Authorization: Bearer &lt;token&gt;" -H "Content-Type: application/json" \
+  -d '{"bundle": "skills"}'</code></pre>
+<p><code>dist_get</code> returns one file as <code>utf8</code> text or as <code>base64</code> for anything else, with the sha256 of the raw bytes so that a client can verify it before it writes.</p>
+<h2 id="what-is-not-served"><a class="anchor" href="#what-is-not-served" aria-label="Link to this section">#</a>What is not served</h2>
+<ul><li><strong>Symbolic links and special files.</strong> They are listed under <code>skipped</code> in the manifest with the reason, and never written to a host.</li><li>**Files above <code>DIST_MAX_FILE_BYTES</code>.** They are skipped, not truncated.</li><li>**Bundles above <code>DIST_MAX_BUNDLE_BYTES</code>.** That is an error; split the bundle.</li><li><strong>Binaries and large files.</strong> Compiled programs, archives, disk images and media belong to tools built for them (a release registry, a file-sync client, backups). <code>dist</code> has no cache of its own and reads the whole repository archive for each bundle, which suits configuration, not artifacts.</li><li><strong>Secrets.</strong> Do not commit them into a bundle. Use the <a href="vault.html">vault</a>; a configuration template can contain <code>{{vault:NS/KEY}}</code> placeholders that <code>rmvault render</code> fills on the host.</li></ul>
+</main>
+</div>
+<footer class="foot"><p>rustyMind 0.6.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+</body>
+</html>

@@ -18,6 +18,7 @@ pub enum Module {
     KbRead,
     KbWrite,
     Vault,
+    Dist,
     Mirror,
     Admin,
 }
@@ -40,6 +41,12 @@ pub const MODULES: &[(Module, &str, &str, bool)] = &[
         Module::Vault,
         "vault",
         "Store, read, version, restore and share secrets in encrypted namespaces.",
+        false,
+    ),
+    (
+        Module::Dist,
+        "dist",
+        "Serve git-backed file bundles (skills, rules, configuration templates) with hashes and file modes to the hosts that sync them.",
         false,
     ),
     (
@@ -77,6 +84,9 @@ pub const TOOL_MODULES: &[(&str, Module)] = &[
     ("vault_restore", Module::Vault),
     ("vault_grant", Module::Vault),
     ("vault_revoke", Module::Vault),
+    ("dist_list", Module::Dist),
+    ("dist_manifest", Module::Dist),
+    ("dist_get", Module::Dist),
     ("vault_mirror", Module::Mirror),
     ("kb_mirror", Module::Mirror),
     ("admin_users", Module::Admin),
@@ -202,6 +212,7 @@ mod tests {
             collections: vec![],
             write_repos: vec![],
             modules: mods.to_vec(),
+            bundles: vec![],
         }
     }
 

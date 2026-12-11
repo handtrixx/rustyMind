@@ -139,6 +139,12 @@ Build the client binaries with `tools/ops/build-clients.sh` and host them where 
 can fetch them; the script writes static Linux and macOS builds with a `SHA256SUMS` file to
 `dist/`. Verify the checksum in the job.
 
+## Files for a host
+
+`rmctl sync <bundle> --to <directory>` writes a [file bundle](dist.html) (skills, rules, configuration
+templates) to a host and verifies every file. It is the call for a cron job, a systemd timer or a
+deployment step, and it exits non-zero when anything fails.
+
 ## Keep secrets out of logs
 
 - Values go to the vault on standard input (`rmvault put`, `rmctl vault put`), never on the

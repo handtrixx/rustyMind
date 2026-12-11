@@ -29,6 +29,7 @@ JSON file named by `USERS_FILE`.
 | `collections` | the knowledge-base repositories the user may read; empty means all |
 | `write_repos` | the repositories the user may write through the write tools; empty means none |
 | `modules` | the modules the user may use; empty means all that are enabled |
+| `bundles` | the [file bundles](dist.html) the user may sync; empty means all configured bundles |
 
 The file is a secret: it holds every token, and the vault keys are derived from them (see
 [Security model](security.html)). Keep it mode 600, back it up to encrypted storage only,
@@ -60,8 +61,8 @@ rmctl users delete research-agent
 ```
 
 `users set` creates the user when the name is new, and changes only the options you give when it
-exists. Option flags: `--admin` or `--no-admin`, `--collections`, `--write-repos`, `--modules`
-(comma-separated lists). A new user's token is printed **once**, on standard output only, so you
+exists. Option flags: `--admin` or `--no-admin`, `--collections`, `--write-repos`, `--modules`,
+`--bundles` (comma-separated lists). A new user's token is printed **once**, on standard output only, so you
 can capture it with `$(...)` and store it as a vault entry or a CI variable.
 
 `users` shows a short **fingerprint** of each token, never the token. Use it to see which of two
