@@ -1001,6 +1001,8 @@ def main():
         ok(st == 200 and any(s["name"] == "ADMIN_HOSTS" and s["session_only"] for s in r.get("settings", [])), "the operator reads the settings (and sees which are session-only)", st)
         st, r = http_h("POST", "/v1/tools/admin_users", token=ops, body={})
         ok(st == 200 and any(u["name"] == "ops-bot" and u["operator"] for u in r.get("users", [])), "...and the users")
+        st, tl = http_h("GET", "/v1/tools", token=ops)
+        ok(st == 200 and {"admin_setting_set", "admin_elevate", "admin_users"} <= {t["name"] for t in tl.get("tools", [])}, "the operator's tool list shows the changing tools too, so a client learns them once")
         st, r = http_h("POST", "/v1/tools/admin_setting_set", token=ops, body={"key": "WRITE_REPOS", "value": "acme/kbw3"})
         ok(st == 403 and "elevation" in json.dumps(r), "without an elevation it cannot change anything", (st, r))
         st, r = http_h("POST", "/v1/tools/admin_elevate", token=ops, body={"user": "ops-bot", "minutes": 30})

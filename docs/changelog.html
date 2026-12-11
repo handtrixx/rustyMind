@@ -22,6 +22,8 @@
 <main id="main">
 <h1 id="changelog">Changelog</h1>
 <p>All notable changes to rustyMind are listed here, newest first. Versions follow Cargo (<code>0.x</code>: the interface may still change between minor versions).</p>
+<h2 id="0-8-1"><a class="anchor" href="#0-8-1" aria-label="Link to this section">#</a>0.8.1</h2>
+<ul><li>The tool list of an operator (or of an admin token while <code>ADMIN_REQUIRE_SESSION</code> is on) now includes the changing admin tools; calling one without a session or an elevation answers with the reason. Before, a client that listed tools once never learned the tools that an elevation later allows.</li></ul>
 <h2 id="0-8-0"><a class="anchor" href="#0-8-0" aria-label="Link to this section">#</a>0.8.0</h2>
 <ul><li>Administering without an admin token: a user can be an <strong>operator</strong> (<code>"operator": true</code>, <code>rmctl users set --operator</code>, the Operator box in the GUI). With <code>ADMIN_REQUIRE_SESSION</code> on, tokens may now read the admin module (<code>admin_users</code>, <code>admin_audit</code>, <code>admin_config</code>, <code>admin_settings</code>), and changing things needs a signed-in session or a time-boxed <strong>elevation</strong> that an admin grants in the GUI (<code>admin_elevate</code>, 1 to 720 minutes, with a note; <code>admin_elevate_end</code>, <code>admin_elevations</code>, <code>rmctl elevate list|end</code>). An elevation grants operations, not authority: it cannot change admin or operator flags, OIDC identities, the settings that decide who gets in (now marked <strong>session only</strong>), rotate or delete users, re-wrap vault keys or grant elevations. Grants and every change made under them are audited. New page "Administering rustyMind".</li></ul>
 <h2 id="0-7-0"><a class="anchor" href="#0-7-0" aria-label="Link to this section">#</a>0.7.0</h2>
@@ -40,6 +42,6 @@
 <ul><li>Semantic search over a git knowledge base: Markdown pages from Gitea, heading-based chunks, embeddings, Redis vector and keyword search combined by rank fusion.</li><li>Single write point for pages (<code>kb_new</code>, <code>kb_update</code>, <code>kb_archive</code>) with a secret scan, and a deterministic staleness report.</li></ul>
 </main>
 </div>
-<footer class="foot"><p>rustyMind 0.8.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+<footer class="foot"><p>rustyMind 0.8.1. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
 </body>
 </html>

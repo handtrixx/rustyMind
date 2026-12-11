@@ -23,6 +23,8 @@ together, and how automation fits in without holding a long-lived admin token.
 *Reading* is the tools `admin_users`, `admin_audit`, `admin_config`, `admin_settings` and
 `admin_elevations`. They stay open to tokens even with `ADMIN_REQUIRE_SESSION`, so an agent can look at
 the system, report on it and prepare a change without being able to make it.
+The changing tools are listed to an operator as well, so a client learns them once; calling one without an
+elevation answers with the reason.
 
 ## Operators
 

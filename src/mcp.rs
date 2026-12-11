@@ -1014,16 +1014,26 @@ impl RustyMind {
     /// the instance, endpoint serves it, user may use the module (and is admin where the
     /// module requires it), request host may reach the module.
     pub fn tool_allowed(&self, parts: &Parts, tool: &str) -> Result<(), String> {
+        self.tool_gate(parts, tool, false)
+    }
+
+    /// `tool_allowed`, or `listed` = would be allowed with an elevation: a token that must
+    /// be elevated first still sees the changing admin tools, so a client learns them once and
+    /// the call itself answers with the reason when no elevation is in force.
+    fn tool_gate(&self, parts: &Parts, tool: &str, listed: bool) -> Result<(), String> {
         let principal = parts.extensions.get::<Arc<Principal>>().map(|p| p.as_ref());
         let host = parts
             .headers
             .get(axum::http::header::HOST)
             .and_then(|v| v.to_str().ok());
-        let ctx = parts
+        let mut ctx = parts
             .extensions
             .get::<modules::AccessCtx>()
             .cloned()
             .unwrap_or_default();
+        if listed {
+            ctx.elevated = true;
+        }
         modules::check_tool_ctx(&self.cfg, self.scope, principal, host, tool, &ctx)
     }
 
@@ -1032,7 +1042,7 @@ impl RustyMind {
         self.router
             .list_all()
             .into_iter()
-            .filter(|t| self.tool_allowed(parts, &t.name).is_ok())
+            .filter(|t| self.tool_gate(parts, &t.name, true).is_ok())
             .collect()
     }
 

@@ -3,6 +3,12 @@
 All notable changes to rustyMind are listed here, newest first. Versions follow Cargo
 (`0.x`: the interface may still change between minor versions).
 
+## 0.8.1
+
+- The tool list of an operator (or of an admin token while `ADMIN_REQUIRE_SESSION` is on) now includes the
+  changing admin tools; calling one without a session or an elevation answers with the reason. Before, a
+  client that listed tools once never learned the tools that an elevation later allows.
+
 ## 0.8.0
 
 - Administering without an admin token: a user can be an **operator** (`"operator": true`,
