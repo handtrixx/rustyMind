@@ -95,6 +95,9 @@ pub const TOOL_MODULES: &[(&str, Module)] = &[
     ("admin_user_delete", Module::Admin),
     ("admin_audit", Module::Admin),
     ("admin_config", Module::Admin),
+    ("admin_settings", Module::Admin),
+    ("admin_setting_set", Module::Admin),
+    ("admin_setting_unset", Module::Admin),
     ("vault_rewrap", Module::Admin),
 ];
 
@@ -183,7 +186,7 @@ pub fn check_tool(
         return Err(format!("you may not use the {} module", module.name()));
     }
     let hosts = cfg.hosts_for(module);
-    if !hosts.is_empty() && !host.is_some_and(|h| crate::config::host_matches(h, hosts)) {
+    if !hosts.is_empty() && !host.is_some_and(|h| crate::config::host_matches(h, &hosts)) {
         return Err(format!(
             "the {} module is not served on this host",
             module.name()
@@ -276,8 +279,7 @@ mod tests {
     fn host_gates_apply_per_module() {
         let cfg = Config {
             modules: Module::all(),
-            vault_hosts: vec!["vault.internal.example.com".into()],
-            ..Default::default()
+            ..Config::with_live(|l| l.vault_hosts = vec!["vault.internal.example.com".into()])
         };
         let a = user(true, &[]);
         let pub_host = Some("kb.example.com");
@@ -294,8 +296,11 @@ mod tests {
         assert!(check_tool(&cfg, None, Some(&a), pub_host, "admin_users").is_err());
         assert!(check_tool(&cfg, None, Some(&a), int_host, "admin_users").is_ok());
         let cfg2 = Config {
-            admin_hosts: vec!["admin.example.com".into()],
-            ..cfg
+            modules: Module::all(),
+            ..Config::with_live(|l| {
+                l.vault_hosts = vec!["vault.internal.example.com".into()];
+                l.admin_hosts = vec!["admin.example.com".into()];
+            })
         };
         assert!(check_tool(&cfg2, None, Some(&a), int_host, "admin_users").is_err());
         assert!(check_tool(

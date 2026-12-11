@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Change settings at run time - rustyMind</title>
+<meta name="description" content="Change what rustyMind does with the CLI or the web GUI, saved in a settings file, without editing environment variables or restarting.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body class="doc">
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <a class="brand" href="index.html" aria-label="rustyMind home"><img src="assets/logo.svg" alt="" width="28" height="28"><span>rustyMind</span></a>
+  <nav class="top-nav" aria-label="Primary"><a href="quickstart.html">Quickstart</a><a href="security.html">Security</a><a href="reference-tools.html">Reference</a><a href="https://github.com/handtrixx/rustyMind">GitHub</a></nav>
+</header>
+<div class="layout">
+<nav class="side" aria-label="Documentation">
+<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="clients.html">Connect a client</a></li><li><a href="modules.html">Modules</a></li><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="vault.html">Vault</a></li><li><a href="ci.html">Use it from CI and scripts</a></li><li><a href="dist.html">Sync files to hosts</a></li><li><a href="gui.html">Web GUI</a></li><li><a href="oidc.html">Sign in with OpenID Connect</a></li><li><a href="settings.html" aria-current="page">Change settings at run time</a></li><li><a href="users.html">Users and tokens</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html">Security model</a></li><li><a href="operations.html">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools and modules</a></li><li><a href="reference-cli.html">CLI</a></li><li><a href="reference-settings.html">Settings</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
+</nav>
+<main id="main">
+<h1 id="change-settings-at-run-time">Change settings at run time</h1>
+<p>What rustyMind should do is something you decide, not something to bake into a container's environment. Modules, write repositories, file bundles, host rules, sign-in and the throttle for failed logins are <strong>settings</strong>: you change them with the CLI or the web GUI, they are checked, saved in a <strong>settings file</strong>, and most of them apply at once. The environment keeps the deployment plumbing (ports, paths, URLs) and the secrets.</p>
+<h2 id="where-a-value-comes-from"><a class="anchor" href="#where-a-value-comes-from" aria-label="Link to this section">#</a>Where a value comes from</h2>
+<p>For every setting, rustyMind uses the first of these that exists:</p>
+<ol><li>the <strong>settings file</strong>, for the keys you changed;</li><li>the <strong>environment variable</strong> of the same name;</li><li>the built-in <strong>default</strong>.</li></ol>
+<p>So an installation that only uses environment variables keeps working unchanged, and a setting you change from the CLI or the GUI overrides its environment variable from then on. Resetting a setting removes it from the file, and the environment value (or the default) applies again. The Settings page and <code>rmctl config list</code> show, for each setting, which of the three is in effect.</p>
+<p>The file is <code>settings.json</code> next to the vault database (<code>SETTINGS_FILE</code> changes the path). It is mode 600, written atomically, and contains no secrets. <a href="#what-stays-in-the-environment">Secrets</a> are not settings. The list of settings is in the <a href="reference-settings.html">settings reference</a>.</p>
+<h2 id="change-a-setting"><a class="anchor" href="#change-a-setting" aria-label="Link to this section">#</a>Change a setting</h2>
+<p>From a shell, with an admin token:</p>
+<pre class="lang-bash"><code>rmctl config list                                   # every setting: value, source, restart needed
+rmctl config get WRITE_REPOS
+rmctl config set WRITE_REPOS acme/kb-main,acme/kb-team
+rmctl config set OIDC_STEPUP_SECONDS 300
+rmctl config set DIST_BUNDLES skills=acme/agent-config:skills
+rmctl config unset WRITE_REPOS                      # back to the environment value or the default</code></pre>
+<p>In the web GUI, the <strong>Settings</strong> page has one row per setting with an input of the right type, where the value comes from, and Save and Reset buttons. From a script or an agent, the admin tools <code>admin_settings</code>, <code>admin_setting_set</code> and <code>admin_setting_unset</code> do the same (see the <a href="reference-tools.html">tool reference</a>).</p>
+<p>Values are typed the way you would type them: lists are comma-separated, switches are <code>true</code> or <code>false</code>, numbers are whole numbers. An empty value for a list means an empty list.</p>
+<h2 id="what-happens-when-you-save"><a class="anchor" href="#what-happens-when-you-save" aria-label="Link to this section">#</a>What happens when you save</h2>
+<ul><li><strong>The whole configuration is validated first.</strong> A bundle spec that does not parse, a half-filled sign-in configuration, a number where text is expected: the change is refused with a message and nothing is saved or applied.</li><li><strong>It applies at once.</strong> Write repositories, host rules, bundles, the throttle and the sign-in settings are read live, so the next request already uses them.</li><li><strong>A few settings need a restart</strong> (<code>MODULES</code>, <code>UI_ENABLED</code>): they are saved, marked on the Settings page and in <code>rmctl config list</code>, and take effect when the service restarts.</li><li><strong>You cannot lock yourself out.</strong> A change to the vault or admin host lists that would stop the host you are using from reaching the admin module is refused.</li><li><strong>It is audited.</strong> Every change writes <code>setting-set</code> or <code>setting-unset</code> with the name of the setting and who made it, never the value.</li><li><strong>It needs a recent sign-in.</strong> With OpenID Connect sessions, changing a setting counts like managing users: after the step-up window the GUI asks you to authenticate again. Token clients are not affected.</li></ul>
+<h2 id="edit-the-file-by-hand"><a class="anchor" href="#edit-the-file-by-hand" aria-label="Link to this section">#</a>Edit the file by hand</h2>
+<p>You can edit <code>settings.json</code> directly; rustyMind notices within a few seconds and applies the file if it is valid:</p>
+<pre class="lang-json"><code>{"settings": {"WRITE_REPOS": ["acme/kb-main"], "OIDC_STEPUP_SECONDS": 300}}</code></pre>
+<p>A file that is not valid JSON, or that holds a value that would not pass validation, is ignored and logged; the settings in effect stay as they were. This is also the way out if a setting ever makes the service unreachable: set or remove the key in the file. Emptying the file (<code>{"settings": {}}</code>) returns every setting to its environment value or default.</p>
+<h2 id="what-stays-in-the-environment"><a class="anchor" href="#what-stays-in-the-environment" aria-label="Link to this section">#</a>What stays in the environment</h2>
+<ul><li><strong>Plumbing:</strong> ports, file paths, URLs of the git host, Redis and the embeddings endpoint, the allowed host names of the listener.</li><li><strong>Secrets:</strong> tokens, the OpenID Connect client secret, the session secret, passwords. They are never stored in the settings file and never shown; the Settings page lists them only as set or not set.</li></ul>
+<h2 id="back-it-up"><a class="anchor" href="#back-it-up" aria-label="Link to this section">#</a>Back it up</h2>
+<p><code>tools/ops/vault-backup.py</code> copies the settings file next to the vault snapshot when there is one, so a restore brings the configuration back too.</p>
+</main>
+</div>
+<footer class="foot"><p>rustyMind 0.7.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+</body>
+</html>

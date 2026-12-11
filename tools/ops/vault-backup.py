@@ -6,11 +6,12 @@ file-level backup can be torn. This takes a consistent snapshot with SQLite's on
 backup API, checks it, and keeps the last N snapshots in a directory your regular
 volume backup can pick up.
 
-  vault-backup.py [--db PATH] [--users PATH] [--dir DIR] [--keep N]
+  vault-backup.py [--db PATH] [--users PATH] [--settings PATH] [--dir DIR] [--keep N]
 
 Output per run (mode 600, directory 700):
   vault-YYYYmmdd-HHMMSS.sqlite3   consistent snapshot (ciphertext + wrapped keys)
   users-YYYYmmdd-HHMMSS.json      the registry at that moment (tokens = key material!)
+  settings-YYYYmmdd-HHMMSS.json   the run-time settings file, when there is one (no secrets)
   manifest-YYYYmmdd-HHMMSS.json   sha256 of both, row counts, integrity result
   LAST-OK                         timestamp of the last successful run (for monitoring)
 
@@ -42,6 +43,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=os.environ.get("VAULT_DB", "./data/vault.sqlite3"))
     ap.add_argument("--users", default=os.environ.get("USERS_FILE", "./users.json"))
+    ap.add_argument("--settings", default=None, help="settings file (default: settings.json next to the vault database)")
     ap.add_argument("--dir", default=os.environ.get("BACKUP_DIR", "./backup"))
     ap.add_argument("--keep", type=int, default=14)
     a = ap.parse_args()
@@ -85,6 +87,11 @@ def main():
     # 3. the registry (wrapped keys are useless without the tokens in it)
     shutil.copyfile(a.users, users_copy)
     os.chmod(users_copy, 0o600)
+    settings_src = a.settings or os.path.join(os.path.dirname(os.path.abspath(a.db)), "settings.json")
+    if os.path.isfile(settings_src):
+        settings_copy = os.path.join(a.dir, f"settings-{stamp}.json")
+        shutil.copyfile(settings_src, settings_copy)
+        os.chmod(settings_copy, 0o600)
 
     m = {
         "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -102,7 +109,7 @@ def main():
     # 4. prune to the newest --keep snapshots (all three files of a stamp together)
     stamps = sorted({os.path.basename(p)[len("manifest-"):-len(".json")] for p in glob.glob(os.path.join(a.dir, "manifest-*.json"))})
     for old in stamps[:-a.keep] if a.keep > 0 else []:
-        for pat in (f"vault-{old}.sqlite3", f"users-{old}.json", f"manifest-{old}.json"):
+        for pat in (f"vault-{old}.sqlite3", f"users-{old}.json", f"settings-{old}.json", f"manifest-{old}.json"):
             try:
                 os.remove(os.path.join(a.dir, pat))
             except FileNotFoundError:

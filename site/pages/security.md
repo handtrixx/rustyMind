@@ -95,6 +95,17 @@ Practical consequences:
 - A bundle is code and instructions that your hosts and agents will act on. Whoever can push to the
   repository decides what they receive, so protect the branch like a deployment branch.
 
+## Run-time settings
+
+- Changing a setting is an admin action (`admin_setting_set`, `admin_setting_unset`). It needs the
+  `admin` module, an admin user, the admin host rules, and for a session a recent authentication
+  (step-up), like managing users.
+- The whole configuration is validated before a change is saved, so a bad value cannot be stored. A
+  change that would remove the admin module from the host it is made on is refused.
+- The settings file is mode 600 and holds no secrets; secrets are not settings and are never shown.
+  Changes are audited by name, not by value. Whoever can write the file on the host can change the
+  settings, so protect it like the registry.
+
 ## OpenID Connect sign-in
 
 - The flow is the authorization code flow with PKCE (S256), `state` and `nonce`. The ID token is

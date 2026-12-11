@@ -10,6 +10,7 @@ pages are GENERATED from the code (site/RULES.md, rule C1):
   reference-tools.html    <- #[tool(...)] blocks + their parameter structs in src/mcp.rs,
                              src/admin.rs and src/dist.rs, grouped by the module tables in src/modules.rs
   reference-cli.html      <- the //! headers of src/bin/rmvault.rs and src/bin/rmctl.rs
+  reference-settings.html <- the KEYS table in src/settings.rs
   reference-config.html   <- .env.example (variables, defaults, the comments above them)
 
 Nothing here fetches anything: the output has no external requests (rule D1).
@@ -292,6 +293,25 @@ def reference_tools():
     return "\n".join(out), sorted(tools)
 
 
+def reference_settings():
+    """The run-time settings table, from the KEYS list in src/settings.rs."""
+    src = read("src", "settings.rs")
+    rows = re.findall(r'^\s*key\("([A-Z_]+)",\s*Kind::(\w+),\s*(true|false),\s*"([^"]*)",\s*"((?:[^"\\]|\\.)*)"\s*\),?$', src, re.M)
+    if not rows:
+        raise SystemExit("no settings found in src/settings.rs - the KEYS table moved, update tools/build_site.py")
+    out = ["# Settings reference", "",
+           "Generated from `src/settings.rs`. These are the settings an operator can change while the "
+           "service runs, with `rmctl config set`, the Settings page of the [web GUI](gui.html) or the "
+           "`admin_setting_set` tool. How it works is on [Change settings at run time](settings.html). "
+           "Every other variable is plumbing or a secret and stays in the environment; see the "
+           "[configuration reference](reference-config.html).", "",
+           "| Setting | Type | Needs restart | Default | What it does |", "|---|---|---|---|---|"]
+    for name, kind, restart, default, doc in rows:
+        d = f"`{default}`" if default else "*(empty)*"
+        out.append(f"| `{name}` | {kind.lower()} | {'yes' if restart == 'true' else 'no'} | {d} | {doc.replace('|', '/')} |")
+    return "\n".join(out), [r[0] for r in rows]
+
+
 def cli_header(path):
     lines = []
     for ln in read(*path.split("/")).split("\n"):
@@ -427,6 +447,7 @@ def build():
     generated = [
         ({"title": "MCP tools and modules", "nav": "reference", "order": "10", "description": "Every module and MCP tool rustyMind exposes, generated from the source."}, ref_tools, "reference-tools.html"),
         ({"title": "CLI", "nav": "reference", "order": "20", "description": "rmvault and rmctl command reference, generated from the source."}, reference_cli(), "reference-cli.html"),
+        ({"title": "Settings", "nav": "reference", "order": "25", "description": "The settings that can be changed while rustyMind runs, generated from the source."}, reference_settings()[0], "reference-settings.html"),
         ({"title": "Configuration", "nav": "reference", "order": "30", "description": "Every environment variable rustyMind reads, generated from .env.example."}, ref_cfg, "reference-config.html"),
     ]
     for meta, md, out in generated:

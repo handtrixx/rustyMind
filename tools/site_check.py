@@ -270,7 +270,7 @@ def parse_modules(root):
     return names, routes
 
 
-CONSUMER_PAGES = ("modules", "clients", "ci", "users", "gui", "oidc")
+CONSUMER_PAGES = ("modules", "clients", "ci", "users", "gui", "oidc", "settings")
 
 
 def check_consumers(root, pages, rep):
@@ -281,7 +281,7 @@ def check_consumers(root, pages, rep):
         rep.add("C8", "src/modules.rs", "no MODULES table found - modules cannot be checked against the docs")
     for pg in CONSUMER_PAGES:
         if f"{pg}.html" not in pages:
-            rep.add("C8", f"docs/{pg}.html", "consumer page is missing (modules, clients, ci, users, gui, oidc)")
+            rep.add("C8", f"docs/{pg}.html", "consumer page is missing (modules, clients, ci, users, gui, oidc, settings)")
     for n in names:
         for fn in ("modules.html", "reference-tools.html"):
             if n not in plain.get(fn, ""):
@@ -366,6 +366,11 @@ def check_content(root, rep):
     for t in tools:
         if f'id="{t.replace("_", "-")}"' not in ref_tools and t not in ref_tools:
             rep.add("C2", "docs/reference-tools.html", f"MCP tool {t} is not documented")
+    settings_src = read_text(root, "src/settings.rs") or ""
+    ref_settings = pages.get("reference-settings.html", "")
+    for k in re.findall(r'^\s*key\("([A-Z_]+)",', settings_src, re.M):
+        if k not in ref_settings:
+            rep.add("C2", "docs/reference-settings.html", f"setting {k} is not documented")
     ref_cfg = pages.get("reference-config.html", "")
     for e in envs:
         if e not in ref_cfg:

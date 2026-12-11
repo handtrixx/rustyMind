@@ -62,13 +62,13 @@ impl Writer {
     /// `repo` must be one of the configured write repositories: the tool layer resolves
     /// which one is meant, this is the second line of defence.
     fn repo<'a>(&self, repo: &'a str) -> anyhow::Result<&'a str> {
-        if self.cfg.write_repos.is_empty() {
+        if self.cfg.write_repos().is_empty() {
             anyhow::bail!("writes are disabled (WRITE_REPOS unset)");
         }
-        if !self.cfg.write_repos.iter().any(|r| r == repo) {
+        if !self.cfg.write_repos().iter().any(|r| r == repo) {
             anyhow::bail!(
                 "{repo} is not a write repository of this server (configured: {})",
-                self.cfg.write_repos.join(", ")
+                self.cfg.write_repos().join(", ")
             );
         }
         Ok(repo)
@@ -456,8 +456,7 @@ mod tests {
     fn id_validation() {
         let cfg = Config {
             write_gitea_token: Some("t".into()),
-            write_repos: vec!["acme/x".into(), "acme/y".into()],
-            ..Default::default()
+            ..Config::with_live(|l| l.write_repos = vec!["acme/x".into(), "acme/y".into()])
         };
         let w = Writer {
             http: reqwest::Client::new(),

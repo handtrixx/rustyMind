@@ -371,7 +371,7 @@ def main():
         ok(sorted(mods) == ["admin", "dist", "kb-read", "kb-write", "mirror", "vault"] and all(m["enabled"] for m in mods.values()),
            "six modules, all enabled", sorted(mods))
         all_admin = tool_names("/mcp", admin)
-        ok(len(all_admin) == 31, "admin sees all 31 tools on /mcp", len(all_admin))
+        ok(len(all_admin) == 34, "admin sees all 34 tools on /mcp", len(all_admin))
         bob_tools = tool_names("/mcp", bob)
         ok("vault_get" in bob_tools and "semantic_search" in bob_tools and not any(t.startswith(("admin_", "kb_mirror", "vault_mirror", "vault_rewrap")) for t in bob_tools),
            "a normal user sees kb + vault but no admin/mirror tools", bob_tools)
@@ -396,7 +396,7 @@ def main():
 
         print("-- REST door: same tools, same answers")
         st, r = http("GET", "/v1/tools")
-        ok(st == 200 and len(r["tools"]) == 31 and all("input_schema" in t or "inputSchema" in t for t in r["tools"]), "GET /v1/tools lists tools with schemas", st)
+        ok(st == 200 and len(r["tools"]) == 34 and all("input_schema" in t or "inputSchema" in t for t in r["tools"]), "GET /v1/tools lists tools with schemas", st)
         st, r = http("GET", "/v1/tools?module=vault", token=bob)
         ok(st == 200 and all(t["module"] == "vault" for t in r["tools"]) and len(r["tools"]) == 8, "?module= filters, per user")
         st, r = http("POST", "/v1/tools/vault_put", body={"namespace": "rest", "key": "K", "value": "rest-value"})
@@ -829,6 +829,96 @@ def main():
             st, ra = e.code, e.headers.get("Retry-After")
         ok(st == 429 and ra and int(ra) > 0, "a throttled address is refused even with a valid token, with Retry-After", (st, ra))
         ok(http("GET", "/v1/me")[0] == 200, "other addresses are not affected")
+
+        print("-- run-time settings: file, validation, live apply, hand edits, lock-out guard")
+        def settings_view():
+            st, r = http("POST", "/v1/tools/admin_settings", body={})
+            return st, r, {x["name"]: x for x in r.get("settings", [])}
+
+        st, r, sv = settings_view()
+        ok(st == 200 and r["file"] == "/data/settings.json" and r["writable"] is True and r["pending_restart"] == [], "admin_settings lists the editable settings and the file", (st, {k: r.get(k) for k in ("file", "writable")}))
+        ok(sv["WRITE_REPOS"]["source"] == "env" and sv["WRITE_REPOS"]["value"] == "acme/kbw,acme/kbw2" and sv["AUTH_FAIL_LIMIT"]["source"] == "env" and sv["DIST_MAX_FILE_BYTES"]["source"] == "env",
+           "a value from the environment is reported as such", {k: sv[k]["source"] for k in ("WRITE_REPOS", "AUTH_FAIL_LIMIT")})
+        ok(sv["MODULES"]["restart"] is True and sv["WRITE_REPOS"]["restart"] is False, "settings that need a restart are marked")
+        ok(not any("SECRET" in n or "TOKEN" in n or "PASSWORD" in n for n in sv), "no secret is an editable setting")
+        ok(http("POST", "/v1/tools/admin_settings", token=bob, body={})[0] == 403 and http("POST", "/v1/tools/admin_setting_set", token=bob, body={"key": "WRITE_REPOS", "value": "x/y"})[0] == 403,
+           "only an admin can read or change settings")
+        # live apply: one write repository fewer, effective at once
+        st, r = http("POST", "/v1/tools/admin_setting_set", body={"key": "WRITE_REPOS", "value": "acme/kbw"})
+        ok(st == 200 and r.get("ok") is True and r.get("restart_required") is False, "a setting is changed from the tool", (st, r))
+        st, r = http("POST", "/v1/tools/kb_new", token=dual, body={"id": "after-edit", "title": "x", "body": "x", "repo": "acme/kbw2"})
+        ok(st == 400 and "not a write repository" in json.dumps(r), "the change applies at once, without a restart", (st, r))
+        settings_path = os.path.join(work, "data", "settings.json")
+        saved = json.load(open(settings_path))
+        ok(saved["settings"] == {"WRITE_REPOS": ["acme/kbw"]} and stat.S_IMODE(os.stat(settings_path).st_mode) == 0o600, "it is saved in the settings file (mode 600) as a typed value", saved)
+        _, _, sv = settings_view()
+        ok(sv["WRITE_REPOS"]["source"] == "file" and sv["WRITE_REPOS"]["value"] == "acme/kbw", "the file now wins over the environment", sv["WRITE_REPOS"])
+        # validation: a bad value is refused and nothing is saved
+        st, r = http("POST", "/v1/tools/admin_setting_set", body={"key": "DIST_BUNDLES", "value": "not-a-spec"})
+        ok(st == 400 and "DIST_BUNDLES" in json.dumps(r) and "DIST_BUNDLES" not in open(settings_path).read(), "an invalid value is refused and not saved", (st, r))
+        ok(http("POST", "/v1/tools/admin_setting_set", body={"key": "AUTH_FAIL_LIMIT", "value": "many"})[0] == 400, "a value of the wrong type is refused")
+        ok(http("POST", "/v1/tools/admin_setting_set", body={"key": "GITEA_TOKEN", "value": "x"})[0] == 400, "a variable that is not an editable setting is refused")
+        st, r = http("POST", "/v1/tools/admin_setting_set", body={"key": "OIDC_ISSUER", "value": ""})
+        ok(st == 200, "clearing a list or text setting is allowed when the rest stays consistent")
+        http("POST", "/v1/tools/admin_setting_unset", body={"key": "OIDC_ISSUER"})
+        # a list setting that adds a bundle, live
+        st, r = http("POST", "/v1/tools/admin_setting_set", body={"key": "DIST_BUNDLES", "value": "skills=acme/cfg:skills,rules=acme/cfg:rules,whole=acme/cfg,extra=acme/cfg:other"})
+        st2, dl = http("POST", "/v1/tools/dist_list", body={})
+        ok(st == 200 and "extra" in [b["name"] for b in dl.get("bundles", [])], "a new bundle is served as soon as it is saved", dl)
+        # restart-only settings are saved and flagged
+        st, r = http("POST", "/v1/tools/admin_setting_set", body={"key": "MODULES", "value": "kb-read,vault"})
+        _, r2, sv = settings_view()
+        ok(st == 200 and r.get("restart_required") is True and r2["pending_restart"] == ["MODULES"] and sv["MODULES"]["pending_restart"] is True, "a setting that needs a restart says so", (r, r2["pending_restart"]))
+        ok(http("GET", "/v1/modules")[1]["modules"][0]["enabled"] is True and len(http("GET", "/v1/modules")[1]["modules"]) == 6, "...and the running modules do not change until then")
+        http("POST", "/v1/tools/admin_setting_unset", body={"key": "MODULES"})
+        _, r2, sv = settings_view()
+        ok(r2["pending_restart"] == [], "putting it back clears the pending restart")
+        # lock-out guard
+        st, r = http("POST", "/v1/tools/admin_setting_set", body={"key": "ADMIN_HOSTS", "value": "elsewhere.example.com"})
+        ok(st == 400 and "lock you out" in json.dumps(r) and "ADMIN_HOSTS" not in open(settings_path).read(), "a change that would lock out the host in use is refused", (st, r))
+        st, r = http("POST", "/v1/tools/admin_setting_set", body={"key": "ADMIN_HOSTS", "value": "127.0.0.1"})
+        ok(st == 200 and http("POST", "/v1/tools/admin_users", body={})[0] == 200, "a host list that contains the host in use is accepted")
+        http("POST", "/v1/tools/admin_setting_unset", body={"key": "ADMIN_HOSTS"})
+        # hand edit: picked up within seconds; a broken edit is ignored
+        with open(settings_path, "w") as f:
+            json.dump({"settings": {"AUTH_FAIL_LIMIT": 55, "WRITE_REPOS": ["acme/kbw"]}}, f)
+        time.sleep(8)
+        _, _, sv = settings_view()
+        ok(sv["AUTH_FAIL_LIMIT"]["value"] == "55" and sv["AUTH_FAIL_LIMIT"]["source"] == "file", "editing the file by hand applies within seconds", sv["AUTH_FAIL_LIMIT"])
+        with open(settings_path, "w") as f:
+            f.write("{ not json")
+        time.sleep(8)
+        _, _, sv = settings_view()
+        ok(sv["AUTH_FAIL_LIMIT"]["value"] == "55", "a broken file is ignored and the settings in effect stay")
+        with open(settings_path, "w") as f:
+            json.dump({"settings": {"DIST_BUNDLES": ["bad"]}}, f)
+        time.sleep(8)
+        _, _, sv = settings_view()
+        ok(sv["AUTH_FAIL_LIMIT"]["value"] == "55" and sv["DIST_BUNDLES"]["value"] != "bad", "a file with an invalid value is not applied")
+        with open(settings_path, "w") as f:
+            json.dump({"settings": {}}, f)
+        time.sleep(8)
+        _, _, sv = settings_view()
+        ok(sv["AUTH_FAIL_LIMIT"]["source"] == "env" and sv["WRITE_REPOS"]["source"] == "env" and sv["WRITE_REPOS"]["value"] == "acme/kbw,acme/kbw2", "emptying the file returns to the environment values")
+        # CLI parity
+        code, out, err = ctl("config", "list")
+        ok(code == 0 and "WRITE_REPOS" in out and "settings file: /data/settings.json" in out and "[restart]" in out, "rmctl config list", out[:200] + err)
+        code, out, _ = ctl("config", "get", "AUTH_FAIL_LIMIT")
+        ok(code == 0 and out.strip() == "40", "rmctl config get", out)
+        code, out, err = ctl("config", "set", "AUTH_FAIL_LIMIT", "45")
+        ok(code == 0 and "saved" in out and "restart" not in out, "rmctl config set", out + err)
+        ok(ctl("config", "get", "AUTH_FAIL_LIMIT")[1].strip() == "45", "...and it applied")
+        code, out, err = ctl("config", "set", "MODULES", "kb-read")
+        ok(code == 0 and "a restart is needed" in out, "rmctl config set tells when a restart is needed", out + err)
+        ctl("config", "unset", "MODULES")
+        code, out, err = ctl("config", "unset", "AUTH_FAIL_LIMIT")
+        ok(code == 0 and "removed" in out and ctl("config", "get", "AUTH_FAIL_LIMIT")[1].strip() == "40", "rmctl config unset goes back to the environment value", out + err)
+        code, out, err = ctl("config", "set", "DIST_BUNDLES", "garbage")
+        ok(code != 0 and "DIST_BUNDLES" in (out + err), "rmctl config set refuses an invalid value")
+        st, r = http("POST", "/v1/tools/admin_audit", body={"limit": 500})
+        acts = {x["action"] for x in r.get("rows", [])}
+        ok({"setting-set", "setting-unset"} <= acts, "every change is in the audit log", sorted(acts))
+        ok("acme/kbw2" not in json.dumps([x for x in r["rows"] if x["action"].startswith("setting-")]), "the audit log names the setting, not the value")
 
         print("-- token rotation")
         http("POST", "/v1/vault/entry", token=bob, body={"key": "mine", "value": "bobs-secret"})

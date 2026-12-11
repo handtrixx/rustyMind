@@ -68,7 +68,8 @@ has to name what it protects:
   configuration table from `.env.example`. `./run site` regenerates `docs/`; the checker
   fails when the committed `docs/` differs from a fresh build.
 - **C2 Everything is documented.** Every MCP tool, every `rmvault` and `rmctl` command and
-  every environment variable read in `src/config.rs` appears in the reference pages.
+  every environment variable read in `src/config.rs` and every run-time setting (the `KEYS` table in
+  `src/settings.rs`) appears in the reference pages.
 - **C3 One version.** The version on the site, in `CHANGELOG.md` and in `Cargo.toml` is
   the same, and the changelog has an entry for it.
 - **C4 Claims are checkable.** Statements about security or behaviour say what the
@@ -84,7 +85,7 @@ has to name what it protects:
   the `MODULES` table and its `/mcp/<module>` endpoint appear on the modules page and in the
   tool reference; every REST route in `src/main.rs` is named somewhere on the site; every page of
   the web interface (the `PAGES` table in `src/ui/app.js`) is described on the GUI page; the
-  pages for modules, connecting clients, CI use, users, the GUI and OpenID Connect sign-in exist; the variables that
+  pages for modules, connecting clients, CI use, users, the GUI, OpenID Connect sign-in and run-time settings exist; the variables that
   select features (`MODULES`, `ADMIN_HOSTS`, `UI_ENABLED`) are explained. Every `rmctl` and
   `rmvault` command is covered by C2.
 - **C7 One term per thing.** namespace, entry, version, token, user registry, knowledge

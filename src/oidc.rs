@@ -16,6 +16,7 @@
 //! The pure parts are free functions with unit tests; the network parts (`Oidc`) only fetch the
 //! discovery document, the JWKS and the token.
 
+use crate::config::Live;
 use crate::identity::UserEntry;
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -45,6 +46,8 @@ pub const STEPUP_TOOLS: &[&str] = &[
     "admin_user_set",
     "admin_user_rotate",
     "admin_user_delete",
+    "admin_setting_set",
+    "admin_setting_unset",
 ];
 
 pub fn now_secs() -> u64 {
@@ -358,20 +361,27 @@ pub fn valid_mapping(m: &str) -> bool {
 // --- failed-authentication limiter --------------------------------------------------------
 
 /// Counts failed authentications per key (the client address) in a sliding window; at the
-/// limit the key is blocked until its oldest failure leaves the window.
+/// limit the key is blocked until its oldest failure leaves the window. The limit and the
+/// window are read from the live settings at every call, so an edit applies at once.
 pub struct AuthLimiter {
-    limit: usize,
-    window: Duration,
+    live: Live,
     fails: Mutex<HashMap<String, VecDeque<Instant>>>,
 }
 
 impl AuthLimiter {
-    pub fn new(limit: usize, window_secs: u64) -> Self {
+    pub fn new(live: Live) -> Self {
         AuthLimiter {
-            limit,
-            window: Duration::from_secs(window_secs),
+            live,
             fails: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn limits(&self) -> (usize, Duration) {
+        let l = self.live.get();
+        (
+            l.auth_fail_limit,
+            Duration::from_secs(l.auth_fail_window_secs),
+        )
     }
 
     /// Seconds until the key may try again, when it is blocked.
@@ -384,40 +394,31 @@ impl AuthLimiter {
     }
 
     pub fn blocked_at(&self, key: &str, now: Instant) -> Option<u64> {
-        if self.limit == 0 {
+        let (limit, window) = self.limits();
+        if limit == 0 {
             return None;
         }
         let mut map = self.fails.lock().unwrap();
         let q = map.get_mut(key)?;
-        while q
-            .front()
-            .is_some_and(|t| now.duration_since(*t) >= self.window)
-        {
+        while q.front().is_some_and(|t| now.duration_since(*t) >= window) {
             q.pop_front();
         }
-        if q.len() >= self.limit {
+        if q.len() >= limit {
             let oldest = *q.front()?;
-            Some(
-                self.window
-                    .saturating_sub(now.duration_since(oldest))
-                    .as_secs()
-                    + 1,
-            )
+            Some(window.saturating_sub(now.duration_since(oldest)).as_secs() + 1)
         } else {
             None
         }
     }
 
     pub fn record_at(&self, key: &str, now: Instant) {
-        if self.limit == 0 {
+        let (limit, window) = self.limits();
+        if limit == 0 {
             return;
         }
         let mut map = self.fails.lock().unwrap();
         if map.len() > 10_000 {
-            map.retain(|_, q| {
-                q.back()
-                    .is_some_and(|t| now.duration_since(*t) < self.window)
-            });
+            map.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < window));
         }
         map.entry(key.to_string()).or_default().push_back(now);
     }
@@ -433,25 +434,63 @@ pub struct Discovery {
     pub jwks_uri: String,
 }
 
+/// The OpenID Connect client. It always exists; whether sign-in is on is a live setting, so it
+/// can be switched on, off or reconfigured without a restart.
 pub struct Oidc {
-    pub settings: OidcSettings,
+    live: Live,
     key: Vec<u8>,
     http: reqwest::Client,
-    discovery: tokio::sync::Mutex<Option<(Discovery, Instant)>>,
-    jwks: tokio::sync::Mutex<Option<(JwkSet, Instant)>>,
+    /// Cached discovery document, with the issuer it was fetched for.
+    discovery: tokio::sync::Mutex<Option<(String, Discovery, Instant)>>,
+    /// Cached key set, with the URL it was fetched from.
+    jwks: tokio::sync::Mutex<Option<(String, JwkSet, Instant)>>,
+}
+
+/// The sign-in settings captured for one request, with the client that serves them.
+pub struct Active {
+    oidc: std::sync::Arc<Oidc>,
+    pub settings: OidcSettings,
+}
+
+impl std::ops::Deref for Active {
+    type Target = Oidc;
+    fn deref(&self) -> &Oidc {
+        &self.oidc
+    }
+}
+
+impl Active {
+    pub async fn login_redirect(
+        &self,
+        ret: &str,
+        reauth: bool,
+    ) -> Result<(String, String), String> {
+        self.oidc.login_redirect(&self.settings, ret, reauth).await
+    }
+
+    pub async fn callback(
+        &self,
+        code: &str,
+        state: &str,
+        login_cookie: Option<&str>,
+    ) -> Result<(IdClaims, LoginState), String> {
+        self.oidc
+            .callback(&self.settings, code, state, login_cookie)
+            .await
+    }
 }
 
 const META_TTL: Duration = Duration::from_secs(3600);
 const JWKS_MIN_REFRESH: Duration = Duration::from_secs(30);
 
 impl Oidc {
-    pub fn new(settings: OidcSettings, session_secret: Option<String>) -> Oidc {
+    pub fn new(live: Live, session_secret: Option<String>) -> Oidc {
         let key = match session_secret {
             Some(s) if !s.is_empty() => s.into_bytes(),
             _ => random_token(32).into_bytes(),
         };
         Oidc {
-            settings,
+            live,
             key,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
@@ -462,24 +501,37 @@ impl Oidc {
         }
     }
 
+    /// The sign-in settings in effect now, with the client, or None when sign-in is off.
+    pub fn active(self: &std::sync::Arc<Self>) -> Option<Active> {
+        self.settings().map(|settings| Active {
+            oidc: self.clone(),
+            settings,
+        })
+    }
+
+    /// The sign-in settings in effect now, or None when sign-in is off.
+    pub fn settings(&self) -> Option<OidcSettings> {
+        self.live.get().oidc.clone()
+    }
+
     pub fn key(&self) -> &[u8] {
         &self.key
     }
 
     pub fn secure(&self) -> bool {
-        self.settings.cookie_secure()
+        self.settings().is_some_and(|s| s.cookie_secure())
     }
 
-    async fn discovery(&self) -> Result<Discovery, String> {
+    async fn discovery(&self, s: &OidcSettings) -> Result<Discovery, String> {
         let mut g = self.discovery.lock().await;
-        if let Some((d, at)) = g.as_ref() {
-            if at.elapsed() < META_TTL {
+        if let Some((issuer, d, at)) = g.as_ref() {
+            if issuer == &s.issuer && at.elapsed() < META_TTL {
                 return Ok(d.clone());
             }
         }
         let url = format!(
             "{}/.well-known/openid-configuration",
-            self.settings.issuer.trim_end_matches('/')
+            s.issuer.trim_end_matches('/')
         );
         let d: Discovery = self
             .http
@@ -492,18 +544,20 @@ impl Oidc {
             .json()
             .await
             .map_err(|e| format!("discovery document: {e}"))?;
-        if d.issuer.trim_end_matches('/') != self.settings.issuer.trim_end_matches('/') {
+        if d.issuer.trim_end_matches('/') != s.issuer.trim_end_matches('/') {
             return Err("the discovery document names a different issuer".into());
         }
-        *g = Some((d.clone(), Instant::now()));
+        *g = Some((s.issuer.clone(), d.clone(), Instant::now()));
         Ok(d)
     }
 
     async fn jwks(&self, d: &Discovery, force: bool) -> Result<JwkSet, String> {
         let mut g = self.jwks.lock().await;
-        if let Some((set, at)) = g.as_ref() {
+        if let Some((uri, set, at)) = g.as_ref() {
             let age = at.elapsed();
-            if (!force && age < META_TTL) || (force && age < JWKS_MIN_REFRESH) {
+            if uri == &d.jwks_uri
+                && ((!force && age < META_TTL) || (force && age < JWKS_MIN_REFRESH))
+            {
                 return Ok(set.clone());
             }
         }
@@ -518,18 +572,19 @@ impl Oidc {
             .json()
             .await
             .map_err(|e| format!("JWKS document: {e}"))?;
-        *g = Some((set.clone(), Instant::now()));
+        *g = Some((d.jwks_uri.clone(), set.clone(), Instant::now()));
         Ok(set)
     }
 
     /// The IdP URL to send the browser to, and the Set-Cookie that remembers the login.
     pub async fn login_redirect(
         &self,
+        s: &OidcSettings,
         ret: &str,
         reauth: bool,
     ) -> Result<(String, String), String> {
-        let reauth = reauth || self.settings.force_login;
-        let d = self.discovery().await?;
+        let reauth = reauth || s.force_login;
+        let d = self.discovery(s).await?;
         let st = LoginState {
             state: random_token(24),
             nonce: random_token(24),
@@ -543,9 +598,9 @@ impl Oidc {
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("response_type", "code")
-                .append_pair("client_id", &self.settings.client_id)
-                .append_pair("redirect_uri", &self.settings.redirect_url)
-                .append_pair("scope", &self.settings.scopes.join(" "))
+                .append_pair("client_id", &s.client_id)
+                .append_pair("redirect_uri", &s.redirect_url)
+                .append_pair("scope", &s.scopes.join(" "))
                 .append_pair("state", &st.state)
                 .append_pair("nonce", &st.nonce)
                 .append_pair("code_challenge", &pkce_challenge(&st.verifier))
@@ -555,10 +610,10 @@ impl Oidc {
             }
         }
         let cookie = set_cookie(
-            login_cookie_name(self.secure()),
+            login_cookie_name(s.cookie_secure()),
             &sign(&self.key, &serde_json::to_vec(&st).unwrap_or_default()),
             600,
-            self.secure(),
+            s.cookie_secure(),
         );
         Ok((url.to_string(), cookie))
     }
@@ -566,6 +621,7 @@ impl Oidc {
     /// Finish a login: check state, exchange the code, verify the ID token, check assurance.
     pub async fn callback(
         &self,
+        s: &OidcSettings,
         code: &str,
         state: &str,
         login_cookie: Option<&str>,
@@ -580,16 +636,16 @@ impl Oidc {
         if !bool::from(st.state.as_bytes().ct_eq(state.as_bytes())) {
             return Err("state does not match this login".into());
         }
-        let d = self.discovery().await?;
+        let d = self.discovery(s).await?;
         // Built in its own scope: the serializer is not `Send` and must not live across an await.
         let body = {
             let mut form = url::form_urlencoded::Serializer::new(String::new());
             form.append_pair("grant_type", "authorization_code")
                 .append_pair("code", code)
-                .append_pair("redirect_uri", &self.settings.redirect_url)
-                .append_pair("client_id", &self.settings.client_id)
+                .append_pair("redirect_uri", &s.redirect_url)
+                .append_pair("client_id", &s.client_id)
                 .append_pair("code_verifier", &st.verifier);
-            if let Some(secret) = &self.settings.client_secret {
+            if let Some(secret) = &s.client_secret {
                 form.append_pair("client_secret", secret);
             }
             form.finish()
@@ -617,28 +673,16 @@ impl Oidc {
             .as_str()
             .ok_or("the token response has no id_token")?;
         let mut jwks = self.jwks(&d, false).await?;
-        let claims = match verify_id_token(
-            id_token,
-            &jwks,
-            &self.settings.issuer,
-            &self.settings.client_id,
-            &st.nonce,
-        ) {
+        let claims = match verify_id_token(id_token, &jwks, &s.issuer, &s.client_id, &st.nonce) {
             Ok(c) => c,
             Err(first) => {
                 // A rotated signing key: refetch once (rate limited) before giving up.
                 jwks = self.jwks(&d, true).await?;
-                verify_id_token(
-                    id_token,
-                    &jwks,
-                    &self.settings.issuer,
-                    &self.settings.client_id,
-                    &st.nonce,
-                )
-                .map_err(|_| first)?
+                verify_id_token(id_token, &jwks, &s.issuer, &s.client_id, &st.nonce)
+                    .map_err(|_| first)?
             }
         };
-        check_assurance(&self.settings, &claims)?;
+        check_assurance(s, &claims)?;
         Ok((claims, st))
     }
 }
@@ -926,7 +970,14 @@ mod tests {
 
     #[test]
     fn the_limiter_blocks_after_the_limit_and_forgets_after_the_window() {
-        let l = AuthLimiter::new(3, 60);
+        let live = |limit: usize| {
+            Live::new(crate::config::LiveSettings {
+                auth_fail_limit: limit,
+                auth_fail_window_secs: 60,
+                ..Default::default()
+            })
+        };
+        let l = AuthLimiter::new(live(3));
         let t0 = Instant::now();
         assert!(l.blocked_at("1.2.3.4", t0).is_none());
         for i in 0..3 {
@@ -952,8 +1003,24 @@ mod tests {
             "the first failure left the window"
         );
         assert!(
-            AuthLimiter::new(0, 60).blocked_at("x", t0).is_none(),
+            AuthLimiter::new(live(0)).blocked_at("x", t0).is_none(),
             "0 disables the limiter"
+        );
+        // the limit is read live: raising it unblocks at once
+        let cell = live(3);
+        let l2 = AuthLimiter::new(cell.clone());
+        for i in 0..3 {
+            l2.record_at("a", t0 + Duration::from_secs(i));
+        }
+        assert!(l2.blocked_at("a", t0 + Duration::from_secs(5)).is_some());
+        cell.set(crate::config::LiveSettings {
+            auth_fail_limit: 10,
+            auth_fail_window_secs: 60,
+            ..Default::default()
+        });
+        assert!(
+            l2.blocked_at("a", t0 + Duration::from_secs(5)).is_none(),
+            "a live edit applies at once"
         );
     }
 }

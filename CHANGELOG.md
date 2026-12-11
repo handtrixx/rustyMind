@@ -3,6 +3,17 @@
 All notable changes to rustyMind are listed here, newest first. Versions follow Cargo
 (`0.x`: the interface may still change between minor versions).
 
+## 0.7.0
+
+- Run-time settings: the choices an operator makes (modules, write repositories, bundles, host rules,
+  sign-in, throttle) live in a settings file that overrides the environment for the keys it names.
+  Edit them with `rmctl config list|get|set|unset`, the Settings page of the GUI or the tools
+  `admin_settings`, `admin_setting_set`, `admin_setting_unset`; the configuration is validated as a
+  whole before anything is saved, most settings apply at once, `MODULES` and `UI_ENABLED` need a
+  restart, a change that would lock out the host in use is refused, and hand edits of the file are
+  picked up within seconds. The backup helper includes the file.
+- Web GUI: the Settings page edits the run-time settings, one row per setting.
+
 ## 0.6.0
 
 - New module `dist`: serves git-backed file bundles (skills, rules, configuration templates) with

@@ -610,14 +610,51 @@ async function auditView() {
 // ---------------------------------------------------------------- settings (admin)
 
 async function settingsView() {
-  const r = await tool("admin_config");
-  return h("div", {}, h("h1", { text: "Settings" }),
-    h("p", { class: "sub" }, "The effective configuration of version " + r.version + ". Secrets show only whether they are set. Change values in the environment and restart the service; the ", h("a", { href: "https://handtrixx.github.io/rustyMind/reference-config.html" }, "configuration reference"), " describes each one."),
+  const [cfg, st] = await Promise.all([tool("admin_config"), tool("admin_settings")]);
+  const editable = new Set(st.settings.map((x) => x.name));
+  const banner = h("div", {});
+  const out = h("div", {}, h("h1", { text: "Settings" }),
+    h("p", { class: "sub" }, "What this server does, changed here or with rmctl config. A change is checked as a whole, saved in the settings file (", h("code", { text: st.file }), ") and applies at once, unless the row says it needs a restart."),
+    banner);
+  if (!st.writable) out.append(h("div", { class: "notice warn" }, "The settings file cannot be written, so changes made here are refused. Make its directory writable, or edit the file by hand."));
+  const paintBanner = (pending) => {
+    clear(banner);
+    if (pending.length) banner.append(h("div", { class: "notice warn", role: "status" }, "A restart is needed for: " + pending.join(", ") + "."));
+  };
+  paintBanner(st.pending_restart);
+  const rows = st.settings.map((x) => {
+    let input;
+    if (x.kind === "bool") input = h("input", { type: "checkbox", id: "set-" + x.name, checked: x.value === "true", "aria-label": x.name });
+    else if (x.kind === "int") input = h("input", { type: "number", min: "0", id: "set-" + x.name, value: x.value, "aria-label": x.name });
+    else input = h("input", { type: "text", id: "set-" + x.name, value: x.value, placeholder: x.kind === "list" ? "comma separated" : "", "aria-label": x.name });
+    const sourceChip = h("span", { class: "chip" + (x.source === "file" ? " ok" : "") , text: x.source });
+    const read = () => (x.kind === "bool" ? String(input.checked) : input.value);
+    const save = async () => {
+      const r = await run("Save", () => tool("admin_setting_set", { key: x.name, value: read() }));
+      if (r) { toast(x.name + " saved" + (r.restart_required ? " (restart needed)" : "")); render(); }
+    };
+    const reset = async () => {
+      const r = await run("Reset", () => tool("admin_setting_unset", { key: x.name }));
+      if (r) { toast(x.name + " reset"); render(); }
+    };
+    return h("tr", {},
+      h("td", {}, h("code", { text: x.name }), x.pending_restart ? h("span", { class: "chip warn" }, "restart pending") : (x.restart ? h("span", { class: "chip" }, "restart") : null), h("div", { class: "small muted", text: x.doc })),
+      h("td", {}, input),
+      h("td", {}, sourceChip, x.source === "file" ? null : h("div", { class: "small muted", text: "default: " + (x.default || "(empty)") })),
+      h("td", { class: "actions" }, h("button", { class: "primary", on: { click: save } }, "Save"), " ",
+        x.source === "file" ? h("button", { on: { click: reset } }, "Reset") : null));
+  });
+  out.append(h("div", { class: "tablewrap" }, h("table", {},
+    h("thead", {}, h("tr", {}, ["Setting", "Value", "From", ""].map((c) => h("th", { scope: "col" }, c)))),
+    h("tbody", {}, rows))));
+  out.append(h("h2", { text: "Everything else" }),
+    h("p", { class: "sub" }, "The rest of the configuration comes from the environment (deployment plumbing and secrets) and is read-only here. Secrets show only whether they are set. Version " + cfg.version + "."),
     h("div", { class: "tablewrap" }, h("table", {},
       h("thead", {}, h("tr", {}, ["Variable", "Value"].map((c) => h("th", { scope: "col" }, c)))),
-      h("tbody", {}, r.variables.map((v) => h("tr", {},
+      h("tbody", {}, cfg.variables.filter((v) => !editable.has(v.name)).map((v) => h("tr", {},
         h("td", {}, h("code", { text: v.name })),
         h("td", {}, v.secret ? h("span", { class: "chip" + (v.set ? " ok" : " off") }, v.set ? "set" : "not set") : h("span", { class: "mono small", text: v.value === "" ? "(empty)" : v.value }))))))));
+  return out;
 }
 
 // ---------------------------------------------------------------- tools (generic runner)

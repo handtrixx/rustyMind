@@ -58,6 +58,41 @@ pub struct AuditParams {
     pub action: Option<String>,
 }
 
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct SettingSetParams {
+    /// The setting's name, as listed by admin_settings (for example WRITE_REPOS).
+    pub key: String,
+    /// The new value: text as you would type it (lists comma separated, true/false, whole numbers)
+    /// or an already typed JSON value. An empty text for a list means an empty list.
+    pub value: serde_json::Value,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct SettingKeyParams {
+    /// The setting's name, as listed by admin_settings.
+    pub key: String,
+}
+
+/// A change must not take away the access of the host it is made from: the admin module's host
+/// list after the change has to contain the host of this request (or be empty).
+fn lockout_check(
+    request_host: Option<String>,
+) -> impl Fn(&crate::config::LiveSettings) -> Result<(), String> {
+    move |l| {
+        let hosts = if l.admin_hosts.is_empty() {
+            &l.vault_hosts
+        } else {
+            &l.admin_hosts
+        };
+        match &request_host {
+            Some(h) if !hosts.is_empty() && !crate::config::host_matches(h, hosts) => Err(format!(
+                "this would lock you out: the admin module would no longer be served on {h}. Add it to the host list, or clear the list"
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
 fn admin_only(principal: &Principal) -> Result<(), String> {
     if principal.admin {
         Ok(())
@@ -102,14 +137,14 @@ impl RustyMind {
             return error_json(&e);
         }
         if let Some(wanted) = &p.bundles {
+            let live = self.cfg.live_settings();
             if let Some(bad) = wanted
                 .iter()
-                .find(|b| !self.cfg.dist_bundles.iter().any(|c| &c.name == *b))
+                .find(|b| !live.dist_bundles.iter().any(|c| &c.name == *b))
             {
                 return error_json(&format!(
                     "unknown bundle {bad:?} (configured: {})",
-                    self.cfg
-                        .dist_bundles
+                    live.dist_bundles
                         .iter()
                         .map(|c| c.name.as_str())
                         .collect::<Vec<_>>()
@@ -265,6 +300,89 @@ impl RustyMind {
             "kind": kind, "ts": ts, "principal": who, "action": action,
             "namespace": ns, "target": target})).collect::<Vec<_>>()})
         .to_string()
+    }
+
+    #[tool(
+        description = "The settings that can be changed while the service runs (admin only): each with its value, where the value comes from (file, env or default), its default, and whether a restart is pending. They are stored in the settings file, which overrides the environment."
+    )]
+    pub(crate) async fn admin_settings(&self, McpExtension(parts): McpExtension<Parts>) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if let Err(e) = admin_only(&principal) {
+            return error_json(&e);
+        }
+        let view = self.settings.view(&self.cfg);
+        json!({
+            "file": self.settings.path().display().to_string(),
+            "writable": self.settings.writable(),
+            "pending_restart": view.iter().filter(|v| v.pending_restart).map(|v| v.name).collect::<Vec<_>>(),
+            "settings": view,
+        })
+        .to_string()
+    }
+
+    #[tool(
+        description = "Change one setting (admin only). The whole configuration is validated first; an invalid value is refused and nothing is saved. It is written to the settings file and applies at once, except settings marked as needing a restart. A change that would lock the host you are using out of the admin module is refused."
+    )]
+    pub(crate) async fn admin_setting_set(
+        &self,
+        Parameters(p): Parameters<SettingSetParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if let Err(e) = admin_only(&principal) {
+            return error_json(&e);
+        }
+        let host = parts
+            .headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        match self.settings.set(&p.key, &p.value, &lockout_check(host)) {
+            Ok(c) => {
+                self.vault
+                    .audit_action(&principal.name, "setting-set", &p.key);
+                json!({"ok": true, "key": c.key, "restart_required": c.restart_required})
+                    .to_string()
+            }
+            Err(e) => error_json(&e),
+        }
+    }
+
+    #[tool(
+        description = "Remove a setting from the settings file (admin only): the environment value, or the default, applies again."
+    )]
+    pub(crate) async fn admin_setting_unset(
+        &self,
+        Parameters(p): Parameters<SettingKeyParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        if let Err(e) = admin_only(&principal) {
+            return error_json(&e);
+        }
+        let host = parts
+            .headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        match self.settings.unset(&p.key, &lockout_check(host)) {
+            Ok(c) => {
+                self.vault
+                    .audit_action(&principal.name, "setting-unset", &p.key);
+                json!({"ok": true, "key": c.key, "restart_required": c.restart_required})
+                    .to_string()
+            }
+            Err(e) => error_json(&e),
+        }
     }
 
     #[tool(

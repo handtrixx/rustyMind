@@ -24,6 +24,7 @@ mod modules;
 mod oidc;
 mod scan;
 mod search;
+mod settings;
 mod store;
 mod ui;
 mod vault;
@@ -51,7 +52,7 @@ pub(crate) struct AppState {
     hosts: Vec<String>,
     vault: Arc<Vault>,
     /// OpenID Connect login for the GUI, when configured.
-    oidc: Option<Arc<oidc::Oidc>>,
+    oidc: Arc<oidc::Oidc>,
     /// Failed-authentication limiter, keyed by client address.
     limiter: Arc<oidc::AuthLimiter>,
     /// The all-modules server: the shared gate and the REST tool door use it.
@@ -172,7 +173,7 @@ async fn session_auth(
     agent: &str,
     next: Next,
 ) -> Option<Response> {
-    let oidc = state.oidc.as_ref()?;
+    let oidc = state.oidc.active()?;
     // Sessions are for the GUI: the REST door only, never the MCP endpoints.
     if !req.uri().path().starts_with("/v1/") {
         return None;
@@ -437,7 +438,7 @@ fn redirect_with_cookies(location: &str, cookies: &[String]) -> Response {
     r
 }
 
-fn session_from(req_headers: &axum::http::HeaderMap, oidc: &oidc::Oidc) -> Option<oidc::Session> {
+fn session_from(req_headers: &axum::http::HeaderMap, oidc: &oidc::Active) -> Option<oidc::Session> {
     let cookies = req_headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
     let v = oidc::cookie_value(cookies, oidc::session_cookie_name(oidc.secure()))?;
     let sess = oidc::Session::decode(oidc.key(), v)?;
@@ -447,13 +448,13 @@ fn session_from(req_headers: &axum::http::HeaderMap, oidc: &oidc::Oidc) -> Optio
 /// `GET /auth/status`: is OIDC login available, and is there a session? The GUI decides what
 /// to show from this. The CSRF value is only handed to the session's own browser.
 async fn auth_status(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let Some(oidc) = &state.oidc else {
+    let Some(oidc) = state.oidc.active() else {
         return json_response(
             StatusCode::OK,
             serde_json::json!({"oidc": false, "session": null}),
         );
     };
-    let session = session_from(req.headers(), oidc).map(|s| {
+    let session = session_from(req.headers(), &oidc).map(|s| {
         serde_json::json!({
             "user": s.user,
             "csrf": s.csrf,
@@ -471,7 +472,7 @@ async fn auth_login(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let Some(oidc) = &state.oidc else {
+    let Some(oidc) = state.oidc.active() else {
         return html_page(
             StatusCode::NOT_FOUND,
             "Not available",
@@ -499,7 +500,7 @@ async fn auth_callback(
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
     req: Request,
 ) -> Response {
-    let Some(oidc) = &state.oidc else {
+    let Some(oidc) = state.oidc.active() else {
         return html_page(
             StatusCode::NOT_FOUND,
             "Not available",
@@ -577,10 +578,10 @@ async fn auth_callback(
 
 /// `POST /auth/logout`: forget the session. Needs the CSRF header like any state change.
 async fn auth_logout(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let Some(oidc) = &state.oidc else {
+    let Some(oidc) = state.oidc.active() else {
         return json_response(StatusCode::OK, serde_json::json!({"ok": true}));
     };
-    if let Some(sess) = session_from(req.headers(), oidc) {
+    if let Some(sess) = session_from(req.headers(), &oidc) {
         let given = req
             .headers()
             .get("x-rm-csrf")
@@ -906,14 +907,30 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    // The settings file overrides the environment for the settings it names, so it is read first.
+    settings::init(&settings::path_from_env()).map_err(anyhow::Error::msg)?;
     let cfg = Arc::new(Config::from_env()?);
+    let settings = Arc::new(settings::Settings::new(
+        &cfg.settings_file,
+        cfg.live.clone(),
+    ));
+    {
+        // A hand edit of the file is picked up within seconds.
+        let settings = settings.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                settings.reload_if_changed();
+            }
+        });
+    }
     tracing::info!(
         "rustymind starting: repos={} embed={} redis={} writes={} vault={} mirror={} kb_mirror={}",
         cfg.git_repos.join(","),
         cfg.embed_model,
         cfg.redis_url,
         if cfg.writes_enabled() {
-            format!("on ({})", cfg.write_repos.join(","))
+            format!("on ({})", cfg.write_repos().join(","))
         } else {
             "off".to_string()
         },
@@ -952,7 +969,7 @@ async fn main() -> anyhow::Result<()> {
     ));
     tokio::spawn(indexer.clone().run());
 
-    let writer = if cfg.writes_enabled() {
+    let writer = if cfg.write_gitea_token.is_some() {
         Some(write::Writer::new((*cfg).clone()))
     } else {
         None
@@ -1041,28 +1058,28 @@ async fn main() -> anyhow::Result<()> {
         kbmirror: kbmirror.clone(),
         registry: registry.clone(),
         cfg: (*cfg).clone(),
+        settings: settings.clone(),
         scope: None,
         router: Arc::new(mcp::RustyMind::build_router()),
     };
 
-    let oidc = cfg.oidc.clone().map(|settings| {
-        if cfg.session_secret.is_none() {
-            tracing::warn!(
-                "SESSION_SECRET is unset: sessions are signed with a key made at start and end when the service restarts"
-            );
-        }
-        tracing::info!("oidc login enabled (issuer {})", settings.issuer);
-        Arc::new(oidc::Oidc::new(settings, cfg.session_secret.clone()))
-    });
+    if cfg.session_secret.is_none() && cfg.live_settings().oidc.is_some() {
+        tracing::warn!(
+            "SESSION_SECRET is unset: sessions are signed with a key made at start and end when the service restarts"
+        );
+    }
+    if let Some(o) = &cfg.live_settings().oidc {
+        tracing::info!("oidc login enabled (issuer {})", o.issuer);
+    }
     let state = Arc::new(AppState {
         registry,
         hosts: cfg.allowed_hosts.clone(),
         vault,
-        oidc,
-        limiter: Arc::new(oidc::AuthLimiter::new(
-            cfg.auth_fail_limit,
-            cfg.auth_fail_window_secs,
+        oidc: Arc::new(oidc::Oidc::new(
+            cfg.live.clone(),
+            cfg.session_secret.clone(),
         )),
+        limiter: Arc::new(oidc::AuthLimiter::new(cfg.live.clone())),
         server: server.clone(),
     });
 

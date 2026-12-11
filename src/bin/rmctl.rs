@@ -31,6 +31,7 @@
 //!   users | users set <name> [--admin|--no-admin] [--collections a,b] [--write-repos a,b] [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y]
 //!   users rotate <name> | users delete <name>
 //!   audit [--limit N] [--user U] [--action A] | config
+//!   config list | config get <KEY> | config set <KEY> <VALUE> | config unset <KEY>   (run-time settings, kept in the settings file)
 //!   vault history <ns> <key> | vault restore <ns> <key> <version> | vault rewrap stage|commit|abort <user>
 //!   vault list [ns] | vault get <ns> <key> | vault put <ns> <key> [--no-mirror] (stdin)
 //!   vault delete <ns> <key> | vault grant <ns> <user> | vault revoke <ns> <user>
@@ -68,8 +69,8 @@ more:   me | modules | tools [--module M] | grep <pattern> [-i] [--collection C]
         call <tool> [--json OBJ | --arg key=value ...] [--module M]  (any tool)
         users | users set <name> [--admin|--no-admin] [--collections a,b] [--write-repos a,b]
         [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y] | users rotate <name> | users delete <name> | audit [--limit N]
-        [--user U] [--action A] | config | vault history <ns> <key> | vault restore <ns>
-        <key> <version> | vault rewrap stage|commit|abort <user>
+        [--user U] [--action A] | config | config list|get <KEY>|set <KEY> <VALUE>|unset <KEY>
+        | vault history <ns> <key> | vault restore <ns> <key> <version> | vault rewrap stage|commit|abort <user>
 
 env:    RUSTYMIND_URL (default http://127.0.0.1:8000), RUSTYMIND_TOKEN (required)
 "#
@@ -682,6 +683,93 @@ async fn run(
                 );
             }
             Ok(())
+        }
+        "config"
+            if args
+                .first()
+                .is_some_and(|a| matches!(a.as_str(), "list" | "get" | "set" | "unset")) =>
+        {
+            let sub = positional(&mut args).unwrap_or_default();
+            match sub.as_str() {
+                "list" => {
+                    finish(&args)?;
+                    let v = call!("admin_settings", json!({})).await?;
+                    println!(
+                        "settings file: {} (writable: {})",
+                        v["file"].as_str().unwrap_or("?"),
+                        v["writable"]
+                    );
+                    for s in v["settings"].as_array().cloned().unwrap_or_default() {
+                        println!(
+                            "{:<28} {:<7} {}{}  {}",
+                            s["name"].as_str().unwrap_or(""),
+                            s["source"].as_str().unwrap_or(""),
+                            if s["restart"] == true {
+                                "[restart] "
+                            } else {
+                                ""
+                            },
+                            if s["pending_restart"] == true {
+                                "[RESTART PENDING] "
+                            } else {
+                                ""
+                            },
+                            s["value"].as_str().unwrap_or("")
+                        );
+                    }
+                    Ok(())
+                }
+                "get" => {
+                    let key = positional(&mut args).ok_or("usage: rmctl config get <KEY>")?;
+                    finish(&args)?;
+                    let v = call!("admin_settings", json!({})).await?;
+                    let found = v["settings"]
+                        .as_array()
+                        .and_then(|a| a.iter().find(|s| s["name"] == key.as_str()).cloned())
+                        .ok_or_else(|| {
+                            format!("{key} is not an editable setting (rmctl config list)")
+                        })?;
+                    println!("{}", found["value"].as_str().unwrap_or(""));
+                    Ok(())
+                }
+                "set" => {
+                    let key =
+                        positional(&mut args).ok_or("usage: rmctl config set <KEY> <VALUE>")?;
+                    // The value is the next argument as given (it may be empty, or start with '-').
+                    let value = if args.is_empty() {
+                        return Err("usage: rmctl config set <KEY> <VALUE>".into());
+                    } else {
+                        args.remove(0)
+                    };
+                    finish(&args)?;
+                    let v = call!("admin_setting_set", json!({"key": key, "value": value})).await?;
+                    println!(
+                        "{} saved{}",
+                        key,
+                        if v["restart_required"] == true {
+                            " - a restart is needed for it to take effect"
+                        } else {
+                            ""
+                        }
+                    );
+                    Ok(())
+                }
+                _ => {
+                    let key = positional(&mut args).ok_or("usage: rmctl config unset <KEY>")?;
+                    finish(&args)?;
+                    let v = call!("admin_setting_unset", json!({"key": key})).await?;
+                    println!(
+                        "{} removed from the settings file{}",
+                        key,
+                        if v["restart_required"] == true {
+                            " - a restart is needed for it to take effect"
+                        } else {
+                            ""
+                        }
+                    );
+                    Ok(())
+                }
+            }
         }
         "config" => {
             let v = call!("admin_config", json!({})).await?;

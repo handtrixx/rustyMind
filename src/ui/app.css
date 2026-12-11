@@ -124,3 +124,7 @@ dialog pre { margin-bottom: 1rem; }
   .split { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: no-preference) { button { transition: border-color 120ms ease, background-color 120ms ease; } }
+
+/* the Settings table: inputs wide enough to read a list */
+.tablewrap td input[type="text"] { width: 100%; min-width: 16rem; }
+.tablewrap td input[type="number"] { width: 8rem; }

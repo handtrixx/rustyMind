@@ -41,7 +41,7 @@ a section whose module is off on the server is not shown at all.
 | Files | `dist` | see the file bundles you may sync, with revision, size and the manifest of each file |
 | Users | `admin` | create a user, change scopes and modules, rotate a token, delete a user |
 | Audit | `admin` | read the audit log, filtered by user or action |
-| Settings | `admin` | read the effective configuration; secrets show only whether they are set |
+| Settings | `admin` | change the run-time settings (checked, saved in the settings file, applied at once); read the rest of the configuration, where secrets show only whether they are set |
 | Tools | any | run any tool you may use from a form generated from its input schema |
 
 **Tokens are shown once.** When you create a user or rotate a token, the new token appears in a
@@ -70,7 +70,8 @@ changes.
 
 ## What the GUI does not do
 
-- It does not change the server's environment. Settings are read-only, because a restart is
-  needed to apply them. Edit `.env` and recreate the service.
+- It does not change the server's environment. The run-time settings can be edited on the Settings page
+  (see [Change settings at run time](settings.html)); everything else, such as ports, URLs and secrets,
+  stays in the environment.
 - It cannot manage users when the registry file is mounted read-only. The Users page then says
   so; see [Users and tokens](users.html).

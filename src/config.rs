@@ -3,6 +3,11 @@
 use std::env;
 
 fn env_str(key: &str, default: &str) -> String {
+    // A value in the settings file wins over the environment. A file value that is empty is a
+    // deliberate empty ("no hosts", "no repositories"), not "use the default".
+    if let Some(v) = crate::settings::overlay_get(key) {
+        return v.trim().to_string();
+    }
     let v = env::var(key).unwrap_or_default();
     let v = v.trim();
     if v.is_empty() {
@@ -101,6 +106,86 @@ fn oidc_from_env() -> anyhow::Result<Option<crate::oidc::OidcSettings>> {
     }))
 }
 
+/// The settings an operator changes while the service runs. They are read through [`Live`], so
+/// editing one (CLI, GUI, or the settings file) takes effect without a restart.
+#[derive(Debug, Clone, Default)]
+pub struct LiveSettings {
+    /// Repositories the write tools may commit to (`WRITE_REPOS`; the single-repo alias
+    /// `WRITE_REPO` is still read). A user also needs the repository in their `write_repos`.
+    pub write_repos: Vec<String>,
+    /// Hosts that may reach the vault (REST `/v1/vault/*` and the `vault_*` tools) and the
+    /// mirrors. Empty = every allowed host.
+    pub vault_hosts: Vec<String>,
+    /// Hosts that may reach the admin module. Empty = the vault hosts.
+    pub admin_hosts: Vec<String>,
+    /// OpenID Connect login for the web GUI (`OIDC_ISSUER` switches it on).
+    pub oidc: Option<crate::oidc::OidcSettings>,
+    /// Failed authentications per client address before it is blocked for the window.
+    pub auth_fail_limit: usize,
+    pub auth_fail_window_secs: u64,
+    /// File bundles the `dist` module serves (`name=owner/repo[:path]`).
+    pub dist_bundles: Vec<crate::dist::Bundle>,
+    /// Largest single file, and largest bundle, the `dist` module serves.
+    pub dist_max_file_bytes: u64,
+    pub dist_max_bundle_bytes: u64,
+}
+
+impl LiveSettings {
+    pub fn from_env() -> anyhow::Result<LiveSettings> {
+        let mut repos = env_list("WRITE_REPOS", "");
+        let single = env_str("WRITE_REPO", "");
+        if !single.is_empty() {
+            repos.push(single);
+        }
+        let mut write_repos: Vec<String> = Vec::new();
+        for r in repos {
+            let r = r.trim_end_matches('/').to_string();
+            if !write_repos.contains(&r) {
+                write_repos.push(r);
+            }
+        }
+        Ok(LiveSettings {
+            write_repos,
+            vault_hosts: env_list("VAULT_HOSTS", ""),
+            admin_hosts: env_list("ADMIN_HOSTS", ""),
+            oidc: oidc_from_env()?,
+            auth_fail_limit: env_usize("AUTH_FAIL_LIMIT", 20),
+            auth_fail_window_secs: env_u64("AUTH_FAIL_WINDOW_SECONDS", 300),
+            dist_bundles: crate::dist::parse_bundles(&env_list("DIST_BUNDLES", ""))
+                .map_err(|e| anyhow::anyhow!("DIST_BUNDLES: {e}"))?,
+            dist_max_file_bytes: env_u64("DIST_MAX_FILE_BYTES", 2 * 1024 * 1024),
+            dist_max_bundle_bytes: env_u64("DIST_MAX_BUNDLE_BYTES", 20 * 1024 * 1024),
+        })
+    }
+}
+
+/// A shared, swappable snapshot of [`LiveSettings`]. Every clone of the config holds the same
+/// cell, so one `set` is seen everywhere; a reader takes a snapshot and never blocks a writer.
+#[derive(Clone, Default)]
+pub struct Live(std::sync::Arc<std::sync::RwLock<std::sync::Arc<LiveSettings>>>);
+
+impl Live {
+    pub fn new(l: LiveSettings) -> Live {
+        Live(std::sync::Arc::new(std::sync::RwLock::new(
+            std::sync::Arc::new(l),
+        )))
+    }
+
+    pub fn get(&self) -> std::sync::Arc<LiveSettings> {
+        self.0.read().unwrap().clone()
+    }
+
+    pub fn set(&self, l: LiveSettings) {
+        *self.0.write().unwrap() = std::sync::Arc::new(l);
+    }
+}
+
+impl std::fmt::Debug for Live {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Live(..)")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     // --- Git source (Gitea) ---
@@ -113,10 +198,6 @@ pub struct Config {
     /// Token for writes. Separate from the read token so the read path can stay
     /// read-only forever. Unset => all write tools refuse.
     pub write_gitea_token: Option<String>,
-    /// The one repo write tools may touch (e.g. "acme/kb-main"). Unset => writes disabled.
-    /// Repositories the write tools may commit to (`WRITE_REPOS`; the single-repo alias
-    /// `WRITE_REPO` is still read). A user also needs the repository in their `write_repos`.
-    pub write_repos: Vec<String>,
     // --- Embeddings (any OpenAI-compatible endpoint) ---
     pub embed_url: String,
     /// Optional Bearer key for the embeddings endpoint (the deployed Python client
@@ -139,31 +220,18 @@ pub struct Config {
     pub users_file: String,
     /// SQLite file for the vault + audit tables.
     pub vault_db: String,
+    /// The settings file the CLI and the GUI edit (see `settings.rs`).
+    pub settings_file: String,
     pub allowed_hosts: Vec<String>,
+    /// The settings an operator edits at run time (see `settings.rs`), shared by every clone of
+    /// this config so a change applies everywhere at once.
+    pub live: Live,
     /// Modules enabled on this instance (see `modules.rs`). Default: all of them.
     pub modules: Vec<crate::modules::Module>,
-    /// Hosts that may reach the admin module and the web GUI's admin pages. Empty =
-    /// the same hosts as the vault (`VAULT_HOSTS`), and when that is empty too, every
-    /// allowed host.
-    pub admin_hosts: Vec<String>,
-    /// OpenID Connect login for the web GUI (`OIDC_ISSUER` switches it on).
-    pub oidc: Option<crate::oidc::OidcSettings>,
     /// Key that signs session cookies (`SESSION_SECRET`); random per start when unset.
     pub session_secret: Option<String>,
-    /// Failed authentications per client address before it is blocked for the window.
-    pub auth_fail_limit: usize,
-    pub auth_fail_window_secs: u64,
-    /// File bundles the `dist` module serves (`name=owner/repo[:path]`).
-    pub dist_bundles: Vec<crate::dist::Bundle>,
-    /// Largest single file, and largest bundle, the `dist` module serves.
-    pub dist_max_file_bytes: u64,
-    pub dist_max_bundle_bytes: u64,
     /// Serve the web GUI at `/ui`.
     pub ui_enabled: bool,
-    /// Hosts that may reach the vault (REST `/v1/vault/*` and the `vault_*` MCP
-    /// tools). Empty = every allowed host (default). Set it to a private-network-only
-    /// hostname to keep secrets off the public kb route.
-    pub vault_hosts: Vec<String>,
     pub port: u16,
     // --- Cleanup (deterministic staleness report) ---
     pub cleanup_stale_days: u64,
@@ -225,21 +293,6 @@ impl Config {
                     Some(v)
                 }
             },
-            write_repos: {
-                let mut repos = env_list("WRITE_REPOS", "");
-                let single = env_str("WRITE_REPO", "");
-                if !single.is_empty() {
-                    repos.push(single);
-                }
-                let mut out: Vec<String> = Vec::new();
-                for r in repos {
-                    let r = r.trim_end_matches('/').to_string();
-                    if !out.contains(&r) {
-                        out.push(r);
-                    }
-                }
-                out
-            },
             embed_url: env_str("EMBED_URL", "http://llama-embed:8080/v1/embeddings"),
             embed_api_key: {
                 let v = env_str("EMBED_API_KEY", "");
@@ -259,11 +312,13 @@ impl Config {
             mcp_path: env_str("MCP_PATH", "/mcp"),
             users_file: env_str("USERS_FILE", "/run/users.json"),
             vault_db: env_str("VAULT_DB", "/data/vault.sqlite3"),
+            settings_file: env_str(
+                "SETTINGS_FILE",
+                &crate::settings::default_path(&env_str("VAULT_DB", "/data/vault.sqlite3")),
+            ),
             allowed_hosts: env_list("ALLOWED_HOSTS", "localhost,127.0.0.1"),
-            vault_hosts: env_list("VAULT_HOSTS", ""),
-            admin_hosts: env_list("ADMIN_HOSTS", ""),
+            live: Live::new(LiveSettings::from_env()?),
             ui_enabled: env_bool("UI_ENABLED", true),
-            oidc: oidc_from_env()?,
             session_secret: {
                 let v = env_str("SESSION_SECRET", "");
                 if v.is_empty() {
@@ -272,12 +327,6 @@ impl Config {
                     Some(v)
                 }
             },
-            auth_fail_limit: env_usize("AUTH_FAIL_LIMIT", 20),
-            auth_fail_window_secs: env_u64("AUTH_FAIL_WINDOW_SECONDS", 300),
-            dist_bundles: crate::dist::parse_bundles(&env_list("DIST_BUNDLES", ""))
-                .map_err(|e| anyhow::anyhow!("DIST_BUNDLES: {e}"))?,
-            dist_max_file_bytes: env_u64("DIST_MAX_FILE_BYTES", 2 * 1024 * 1024),
-            dist_max_bundle_bytes: env_u64("DIST_MAX_BUNDLE_BYTES", 20 * 1024 * 1024),
             modules: {
                 let names = env_list("MODULES", "");
                 if names.is_empty() {
@@ -368,8 +417,28 @@ impl Config {
         )
     }
 
+    /// The current live settings (a snapshot).
+    pub fn live_settings(&self) -> std::sync::Arc<LiveSettings> {
+        self.live.get()
+    }
+
+    /// A config whose live settings are `f(default)`: for tests.
+    #[cfg(test)]
+    pub fn with_live(f: impl FnOnce(&mut LiveSettings)) -> Config {
+        let mut l = LiveSettings::default();
+        f(&mut l);
+        Config {
+            live: Live::new(l),
+            ..Default::default()
+        }
+    }
+
+    pub fn write_repos(&self) -> Vec<String> {
+        self.live.get().write_repos.clone()
+    }
+
     pub fn writes_enabled(&self) -> bool {
-        self.write_gitea_token.is_some() && !self.write_repos.is_empty()
+        self.write_gitea_token.is_some() && !self.live.get().write_repos.is_empty()
     }
 
     pub fn module_enabled(&self, m: crate::modules::Module) -> bool {
@@ -377,18 +446,19 @@ impl Config {
     }
 
     /// The host allow-list that applies to a module (empty = no extra restriction).
-    pub fn hosts_for(&self, m: crate::modules::Module) -> &[String] {
+    pub fn hosts_for(&self, m: crate::modules::Module) -> Vec<String> {
         use crate::modules::Module;
+        let l = self.live.get();
         match m {
-            Module::Vault | Module::Mirror => &self.vault_hosts,
+            Module::Vault | Module::Mirror => l.vault_hosts.clone(),
             Module::Admin => {
-                if self.admin_hosts.is_empty() {
-                    &self.vault_hosts
+                if l.admin_hosts.is_empty() {
+                    l.vault_hosts.clone()
                 } else {
-                    &self.admin_hosts
+                    l.admin_hosts.clone()
                 }
             }
-            Module::KbRead | Module::KbWrite | Module::Dist => &[],
+            Module::KbRead | Module::KbWrite | Module::Dist => Vec::new(),
         }
     }
 
@@ -396,6 +466,7 @@ impl Config {
     /// A secret is reported only as set or unset, never by value or length. A unit test
     /// keeps this list in step with every variable the code reads.
     pub fn describe(&self) -> Vec<(&'static str, String, bool, bool)> {
+        let live = self.live.get();
         let plain = |n: &'static str, v: String| (n, v.clone(), false, !v.is_empty());
         let secret = |n: &'static str, set: bool| {
             (
@@ -417,7 +488,7 @@ impl Config {
             plain("GIT_REF", self.git_ref.clone()),
             plain("GIT_PREFIX", self.git_prefix.clone()),
             secret("WRITE_GITEA_TOKEN", self.write_gitea_token.is_some()),
-            plain("WRITE_REPOS", list(&self.write_repos)),
+            plain("WRITE_REPOS", list(&live.write_repos)),
             plain("WRITE_REPO", "(alias of WRITE_REPOS)".to_string()),
             plain("EMBED_URL", self.embed_url.clone()),
             secret("EMBED_API_KEY", self.embed_api_key.is_some()),
@@ -431,6 +502,7 @@ impl Config {
             plain("MCP_PATH", self.mcp_path.clone()),
             plain("USERS_FILE", self.users_file.clone()),
             plain("VAULT_DB", self.vault_db.clone()),
+            plain("SETTINGS_FILE", self.settings_file.clone()),
             plain("ALLOWED_HOSTS", list(&self.allowed_hosts)),
             plain(
                 "MODULES",
@@ -440,100 +512,100 @@ impl Config {
                     .collect::<Vec<_>>()
                     .join(","),
             ),
-            plain("ADMIN_HOSTS", list(&self.admin_hosts)),
+            plain("ADMIN_HOSTS", list(&live.admin_hosts)),
             plain("UI_ENABLED", self.ui_enabled.to_string()),
             plain(
                 "OIDC_ISSUER",
-                self.oidc
+                live.oidc
                     .as_ref()
                     .map(|o| o.issuer.clone())
                     .unwrap_or_default(),
             ),
             plain(
                 "OIDC_CLIENT_ID",
-                self.oidc
+                live.oidc
                     .as_ref()
                     .map(|o| o.client_id.clone())
                     .unwrap_or_default(),
             ),
             secret(
                 "OIDC_CLIENT_SECRET",
-                self.oidc
+                live.oidc
                     .as_ref()
                     .is_some_and(|o| o.client_secret.is_some()),
             ),
             plain(
                 "OIDC_REDIRECT_URL",
-                self.oidc
+                live.oidc
                     .as_ref()
                     .map(|o| o.redirect_url.clone())
                     .unwrap_or_default(),
             ),
             plain(
                 "OIDC_SCOPES",
-                self.oidc
+                live.oidc
                     .as_ref()
                     .map(|o| o.scopes.join(","))
                     .unwrap_or_default(),
             ),
             plain(
                 "OIDC_REQUIRE_AMR",
-                self.oidc
+                live.oidc
                     .as_ref()
                     .map(|o| o.require_amr.join(","))
                     .unwrap_or_default(),
             ),
             plain(
                 "OIDC_REQUIRE_ACR",
-                self.oidc
+                live.oidc
                     .as_ref()
                     .map(|o| o.require_acr.join(","))
                     .unwrap_or_default(),
             ),
             plain(
                 "OIDC_SESSION_SECONDS",
-                self.oidc
+                live.oidc
                     .as_ref()
                     .map(|o| o.session_secs.to_string())
                     .unwrap_or_default(),
             ),
             plain(
                 "OIDC_IDLE_SECONDS",
-                self.oidc
+                live.oidc
                     .as_ref()
                     .map(|o| o.idle_secs.to_string())
                     .unwrap_or_default(),
             ),
             plain(
                 "OIDC_STEPUP_SECONDS",
-                self.oidc
+                live.oidc
                     .as_ref()
                     .map(|o| o.stepup_secs.to_string())
                     .unwrap_or_default(),
             ),
             plain(
                 "OIDC_ALLOW_INSECURE_ISSUER",
-                self.oidc
+                live.oidc
                     .as_ref()
                     .map(|o| o.allow_insecure_issuer.to_string())
                     .unwrap_or_default(),
             ),
             plain(
                 "OIDC_FORCE_LOGIN",
-                self.oidc
+                live.oidc
                     .as_ref()
                     .map(|o| o.force_login.to_string())
                     .unwrap_or_default(),
             ),
             secret("SESSION_SECRET", self.session_secret.is_some()),
-            plain("AUTH_FAIL_LIMIT", self.auth_fail_limit.to_string()),
+            plain("AUTH_FAIL_LIMIT", live.auth_fail_limit.to_string()),
             plain(
                 "AUTH_FAIL_WINDOW_SECONDS",
-                self.auth_fail_window_secs.to_string(),
+                live.auth_fail_window_secs.to_string(),
             ),
             plain(
                 "DIST_BUNDLES",
-                self.dist_bundles
+                live.dist_bundles
                     .iter()
                     .map(|b| {
                         if b.path.is_empty() {
@@ -545,12 +617,12 @@ impl Config {
                     .collect::<Vec<_>>()
                     .join(","),
             ),
-            plain("DIST_MAX_FILE_BYTES", self.dist_max_file_bytes.to_string()),
+            plain("DIST_MAX_FILE_BYTES", live.dist_max_file_bytes.to_string()),
             plain(
                 "DIST_MAX_BUNDLE_BYTES",
-                self.dist_max_bundle_bytes.to_string(),
+                live.dist_max_bundle_bytes.to_string(),
             ),
-            plain("VAULT_HOSTS", list(&self.vault_hosts)),
+            plain("VAULT_HOSTS", list(&live.vault_hosts)),
             plain("PORT", self.port.to_string()),
             plain("CLEANUP_STALE_DAYS", self.cleanup_stale_days.to_string()),
             plain(
@@ -651,12 +723,11 @@ mod tests {
     #[test]
     fn hosts_for_falls_back_from_admin_to_vault() {
         use crate::modules::Module;
-        let mut c = Config {
-            vault_hosts: vec!["v.example.com".into()],
-            ..Default::default()
-        };
+        let c = Config::with_live(|l| l.vault_hosts = vec!["v.example.com".into()]);
         assert_eq!(c.hosts_for(Module::Admin), ["v.example.com".to_string()]);
-        c.admin_hosts = vec!["a.example.com".into()];
+        let mut l = (*c.live_settings()).clone();
+        l.admin_hosts = vec!["a.example.com".into()];
+        c.live.set(l);
         assert_eq!(c.hosts_for(Module::Admin), ["a.example.com".to_string()]);
         assert_eq!(c.hosts_for(Module::Vault), ["v.example.com".to_string()]);
         assert!(c.hosts_for(Module::KbRead).is_empty());

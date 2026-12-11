@@ -39,8 +39,9 @@ so a stolen session cannot show secrets for long. Keep `ADMIN_HOSTS` on a privat
 
 ## Choosing what an instance serves
 
-`MODULES` limits the instance to some [modules](modules.html), for example `MODULES=kb-read` for a
-read-only knowledge-base server. `UI_ENABLED=false` removes the web GUI. Check the result with
+The choices an operator makes are [settings you change while it runs](settings.html), not environment
+variables: `rmctl config set MODULES kb-read` limits the instance to some [modules](modules.html), for
+example a read-only knowledge-base server (a restart applies it). `UI_ENABLED=false` removes the web GUI. Check the result with
 `rmctl modules` and, as an admin, the Settings page or `rmctl config`.
 
 ## Managing users from the service

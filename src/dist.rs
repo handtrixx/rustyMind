@@ -248,8 +248,8 @@ impl RustyMind {
         principal: &crate::identity::Principal,
         name: &str,
     ) -> Result<Bundle, String> {
-        let b = self
-            .cfg
+        let live = self.cfg.live_settings();
+        let b = live
             .dist_bundles
             .iter()
             .find(|b| b.name == name)
@@ -267,10 +267,11 @@ impl RustyMind {
             .await
             .map_err(|e| format!("{}: {e:#}", b.repo))?
             .ok_or_else(|| format!("{}: the repository has no commits yet", b.repo))?;
+        let live = self.cfg.live_settings();
         let (path, max_file, max_bundle) = (
             b.path.clone(),
-            self.cfg.dist_max_file_bytes,
-            self.cfg.dist_max_bundle_bytes,
+            live.dist_max_file_bytes,
+            live.dist_max_bundle_bytes,
         );
         tokio::task::spawn_blocking(move || {
             snapshot_from_archive(&raw, &path, max_file, max_bundle)
@@ -291,7 +292,8 @@ impl RustyMind {
             Err(e) => return error_json(&e),
         };
         let mut out = Vec::new();
-        for b in &self.cfg.dist_bundles {
+        let live = self.cfg.live_settings();
+        for b in &live.dist_bundles {
             if !principal.may_use_bundle(&b.name) {
                 continue;
             }

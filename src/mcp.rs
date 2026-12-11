@@ -42,6 +42,8 @@ pub struct RustyMind {
     pub kbmirror: Arc<KbMirror>,
     pub registry: Arc<Registry>,
     pub cfg: Config,
+    /// The runtime settings (edited through the admin tools).
+    pub settings: Arc<crate::settings::Settings>,
     /// The endpoint this instance serves: `None` = every enabled module (`/mcp`),
     /// `Some(m)` = only that module (`/mcp/<module>`).
     pub scope: Option<Module>,
@@ -574,7 +576,8 @@ impl RustyMind {
         let Some(writer) = &self.writer else {
             return error_json("writes are disabled on this instance");
         };
-        let repo = match resolve_write_repo(&self.cfg.write_repos, &principal, p.repo.as_deref()) {
+        let repo = match resolve_write_repo(&self.cfg.write_repos(), &principal, p.repo.as_deref())
+        {
             Ok(r) => r,
             Err(e) => return error_json(&e),
         };
@@ -616,7 +619,8 @@ impl RustyMind {
         let Some(writer) = &self.writer else {
             return error_json("writes are disabled on this instance");
         };
-        let repo = match resolve_write_repo(&self.cfg.write_repos, &principal, p.repo.as_deref()) {
+        let repo = match resolve_write_repo(&self.cfg.write_repos(), &principal, p.repo.as_deref())
+        {
             Ok(r) => r,
             Err(e) => return error_json(&e),
         };
@@ -660,7 +664,8 @@ impl RustyMind {
         let Some(writer) = &self.writer else {
             return error_json("writes are disabled on this instance");
         };
-        let repo = match resolve_write_repo(&self.cfg.write_repos, &principal, p.repo.as_deref()) {
+        let repo = match resolve_write_repo(&self.cfg.write_repos(), &principal, p.repo.as_deref())
+        {
             Ok(r) => r,
             Err(e) => return error_json(&e),
         };
@@ -1075,6 +1080,9 @@ impl RustyMind {
             "admin_user_delete" => run!(admin_user_delete),
             "admin_audit" => run!(admin_audit),
             "admin_config" => run!(admin_config, none),
+            "admin_settings" => run!(admin_settings, none),
+            "admin_setting_set" => run!(admin_setting_set),
+            "admin_setting_unset" => run!(admin_setting_unset),
             other => Err(format!("unknown tool {other:?}")),
         }
     }

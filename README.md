@@ -25,6 +25,8 @@ limits:
   hashes and file modes; `rmctl sync` writes them to a host, verified and atomic.
 - **Sign-in for people** with OpenID Connect (any provider), session cookies with CSRF protection,
   step-up before secrets are shown, and a throttle on failed logins.
+- **Settings you change while it runs**: a settings file edited by `rmctl config` or the GUI, validated
+  and applied live, instead of environment variables.
 - **Web GUI** at `/ui`: search and edit pages, manage secrets and versions, users, audit log,
   settings, and a form for every tool.
 
