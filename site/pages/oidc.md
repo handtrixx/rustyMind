@@ -34,8 +34,8 @@ Register a client for rustyMind at your provider:
 - **Redirect URI:** `https://kb.example.com/auth/callback`, exactly.
 - **Scopes:** `openid` and `email`.
 - In Keycloak: create the client in your realm, turn on client authentication, enable the standard
-  flow only, set the redirect URI, and set the PKCE method to `S256`. Require a second factor in the
-  realm's browser authentication flow for the users who should reach the vault.
+  flow only, set the redirect URI, and set the PKCE method to `S256`. To require a second factor for
+  this client only, see [Require multi-factor authentication](#require-multi-factor-authentication).
 
 ## Configure rustyMind
 
@@ -88,7 +88,26 @@ one identity cannot map to two users.
 
 ## Require multi-factor authentication
 
-Multi-factor authentication is enforced at the provider. If your provider says in the ID token how a
+Multi-factor authentication is enforced at the provider, in the login flow of the client you registered
+for rustyMind. A provider reuses an existing single-sign-on session without running that flow again, so
+set `OIDC_FORCE_LOGIN=true`: every sign-in then starts fresh at the provider (`prompt=login`,
+`max_age=0`), the flow with the second factor runs, and rustyMind checks the authentication time in
+the ID token. **Keycloak recipe**, checked against Keycloak 26 with a real browser login. Do this for this client only,
+so no other application in the realm changes:
+
+1. Copy the realm's `browser` authentication flow to a new flow, for example `browser-rustymind`.
+2. In the copy, set the `Cookie` execution to Disabled, set `Browser - Conditional 2FA` to Required,
+   and inside it disable both conditions and the recovery-code form and set `OTP Form` to Required.
+3. In the client's Advanced settings, under authentication flow overrides, bind the browser flow to
+   the copy.
+4. Set `OIDC_FORCE_LOGIN=true` in rustyMind.
+
+A person who has no authenticator yet is taken through the one-time-code setup at their first login;
+afterwards every sign-in asks for the password and a code, a wrong code is refused, and an existing
+single-sign-on session at Keycloak does not skip it. Keycloak does not put an `amr` claim into the ID
+token by default, so the flow, not `OIDC_REQUIRE_AMR`, is what enforces the second factor there.
+
+If your provider says in the ID token how a
 person authenticated, rustyMind can check it too:
 
 - `OIDC_REQUIRE_AMR=otp,mfa` accepts a login only when the token's `amr` claim contains one of

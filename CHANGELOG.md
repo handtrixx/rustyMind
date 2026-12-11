@@ -23,7 +23,8 @@ All notable changes to rustyMind are listed here, newest first. Versions follow 
   identity must be listed in a user's `oidc` field (`sub:` or verified `email:`). Signed HttpOnly
   session cookies (`SESSION_SECRET`), CSRF header and origin check, sessions valid on `/v1/*` only, and
   step-up: showing a secret, changing access or managing users needs a recent authentication
-  (`OIDC_STEPUP_SECONDS`). Optional `OIDC_REQUIRE_AMR` / `OIDC_REQUIRE_ACR`. `rmctl users set --oidc`.
+  (`OIDC_STEPUP_SECONDS`). Optional `OIDC_REQUIRE_AMR` / `OIDC_REQUIRE_ACR`, and `OIDC_FORCE_LOGIN` to
+  make every sign-in authenticate afresh at the provider. `rmctl users set --oidc`.
 - Throttle for failed authentication per client address (`AUTH_FAIL_LIMIT`,
   `AUTH_FAIL_WINDOW_SECONDS`): 429 with `Retry-After`. New audit actions `oidc-login`, `oidc-denied`,
   `oidc-logout`, `stepup-required`.

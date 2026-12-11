@@ -97,6 +97,7 @@ fn oidc_from_env() -> anyhow::Result<Option<crate::oidc::OidcSettings>> {
         idle_secs: env_u64("OIDC_IDLE_SECONDS", 1800),
         stepup_secs: env_u64("OIDC_STEPUP_SECONDS", 600),
         allow_insecure_issuer,
+        force_login: env_bool("OIDC_FORCE_LOGIN", false),
     }))
 }
 
@@ -515,6 +516,13 @@ impl Config {
                 self.oidc
                     .as_ref()
                     .map(|o| o.allow_insecure_issuer.to_string())
+                    .unwrap_or_default(),
+            ),
+            plain(
+                "OIDC_FORCE_LOGIN",
+                self.oidc
+                    .as_ref()
+                    .map(|o| o.force_login.to_string())
                     .unwrap_or_default(),
             ),
             secret("SESSION_SECRET", self.session_secret.is_some()),

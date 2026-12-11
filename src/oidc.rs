@@ -71,6 +71,10 @@ pub struct OidcSettings {
     pub stepup_secs: u64,
     /// Allow an `http://` issuer that is not localhost (test identity providers only).
     pub allow_insecure_issuer: bool,
+    /// Ask the provider to authenticate the person again at every sign-in (`prompt=login`,
+    /// `max_age=0`), even when the browser has a single-sign-on session there. Needed when the
+    /// provider's login flow for this client is what enforces the second factor.
+    pub force_login: bool,
 }
 
 impl OidcSettings {
@@ -524,6 +528,7 @@ impl Oidc {
         ret: &str,
         reauth: bool,
     ) -> Result<(String, String), String> {
+        let reauth = reauth || self.settings.force_login;
         let d = self.discovery().await?;
         let st = LoginState {
             state: random_token(24),
