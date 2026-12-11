@@ -1,0 +1,333 @@
+//! Modules: groups of tools that are enabled per instance, per endpoint and per user.
+//!
+//! Every tool belongs to exactly one module. The table below is the single source of
+//! truth: the server filters `tools/list` and enforces calls with it, the REST door
+//! (`/v1/tools`) and the web GUI read it, and the documentation generator parses it
+//! (keep the `("tool", Module::X)` tuple form so `tools/build_site.py` can read it).
+//!
+//! A tool is usable when ALL of these hold:
+//!   1. its module is enabled on the instance (`MODULES`),
+//!   2. the endpoint serves it (`/mcp` serves every enabled module, `/mcp/<module>` one),
+//!   3. the user may use the module (`modules` in the registry; empty = all),
+//!   4. the user is an admin when the module requires it,
+//!   5. the request arrived on a host that may reach the module (`VAULT_HOSTS` for the
+//!      vault and mirrors, `ADMIN_HOSTS` for admin).
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Module {
+    KbRead,
+    KbWrite,
+    Vault,
+    Mirror,
+    Admin,
+}
+
+/// (module, name, one-line description, admin-only)
+pub const MODULES: &[(Module, &str, &str, bool)] = &[
+    (
+        Module::KbRead,
+        "kb-read",
+        "Search, list, read and grep the knowledge base, within the user's read scope.",
+        false,
+    ),
+    (
+        Module::KbWrite,
+        "kb-write",
+        "Create, update and archive knowledge-base pages through the audited write point.",
+        false,
+    ),
+    (
+        Module::Vault,
+        "vault",
+        "Store, read, version, restore and share secrets in encrypted namespaces.",
+        false,
+    ),
+    (
+        Module::Mirror,
+        "mirror",
+        "Run the optional one-way mirrors (vault to Vaultwarden, knowledge-base repos to a remote).",
+        true,
+    ),
+    (
+        Module::Admin,
+        "admin",
+        "Manage users and tokens, read the audit log and the effective configuration.",
+        true,
+    ),
+];
+
+/// Every tool and the module it belongs to.
+pub const TOOL_MODULES: &[(&str, Module)] = &[
+    ("semantic_search", Module::KbRead),
+    ("list_memories", Module::KbRead),
+    ("kb_read_page", Module::KbRead),
+    ("kb_browse", Module::KbRead),
+    ("kb_grep", Module::KbRead),
+    ("semantic_status", Module::KbRead),
+    ("kb_cleanup_report", Module::KbRead),
+    ("kb_new", Module::KbWrite),
+    ("kb_update", Module::KbWrite),
+    ("kb_archive", Module::KbWrite),
+    ("kb_scan", Module::KbWrite),
+    ("vault_put", Module::Vault),
+    ("vault_get", Module::Vault),
+    ("vault_list", Module::Vault),
+    ("vault_delete", Module::Vault),
+    ("vault_history", Module::Vault),
+    ("vault_restore", Module::Vault),
+    ("vault_grant", Module::Vault),
+    ("vault_revoke", Module::Vault),
+    ("vault_mirror", Module::Mirror),
+    ("kb_mirror", Module::Mirror),
+    ("admin_users", Module::Admin),
+    ("admin_user_set", Module::Admin),
+    ("admin_user_rotate", Module::Admin),
+    ("admin_user_delete", Module::Admin),
+    ("admin_audit", Module::Admin),
+    ("admin_config", Module::Admin),
+    ("vault_rewrap", Module::Admin),
+];
+
+impl Module {
+    pub fn all() -> Vec<Module> {
+        MODULES.iter().map(|m| m.0).collect()
+    }
+
+    pub fn name(self) -> &'static str {
+        MODULES
+            .iter()
+            .find(|m| m.0 == self)
+            .map(|m| m.1)
+            .unwrap_or("?")
+    }
+
+    pub fn requires_admin(self) -> bool {
+        MODULES.iter().find(|m| m.0 == self).is_some_and(|m| m.3)
+    }
+
+    pub fn parse(name: &str) -> Option<Module> {
+        let n = name.trim().to_lowercase().replace('_', "-");
+        MODULES.iter().find(|m| m.1 == n).map(|m| m.0)
+    }
+
+    /// Tools of this module, in table order.
+    pub fn tools(self) -> Vec<&'static str> {
+        TOOL_MODULES
+            .iter()
+            .filter(|t| t.1 == self)
+            .map(|t| t.0)
+            .collect()
+    }
+}
+
+pub fn module_of(tool: &str) -> Option<Module> {
+    TOOL_MODULES.iter().find(|t| t.0 == tool).map(|t| t.1)
+}
+
+/// Parse and validate a list of module names. Unknown names are an error, so a typo in
+/// `MODULES` or in the registry fails loudly instead of silently disabling a module.
+pub fn parse_list(names: &[String]) -> Result<Vec<Module>, String> {
+    let mut out = Vec::new();
+    for n in names {
+        let m = Module::parse(n).ok_or_else(|| {
+            format!(
+                "unknown module {n:?} (known: {})",
+                MODULES.iter().map(|m| m.1).collect::<Vec<_>>().join(", ")
+            )
+        })?;
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    Ok(out)
+}
+
+/// The gate behind `tools/list`, MCP calls and the REST door, as a pure function.
+///
+/// `host` is the request's `Host` header. Rules, in order: the tool exists; its module is
+/// enabled on the instance; the endpoint serves it; the user may use the module (and is
+/// an admin where the module requires it); the host may reach the module.
+pub fn check_tool(
+    cfg: &crate::config::Config,
+    scope: Option<Module>,
+    principal: Option<&crate::identity::Principal>,
+    host: Option<&str>,
+    tool: &str,
+) -> Result<(), String> {
+    let module = module_of(tool).ok_or_else(|| format!("unknown tool {tool:?}"))?;
+    if !cfg.module_enabled(module) {
+        return Err(format!(
+            "module {} is not enabled on this server",
+            module.name()
+        ));
+    }
+    if scope.is_some_and(|s| s != module) {
+        return Err(format!(
+            "tool {tool} is not served on this endpoint (module {})",
+            module.name()
+        ));
+    }
+    let principal =
+        principal.ok_or_else(|| "unauthenticated: no principal for this request".to_string())?;
+    if !principal.may_use(module) {
+        return Err(format!("you may not use the {} module", module.name()));
+    }
+    let hosts = cfg.hosts_for(module);
+    if !hosts.is_empty() && !host.is_some_and(|h| crate::config::host_matches(h, hosts)) {
+        return Err(format!(
+            "the {} module is not served on this host",
+            module.name()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::identity::Principal;
+
+    fn cfg_all() -> Config {
+        Config {
+            modules: Module::all(),
+            ..Default::default()
+        }
+    }
+
+    fn user(admin: bool, mods: &[Module]) -> Principal {
+        Principal {
+            name: "u".into(),
+            admin,
+            collections: vec![],
+            write_repos: vec![],
+            modules: mods.to_vec(),
+        }
+    }
+
+    #[test]
+    fn gate_rules_in_order() {
+        let cfg = cfg_all();
+        let u = user(false, &[]);
+        let a = user(true, &[]);
+        // open user: kb and vault yes, admin-only modules no
+        assert!(check_tool(&cfg, None, Some(&u), None, "semantic_search").is_ok());
+        assert!(check_tool(&cfg, None, Some(&u), None, "vault_get").is_ok());
+        assert!(check_tool(&cfg, None, Some(&u), None, "admin_users")
+            .unwrap_err()
+            .contains("may not use"));
+        assert!(check_tool(&cfg, None, Some(&u), None, "kb_mirror").is_err());
+        assert!(check_tool(&cfg, None, Some(&a), None, "admin_users").is_ok());
+        // unknown tool, no principal
+        assert!(check_tool(&cfg, None, Some(&a), None, "nope")
+            .unwrap_err()
+            .contains("unknown tool"));
+        assert!(check_tool(&cfg, None, None, None, "semantic_search")
+            .unwrap_err()
+            .contains("unauthenticated"));
+    }
+
+    #[test]
+    fn instance_endpoint_and_user_restrictions() {
+        // module disabled on the instance
+        let off = Config {
+            modules: vec![Module::KbRead],
+            ..Default::default()
+        };
+        let a = user(true, &[]);
+        assert!(check_tool(&off, None, Some(&a), None, "semantic_search").is_ok());
+        assert!(check_tool(&off, None, Some(&a), None, "vault_get")
+            .unwrap_err()
+            .contains("not enabled"));
+        // scoped endpoint serves one module only
+        let cfg = cfg_all();
+        assert!(check_tool(
+            &cfg,
+            Some(Module::KbRead),
+            Some(&a),
+            None,
+            "semantic_search"
+        )
+        .is_ok());
+        assert!(
+            check_tool(&cfg, Some(Module::KbRead), Some(&a), None, "vault_get")
+                .unwrap_err()
+                .contains("not served on this endpoint")
+        );
+        // a user limited to kb-read cannot call kb-write or vault tools, even as admin
+        let ro = user(true, &[Module::KbRead]);
+        assert!(check_tool(&cfg, None, Some(&ro), None, "kb_grep").is_ok());
+        assert!(check_tool(&cfg, None, Some(&ro), None, "kb_new").is_err());
+        assert!(check_tool(&cfg, None, Some(&ro), None, "admin_users").is_err());
+    }
+
+    #[test]
+    fn host_gates_apply_per_module() {
+        let cfg = Config {
+            modules: Module::all(),
+            vault_hosts: vec!["vault.internal.example.com".into()],
+            ..Default::default()
+        };
+        let a = user(true, &[]);
+        let pub_host = Some("kb.example.com");
+        let int_host = Some("vault.internal.example.com");
+        assert!(
+            check_tool(&cfg, None, Some(&a), pub_host, "semantic_search").is_ok(),
+            "kb stays public"
+        );
+        assert!(check_tool(&cfg, None, Some(&a), pub_host, "vault_get")
+            .unwrap_err()
+            .contains("not served on this host"));
+        assert!(check_tool(&cfg, None, Some(&a), int_host, "vault_get").is_ok());
+        // admin falls back to the vault hosts until ADMIN_HOSTS says otherwise
+        assert!(check_tool(&cfg, None, Some(&a), pub_host, "admin_users").is_err());
+        assert!(check_tool(&cfg, None, Some(&a), int_host, "admin_users").is_ok());
+        let cfg2 = Config {
+            admin_hosts: vec!["admin.example.com".into()],
+            ..cfg
+        };
+        assert!(check_tool(&cfg2, None, Some(&a), int_host, "admin_users").is_err());
+        assert!(check_tool(
+            &cfg2,
+            None,
+            Some(&a),
+            Some("admin.example.com:8443"),
+            "admin_users"
+        )
+        .is_ok());
+        // no Host header at all fails closed where a gate exists
+        assert!(check_tool(&cfg2, None, Some(&a), None, "vault_get").is_err());
+    }
+
+    #[test]
+    fn every_tool_has_exactly_one_module() {
+        let mut seen = std::collections::HashSet::new();
+        for (t, _) in TOOL_MODULES {
+            assert!(seen.insert(*t), "tool {t} listed twice");
+        }
+        for m in Module::all() {
+            assert!(!m.tools().is_empty(), "module {} has no tools", m.name());
+        }
+    }
+
+    #[test]
+    fn names_roundtrip_and_typos_fail() {
+        for m in Module::all() {
+            assert_eq!(Module::parse(m.name()), Some(m));
+        }
+        assert_eq!(Module::parse("KB_READ"), Some(Module::KbRead));
+        assert!(parse_list(&["vault".into(), "valt".into()]).is_err());
+        assert_eq!(
+            parse_list(&["vault".into(), "vault".into()]).unwrap(),
+            vec![Module::Vault]
+        );
+    }
+
+    #[test]
+    fn admin_modules_require_admin() {
+        assert!(Module::Admin.requires_admin());
+        assert!(Module::Mirror.requires_admin());
+        assert!(!Module::KbRead.requires_admin());
+        assert!(!Module::Vault.requires_admin());
+    }
+}

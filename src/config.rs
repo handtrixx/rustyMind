@@ -92,6 +92,14 @@ pub struct Config {
     /// SQLite file for the vault + audit tables.
     pub vault_db: String,
     pub allowed_hosts: Vec<String>,
+    /// Modules enabled on this instance (see `modules.rs`). Default: all of them.
+    pub modules: Vec<crate::modules::Module>,
+    /// Hosts that may reach the admin module and the web GUI's admin pages. Empty =
+    /// the same hosts as the vault (`VAULT_HOSTS`), and when that is empty too, every
+    /// allowed host.
+    pub admin_hosts: Vec<String>,
+    /// Serve the web GUI at `/ui`.
+    pub ui_enabled: bool,
     /// Hosts that may reach the vault (REST `/v1/vault/*` and the `vault_*` MCP
     /// tools). Empty = every allowed host (default). Set it to a private-network-only
     /// hostname to keep secrets off the public kb route.
@@ -186,6 +194,17 @@ impl Config {
             vault_db: env_str("VAULT_DB", "/data/vault.sqlite3"),
             allowed_hosts: env_list("ALLOWED_HOSTS", "localhost,127.0.0.1"),
             vault_hosts: env_list("VAULT_HOSTS", ""),
+            admin_hosts: env_list("ADMIN_HOSTS", ""),
+            ui_enabled: env_bool("UI_ENABLED", true),
+            modules: {
+                let names = env_list("MODULES", "");
+                if names.is_empty() {
+                    crate::modules::Module::all()
+                } else {
+                    crate::modules::parse_list(&names)
+                        .map_err(|e| anyhow::anyhow!("MODULES: {e}"))?
+                }
+            },
             port: env_u64("PORT", 8000) as u16,
             cleanup_stale_days: env_u64("CLEANUP_STALE_DAYS", 90),
             cleanup_archive_days: env_u64("CLEANUP_ARCHIVE_DAYS", 180),
@@ -270,6 +289,119 @@ impl Config {
     pub fn writes_enabled(&self) -> bool {
         self.write_gitea_token.is_some() && self.write_repo.is_some()
     }
+
+    pub fn module_enabled(&self, m: crate::modules::Module) -> bool {
+        self.modules.contains(&m)
+    }
+
+    /// The host allow-list that applies to a module (empty = no extra restriction).
+    pub fn hosts_for(&self, m: crate::modules::Module) -> &[String] {
+        use crate::modules::Module;
+        match m {
+            Module::Vault | Module::Mirror => &self.vault_hosts,
+            Module::Admin => {
+                if self.admin_hosts.is_empty() {
+                    &self.vault_hosts
+                } else {
+                    &self.admin_hosts
+                }
+            }
+            Module::KbRead | Module::KbWrite => &[],
+        }
+    }
+
+    /// The effective configuration as (variable, value, secret, set), secrets masked.
+    /// A secret is reported only as set or unset, never by value or length. A unit test
+    /// keeps this list in step with every variable the code reads.
+    pub fn describe(&self) -> Vec<(&'static str, String, bool, bool)> {
+        let plain = |n: &'static str, v: String| (n, v.clone(), false, !v.is_empty());
+        let secret = |n: &'static str, set: bool| {
+            (
+                n,
+                if set {
+                    "(set)".to_string()
+                } else {
+                    "(unset)".to_string()
+                },
+                true,
+                set,
+            )
+        };
+        let list = |v: &Vec<String>| v.join(",");
+        vec![
+            plain("GITEA_URL", self.gitea_url.clone()),
+            secret("GITEA_TOKEN", !self.gitea_token.is_empty()),
+            plain("GIT_REPOS", list(&self.git_repos)),
+            plain("GIT_REF", self.git_ref.clone()),
+            plain("GIT_PREFIX", self.git_prefix.clone()),
+            secret("WRITE_GITEA_TOKEN", self.write_gitea_token.is_some()),
+            plain("WRITE_REPO", self.write_repo.clone().unwrap_or_default()),
+            plain("EMBED_URL", self.embed_url.clone()),
+            secret("EMBED_API_KEY", self.embed_api_key.is_some()),
+            plain("EMBED_MODEL", self.embed_model.clone()),
+            plain("EMBED_DIM", self.embed_dim.to_string()),
+            plain("EMBED_BATCH", self.embed_batch.to_string()),
+            plain("REDIS_URL", self.redis_url.clone()),
+            plain("POLL_SECONDS", self.poll_seconds.to_string()),
+            plain("TEXT_WEIGHT", self.text_weight.to_string()),
+            plain("MAX_CHUNK_CHARS", self.max_chunk_chars.to_string()),
+            plain("MCP_PATH", self.mcp_path.clone()),
+            plain("USERS_FILE", self.users_file.clone()),
+            plain("VAULT_DB", self.vault_db.clone()),
+            plain("ALLOWED_HOSTS", list(&self.allowed_hosts)),
+            plain(
+                "MODULES",
+                self.modules
+                    .iter()
+                    .map(|m| m.name())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            plain("ADMIN_HOSTS", list(&self.admin_hosts)),
+            plain("UI_ENABLED", self.ui_enabled.to_string()),
+            plain("VAULT_HOSTS", list(&self.vault_hosts)),
+            plain("PORT", self.port.to_string()),
+            plain("CLEANUP_STALE_DAYS", self.cleanup_stale_days.to_string()),
+            plain(
+                "CLEANUP_ARCHIVE_DAYS",
+                self.cleanup_archive_days.to_string(),
+            ),
+            plain(
+                "VAULTWARDEN_MIRROR_ENABLED",
+                self.mirror_enabled.to_string(),
+            ),
+            plain("VAULTWARDEN_URL", self.vaultwarden_url.clone()),
+            plain("VAULTWARDEN_ACCOUNT", self.vaultwarden_account.clone()),
+            secret("VAULTWARDEN_PASSWORD", self.vaultwarden_password.is_some()),
+            plain("VAULTWARDEN_CLIENT_ID", self.vaultwarden_client_id.clone()),
+            plain("VAULTWARDEN_ORG", self.vaultwarden_org.clone()),
+            plain(
+                "VAULTWARDEN_ORG_ID",
+                self.vaultwarden_org_id.clone().unwrap_or_default(),
+            ),
+            plain("VAULTWARDEN_MIRROR_PREFIX", self.mirror_prefix.clone()),
+            plain(
+                "VAULTWARDEN_MIRROR_INTERVAL_HOURS",
+                self.mirror_interval_hours.to_string(),
+            ),
+            plain(
+                "VAULTWARDEN_MIRROR_DRY_RUN",
+                self.mirror_dry_run.to_string(),
+            ),
+            plain("KB_MIRROR_ENABLED", self.kb_mirror_enabled.to_string()),
+            plain(
+                "KB_MIRROR_REMOTE",
+                self.kb_mirror_remote.clone().unwrap_or_default(),
+            ),
+            secret("KB_MIRROR_TOKEN", self.kb_mirror_token.is_some()),
+            plain("KB_MIRROR_DIR", self.kb_mirror_dir.clone()),
+            plain(
+                "KB_MIRROR_INTERVAL_HOURS",
+                self.kb_mirror_interval_hours.to_string(),
+            ),
+            plain("KB_MIRROR_DRY_RUN", self.kb_mirror_dry_run.to_string()),
+        ]
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +412,63 @@ mod tests {
     fn env_list_splits_and_trims() {
         unsafe { env::set_var("RM_TEST_LIST", " a , b ,,c ") };
         assert_eq!(env_list("RM_TEST_LIST", ""), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn describe_lists_every_variable_and_never_a_secret() {
+        let src = include_str!("config.rs");
+        let read: std::collections::BTreeSet<String> = src
+            .split("env_")
+            .skip(1)
+            .filter_map(|chunk| {
+                let (_, rest) = chunk.split_once('(')?;
+                let rest = rest.trim_start();
+                let name = rest.strip_prefix('"')?.split('"').next()?;
+                (name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                    && !name.starts_with("RM_TEST_"))
+                .then(|| name.to_string())
+            })
+            .collect();
+        let cfg = Config {
+            gitea_token: "super-secret-token-value".into(),
+            write_gitea_token: Some("write-secret-value".into()),
+            embed_api_key: Some("embed-secret-value".into()),
+            vaultwarden_password: Some("vw-secret-value".into()),
+            kb_mirror_token: Some("mirror-secret-value".into()),
+            ..Default::default()
+        };
+        let described = cfg.describe();
+        let names: std::collections::BTreeSet<String> =
+            described.iter().map(|d| d.0.to_string()).collect();
+        let missing: Vec<_> = read.difference(&names).collect();
+        assert!(
+            missing.is_empty(),
+            "variables read but not described: {missing:?}"
+        );
+        let flat: String = described
+            .iter()
+            .map(|d| format!("{}={}\n", d.0, d.1))
+            .collect();
+        assert!(
+            !flat.contains("secret-value"),
+            "a secret value leaked into describe()"
+        );
+    }
+
+    #[test]
+    fn hosts_for_falls_back_from_admin_to_vault() {
+        use crate::modules::Module;
+        let mut c = Config {
+            vault_hosts: vec!["v.example.com".into()],
+            ..Default::default()
+        };
+        assert_eq!(c.hosts_for(Module::Admin), ["v.example.com".to_string()]);
+        c.admin_hosts = vec!["a.example.com".into()];
+        assert_eq!(c.hosts_for(Module::Admin), ["a.example.com".to_string()]);
+        assert_eq!(c.hosts_for(Module::Vault), ["v.example.com".to_string()]);
+        assert!(c.hosts_for(Module::KbRead).is_empty());
     }
 
     #[test]

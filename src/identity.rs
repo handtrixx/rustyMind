@@ -11,7 +11,10 @@
 //! handler tasks, and tools then fail closed without a principal.)
 //! Tool handlers that find no principal FAIL CLOSED.
 
+use crate::modules::{self, Module};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
@@ -28,6 +31,9 @@ pub struct UserEntry {
     /// Vault admin + full status detail + global namespace management.
     #[serde(default)]
     pub admin: bool,
+    /// Modules this user may use (see `modules.rs`). Empty = every enabled module.
+    #[serde(default)]
+    pub modules: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +42,8 @@ pub struct Principal {
     pub admin: bool,
     pub collections: Vec<String>,
     pub write_repos: Vec<String>,
+    /// Empty = every enabled module.
+    pub modules: Vec<Module>,
 }
 
 impl Principal {
@@ -48,6 +56,66 @@ impl Principal {
     pub fn can_write(&self, repo: &str) -> bool {
         self.write_repos.iter().any(|r| r == repo)
     }
+
+    /// May this principal use `module` (user allow-list and the admin requirement)?
+    pub fn may_use(&self, module: Module) -> bool {
+        if module.requires_admin() && !self.admin {
+            return false;
+        }
+        self.modules.is_empty() || self.modules.contains(&module)
+    }
+}
+
+/// A registry entry without its token (for listings): the token fingerprint is the
+/// first 8 hex characters of its SHA-256, enough to tell tokens apart, useless to use.
+#[derive(Debug, Clone, Serialize)]
+pub struct UserView {
+    pub name: String,
+    pub admin: bool,
+    pub collections: Vec<String>,
+    pub write_repos: Vec<String>,
+    pub modules: Vec<String>,
+    pub token_fp: String,
+}
+
+/// Fields to create or change. `None` leaves an existing value alone (a new user gets
+/// the empty default).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UserSpec {
+    pub name: String,
+    #[serde(default)]
+    pub admin: Option<bool>,
+    #[serde(default)]
+    pub collections: Option<Vec<String>>,
+    #[serde(default)]
+    pub write_repos: Option<Vec<String>>,
+    #[serde(default)]
+    pub modules: Option<Vec<String>>,
+}
+
+pub fn token_fingerprint(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A fresh 256-bit token as 64 hex characters.
+pub fn generate_token() -> String {
+    let mut b = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    hex::encode(b)
+}
+
+/// User names: 1-64 of letters, digits, `.`, `_`, `-` (they appear in logs, audit rows
+/// and as vault namespace names, so no separators or control characters).
+pub fn valid_user_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// The registry file: {"users": [ {name, token, collections, write_repos, admin}, ... ]}
@@ -94,6 +162,16 @@ impl Registry {
                             names.push(&u.name);
                             tokens.push(&u.token);
                         }
+                        for u in &file.users {
+                            if let Err(e) = modules::parse_list(&u.modules) {
+                                tracing::error!(
+                                    "users file {}: user {:?}: {e} - keeping previous state",
+                                    self.path,
+                                    u.name
+                                );
+                                ok = false;
+                            }
+                        }
                         if ok {
                             state.1 = file.users;
                         } else {
@@ -121,6 +199,147 @@ impl Registry {
         state.1.clone()
     }
 
+    // --- administration (the admin module) -----------------------------------
+
+    /// Can the registry file be written? A read-only mount (the safe default of the
+    /// quickstart) answers false, and every mutation then fails with a clear message.
+    pub fn writable(&self) -> bool {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&self.path)
+            .is_ok()
+    }
+
+    pub async fn list_users(&self) -> Vec<UserView> {
+        self.entries()
+            .await
+            .into_iter()
+            .map(|u| UserView {
+                token_fp: token_fingerprint(&u.token),
+                name: u.name,
+                admin: u.admin,
+                collections: u.collections,
+                write_repos: u.write_repos,
+                modules: u.modules,
+            })
+            .collect()
+    }
+
+    /// Replace the file content IN PLACE (one write, same inode, so a single-file bind
+    /// mount keeps following it) and update the in-memory state under the same lock the
+    /// readers take.
+    fn persist(
+        &self,
+        state: &mut (Option<std::time::SystemTime>, Vec<UserEntry>),
+        users: Vec<UserEntry>,
+    ) -> Result<(), String> {
+        use std::io::Write;
+        let text = serde_json::to_string_pretty(&serde_json::json!({ "users": users }))
+            .map_err(|e| format!("serialize: {e}"))?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&self.path)
+            .map_err(|e| {
+                format!(
+                    "the users registry {} is not writable ({e}); mount it read-write to manage users from the service, or edit the file by hand",
+                    self.path
+                )
+            })?;
+        f.set_len(0).map_err(|e| format!("truncate: {e}"))?;
+        f.write_all(text.as_bytes())
+            .map_err(|e| format!("write: {e}"))?;
+        f.sync_all().map_err(|e| format!("sync: {e}"))?;
+        state.0 = std::fs::metadata(&self.path)
+            .and_then(|m| m.modified())
+            .ok();
+        state.1 = users;
+        Ok(())
+    }
+
+    /// Create a user (returns the new token, shown once) or change an existing one's
+    /// scopes (returns None). Refuses anything that would leave the registry without
+    /// an admin.
+    pub async fn set_user(&self, spec: UserSpec) -> Result<Option<String>, String> {
+        if !valid_user_name(&spec.name) {
+            return Err("name must be 1-64 characters of letters, digits, '.', '_' or '-'".into());
+        }
+        if let Some(m) = &spec.modules {
+            modules::parse_list(m)?;
+        }
+        self.entries().await; // make sure the state is current
+        let mut state = self.state.lock().await;
+        let mut users = state.1.clone();
+        let created;
+        let new_token;
+        match users.iter_mut().find(|u| u.name == spec.name) {
+            Some(u) => {
+                created = false;
+                new_token = None;
+                if let Some(a) = spec.admin {
+                    u.admin = a;
+                }
+                if let Some(c) = spec.collections {
+                    u.collections = c;
+                }
+                if let Some(w) = spec.write_repos {
+                    u.write_repos = w;
+                }
+                if let Some(m) = spec.modules {
+                    u.modules = m;
+                }
+            }
+            None => {
+                created = true;
+                let token = generate_token();
+                new_token = Some(token.clone());
+                users.push(UserEntry {
+                    name: spec.name.clone(),
+                    token,
+                    collections: spec.collections.unwrap_or_default(),
+                    write_repos: spec.write_repos.unwrap_or_default(),
+                    admin: spec.admin.unwrap_or(false),
+                    modules: spec.modules.unwrap_or_default(),
+                });
+            }
+        }
+        if !users.iter().any(|u| u.admin) {
+            return Err("refusing: the registry must keep at least one admin".into());
+        }
+        self.persist(&mut state, users)?;
+        debug_assert_eq!(created, new_token.is_some());
+        Ok(new_token)
+    }
+
+    /// Remove a user. Refuses to remove the last admin.
+    pub async fn delete_user(&self, name: &str) -> Result<bool, String> {
+        self.entries().await;
+        let mut state = self.state.lock().await;
+        let mut users = state.1.clone();
+        let before = users.len();
+        users.retain(|u| u.name != name);
+        if users.len() == before {
+            return Ok(false);
+        }
+        if !users.iter().any(|u| u.admin) {
+            return Err("refusing: the registry must keep at least one admin".into());
+        }
+        self.persist(&mut state, users)?;
+        Ok(true)
+    }
+
+    /// Swap a user's token (the vault re-wrap is the caller's job: stage before this,
+    /// commit after).
+    pub async fn replace_token(&self, name: &str, new_token: &str) -> Result<(), String> {
+        self.entries().await;
+        let mut state = self.state.lock().await;
+        let mut users = state.1.clone();
+        let Some(u) = users.iter_mut().find(|u| u.name == name) else {
+            return Err(format!("no such user {name:?}"));
+        };
+        u.token = new_token.to_string();
+        self.persist(&mut state, users)
+    }
+
     /// Resolve a presented bearer token to its principal (constant-time against all
     /// entries so timing does not leak which one matched).
     pub async fn resolve(&self, presented: &str) -> Option<Principal> {
@@ -136,6 +355,7 @@ impl Registry {
                     admin: entry.admin,
                     collections: entry.collections.clone(),
                     write_repos: entry.write_repos.clone(),
+                    modules: modules::parse_list(&entry.modules).unwrap_or_default(),
                 });
             }
         }
@@ -218,6 +438,7 @@ mod tests {
             admin,
             collections: collections.iter().map(|s| s.to_string()).collect(),
             write_repos: writes.iter().map(|s| s.to_string()).collect(),
+            modules: vec![],
         }
     }
 
@@ -321,5 +542,152 @@ mod tests {
             .arg(path)
             .status()
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod admin_tests {
+    use super::*;
+
+    fn temp_registry(name: &str, json: &str) -> (Registry, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rm-reg-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("users.json");
+        std::fs::write(&path, json).unwrap();
+        (Registry::new(path.to_str().unwrap()), dir)
+    }
+
+    const ONE_ADMIN: &str =
+        r#"{"users":[{"name":"root","token":"root-token-0123456789","admin":true}]}"#;
+
+    #[tokio::test]
+    async fn create_update_and_list_without_tokens() {
+        let (reg, dir) = temp_registry("crud", ONE_ADMIN);
+        assert!(reg.writable());
+        let token = reg
+            .set_user(UserSpec {
+                name: "ci".into(),
+                collections: Some(vec!["acme/kb-main".into()]),
+                modules: Some(vec!["kb-read".into(), "vault".into()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .expect("a new user gets a token");
+        assert_eq!(token.len(), 64);
+        // the new token authenticates immediately, with its scopes
+        let p = reg.resolve(&token).await.unwrap();
+        assert_eq!(p.name, "ci");
+        assert_eq!(p.modules, vec![Module::KbRead, Module::Vault]);
+        assert!(!p.admin);
+        assert!(
+            p.may_use(Module::Vault) && !p.may_use(Module::KbWrite) && !p.may_use(Module::Admin)
+        );
+        // updating keeps the token and changes only what was given
+        assert!(reg
+            .set_user(UserSpec {
+                name: "ci".into(),
+                write_repos: Some(vec!["acme/kb-main".into()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .is_none());
+        let p = reg.resolve(&token).await.unwrap();
+        assert_eq!(p.write_repos, vec!["acme/kb-main".to_string()]);
+        assert_eq!(
+            p.collections,
+            vec!["acme/kb-main".to_string()],
+            "untouched field kept"
+        );
+        // listings carry a fingerprint, never the token
+        let listing = serde_json::to_string(&reg.list_users().await).unwrap();
+        assert!(!listing.contains(&token) && !listing.contains("root-token"));
+        assert!(listing.contains(&token_fingerprint(&token)));
+        // the file is valid JSON a restart would read back
+        let reread = Registry::new(dir.join("users.json").to_str().unwrap());
+        assert_eq!(reread.resolve(&token).await.unwrap().name, "ci");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn guards_names_modules_and_last_admin() {
+        let (reg, dir) = temp_registry("guards", ONE_ADMIN);
+        for bad in ["", "has space", "slash/name", &"x".repeat(65), "tab\t"] {
+            assert!(
+                reg.set_user(UserSpec {
+                    name: bad.into(),
+                    ..Default::default()
+                })
+                .await
+                .is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(reg
+            .set_user(UserSpec {
+                name: "u".into(),
+                modules: Some(vec!["valt".into()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .contains("unknown module"));
+        // cannot demote or delete the only admin
+        assert!(reg
+            .set_user(UserSpec {
+                name: "root".into(),
+                admin: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .contains("at least one admin"));
+        assert!(reg
+            .delete_user("root")
+            .await
+            .unwrap_err()
+            .contains("at least one admin"));
+        assert_eq!(reg.list_users().await.len(), 1, "nothing changed");
+        assert!(!reg.delete_user("nobody").await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn read_only_registry_gives_a_clear_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let (reg, dir) = temp_registry("ro", ONE_ADMIN);
+        let path = dir.join("users.json");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // root can write regardless of mode bits, so only assert when the OS enforces it
+        if !reg.writable() {
+            let err = reg
+                .set_user(UserSpec {
+                    name: "x".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(err.contains("not writable"), "{err}");
+            assert_eq!(reg.list_users().await.len(), 1);
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn bad_module_names_in_the_file_keep_the_previous_state() {
+        let (reg, dir) = temp_registry("badmod", ONE_ADMIN);
+        assert_eq!(reg.list_users().await.len(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(
+            dir.join("users.json"),
+            r#"{"users":[{"name":"root","token":"root-token-0123456789","admin":true,"modules":["vualt"]}]}"#,
+        )
+        .unwrap();
+        // the typo must not silently change anyone's access: the old state stays
+        let p = reg.resolve("root-token-0123456789").await.unwrap();
+        assert!(p.modules.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -7,6 +7,7 @@
 //! the request Parts into MCP tool calls (Extension<Parts> extractor), REST handlers
 //! read the same extension directly. Task-locals do NOT cross rmcp's handler tasks.
 
+mod admin;
 mod chunker;
 mod cleanup;
 mod config;
@@ -18,9 +19,11 @@ mod indexer;
 mod kbmirror;
 mod mcp;
 mod mirror;
+mod modules;
 mod scan;
 mod search;
 mod store;
+mod ui;
 mod vault;
 mod write;
 
@@ -44,9 +47,9 @@ use vault::Vault;
 struct AppState {
     registry: Arc<Registry>,
     hosts: Vec<String>,
-    /// Hosts allowed to reach the vault; empty = every allowed host.
-    vault_hosts: Vec<String>,
     vault: Arc<Vault>,
+    /// The all-modules server: the shared gate and the REST tool door use it.
+    server: mcp::RustyMind,
 }
 
 fn host_allowed(req: &Request, allowed: &[String]) -> bool {
@@ -229,15 +232,148 @@ fn vault_err(e: &anyhow::Error) -> Response {
     json_response(status, serde_json::json!({"error": msg}))
 }
 
-/// The vault is only served on `VAULT_HOSTS` when that list is set.
-async fn vault_gate(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    if !state.vault_hosts.is_empty() && !host_allowed(&req, &state.vault_hosts) {
-        return json_response(
-            StatusCode::FORBIDDEN,
-            serde_json::json!({"error": "vault is not served on this host"}),
-        );
+/// The one decision for module-bound routes: the same `tool_allowed` rules MCP uses
+/// (module enabled, user may use it, request host allowed), so the transports cannot
+/// disagree. `tool` names any tool of the module the route belongs to.
+async fn gate(state: &AppState, tool: &str, req: Request, next: Next) -> Response {
+    let (parts, body) = req.into_parts();
+    if let Err(msg) = state.server.tool_allowed(&parts, tool) {
+        return json_response(StatusCode::FORBIDDEN, serde_json::json!({"error": msg}));
     }
-    next.run(req).await
+    next.run(Request::from_parts(parts, body)).await
+}
+
+async fn vault_gate(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    gate(&state, "vault_get", req, next).await
+}
+
+async fn rewrap_gate(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    gate(&state, "vault_rewrap", req, next).await
+}
+
+// --- REST tool door: every tool, same code as MCP ---------------------------------
+
+/// Map a tool's JSON answer to an HTTP status: an `error` field is a 4xx, anything
+/// else 200. The body is always the tool's own JSON.
+fn tool_status(v: &serde_json::Value) -> StatusCode {
+    let Some(err) = v.get("error").and_then(|e| e.as_str()) else {
+        return StatusCode::OK;
+    };
+    let e = err.to_lowercase();
+    if e.contains("unauthenticated") {
+        StatusCode::UNAUTHORIZED
+    } else if e.contains("no access")
+        || e.contains("requires admin")
+        || e.contains("not served")
+        || e.contains("not enabled")
+        || e.contains("may not use")
+        || e.contains("scope")
+    {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+}
+
+/// `GET /v1/me`: who the token belongs to and what it may do.
+async fn rest_me(Extension(p): Extension<Arc<Principal>>) -> Response {
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({
+            "name": p.name, "admin": p.admin, "collections": p.collections,
+            "write_repos": p.write_repos,
+            "modules": p.modules.iter().map(|m| m.name()).collect::<Vec<_>>(),
+            "version": env!("CARGO_PKG_VERSION"),
+        }),
+    )
+}
+
+/// `GET /v1/modules`: every module with its tools and whether this caller can use it.
+async fn rest_modules(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let (parts, _) = req.into_parts();
+    let cfg = &state.server.cfg;
+    let out: Vec<serde_json::Value> = modules::MODULES
+        .iter()
+        .map(|(m, name, desc, admin_only)| {
+            let tools = m.tools();
+            let usable = tools
+                .first()
+                .is_some_and(|t| state.server.tool_allowed(&parts, t).is_ok());
+            serde_json::json!({
+                "name": name, "description": desc, "admin_only": admin_only,
+                "enabled": cfg.module_enabled(*m), "usable": usable, "tools": tools,
+            })
+        })
+        .collect();
+    json_response(StatusCode::OK, serde_json::json!({"modules": out}))
+}
+
+/// `GET /v1/tools[?module=name]`: the tools this caller may use, with input schemas.
+async fn rest_tools(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    let (parts, _) = req.into_parts();
+    let want = q.get("module").and_then(|m| modules::Module::parse(m));
+    if q.contains_key("module") && want.is_none() {
+        return err_response("unknown module");
+    }
+    let tools: Vec<serde_json::Value> = state
+        .server
+        .visible_tools(&parts)
+        .into_iter()
+        .filter_map(|t| {
+            let module = modules::module_of(&t.name)?;
+            if want.is_some_and(|w| w != module) {
+                return None;
+            }
+            let mut v = serde_json::to_value(&t).ok()?;
+            v["module"] = serde_json::json!(module.name());
+            Some(v)
+        })
+        .collect();
+    json_response(StatusCode::OK, serde_json::json!({"tools": tools}))
+}
+
+/// `POST /v1/tools/<name>` with a JSON object of arguments.
+async fn rest_tool(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, 2 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return err_response("request body too large (limit 2 MiB)"),
+    };
+    let args: serde_json::Value = if bytes.is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => return err_response(&format!("body must be a JSON object: {e}")),
+        }
+    };
+    match state.server.dispatch(&name, args, parts).await {
+        Ok(text) => {
+            let v = serde_json::from_str::<serde_json::Value>(&text)
+                .unwrap_or_else(|_| serde_json::json!({ "text": text }));
+            json_response(tool_status(&v), v)
+        }
+        Err(msg) => {
+            let status = if msg.starts_with("unknown tool") {
+                StatusCode::NOT_FOUND
+            } else if msg.starts_with("unauthenticated") {
+                StatusCode::UNAUTHORIZED
+            } else if msg.starts_with("bad arguments") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            json_response(status, serde_json::json!({"error": msg}))
+        }
+    }
 }
 
 fn entry_json(e: &vault::EntryFull) -> serde_json::Value {
@@ -549,14 +685,17 @@ async fn main() -> anyhow::Result<()> {
         vault: vault.clone(),
         mirror: mirror.clone(),
         kbmirror: kbmirror.clone(),
+        registry: registry.clone(),
         cfg: (*cfg).clone(),
+        scope: None,
+        router: Arc::new(mcp::RustyMind::build_router()),
     };
 
     let state = Arc::new(AppState {
         registry,
         hosts: cfg.allowed_hosts.clone(),
-        vault_hosts: cfg.vault_hosts.clone(),
         vault,
+        server: server.clone(),
     });
 
     let mcp_service = StreamableHttpService::new(
@@ -576,28 +715,62 @@ async fn main() -> anyhow::Result<()> {
             .with_allowed_hosts(cfg.allowed_hosts.clone()),
     );
 
-    // The vault REST routes sit behind an extra host gate (VAULT_HOSTS);
-    // the layers run outermost-last, so auth still happens first.
+    // Vault REST routes sit behind the shared module gate (enabled, allowed for this
+    // user, allowed host); the layers run outermost-last, so auth still happens first.
     let vault_routes = Router::new()
         .route("/v1/vault/entries", get(vault_entries))
         .route("/v1/vault/entry", post(vault_put).delete(vault_delete))
         .route("/v1/vault/history", get(vault_history))
         .route("/v1/vault/restore", post(vault_restore))
-        .route("/v1/vault/rewrap", post(vault_rewrap))
         .route_layer(middleware::from_fn_with_state(state.clone(), vault_gate));
+    let rewrap_routes = Router::new()
+        .route("/v1/vault/rewrap", post(vault_rewrap))
+        .route_layer(middleware::from_fn_with_state(state.clone(), rewrap_gate));
 
-    let protected = Router::new()
+    // The REST tool door: every tool, gated per tool inside `dispatch`.
+    let tool_routes = Router::new()
+        .route("/v1/me", get(rest_me))
+        .route("/v1/modules", get(rest_modules))
+        .route("/v1/tools", get(rest_tools))
+        .route("/v1/tools/{name}", post(rest_tool));
+
+    let mut protected = Router::new()
         .route_service(cfg.mcp_path.as_str(), mcp_service)
         .merge(vault_routes)
+        .merge(rewrap_routes)
+        .merge(tool_routes);
+    // One scoped MCP endpoint per enabled module: `/mcp/<module>` serves only that
+    // module's tools, so a gateway can federate a small surface (and its model pays for
+    // only that surface).
+    for m in cfg.modules.iter().copied() {
+        let scoped = {
+            let mut s = server.clone();
+            s.scope = Some(m);
+            s
+        };
+        let svc = StreamableHttpService::new(
+            move || Ok::<_, std::io::Error>(scoped.clone()),
+            LocalSessionManager::default().into(),
+            StreamableHttpServerConfig::default()
+                .with_legacy_session_mode(false)
+                .with_json_response(true)
+                .with_allowed_hosts(cfg.allowed_hosts.clone()),
+        );
+        protected = protected.route_service(&format!("{}/{}", cfg.mcp_path, m.name()), svc);
+    }
+    let protected = protected
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
         ))
         .with_state(state);
 
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/healthz", get(healthz))
         .merge(protected);
+    if cfg.ui_enabled {
+        app = app.merge(ui::router());
+    }
 
     let addr = format!("0.0.0.0:{}", cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;

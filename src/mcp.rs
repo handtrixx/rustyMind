@@ -6,21 +6,27 @@
 //! (repos) are enforced per principal here; the vault enforces its own namespace ACLs.
 
 use crate::cleanup::Cleanup;
-use crate::config::{host_matches, Config};
+use crate::config::Config;
 use crate::git::Git;
+use crate::identity::Registry;
 use crate::identity::{doc_repo, scoped_collection, scoped_repos, Principal};
 use crate::indexer::Indexer;
 use crate::kbmirror::KbMirror;
 use crate::mirror::VaultwardenMirror;
+use crate::modules::{self, Module};
 use crate::scan::scan_text;
 use crate::search::Searcher;
 use crate::store::Store;
 use crate::vault::{EntryFilter, EntryMeta, Vault};
 use crate::write::Writer;
 use axum::http::request::Parts;
+use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::Extension as McpExtension;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::{tool, tool_handler, tool_router, ServerHandler};
+use rmcp::model::{CallToolResponse, ErrorData, ListToolsResult, PaginatedRequestParams};
+use rmcp::service::RequestContext;
+use rmcp::{tool, tool_handler, tool_router, RoleServer, ServerHandler};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -34,7 +40,13 @@ pub struct RustyMind {
     pub vault: Arc<Vault>,
     pub mirror: Arc<VaultwardenMirror>,
     pub kbmirror: Arc<KbMirror>,
+    pub registry: Arc<Registry>,
     pub cfg: Config,
+    /// The endpoint this instance serves: `None` = every enabled module (`/mcp`),
+    /// `Some(m)` = only that module (`/mcp/<module>`).
+    pub scope: Option<Module>,
+    /// All tools, built once (the admin module merged in).
+    pub router: Arc<ToolRouter<RustyMind>>,
 }
 
 // --- parameter structs (schemas derive from these) ---
@@ -147,6 +159,24 @@ pub struct KbArchiveParams {
     /// Optional id of the page that supersedes this one.
     #[serde(default)]
     pub superseded_by: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub struct KbGrepParams {
+    /// Regular expression (Rust regex syntax), matched per line.
+    pub pattern: String,
+    /// Restrict to one repository (must be in your read scope).
+    #[serde(default)]
+    pub collection: Option<String>,
+    /// Match case-insensitively (default false).
+    #[serde(default)]
+    pub ignore_case: Option<bool>,
+    /// Maximum matches returned (default 50, at most 200).
+    #[serde(default)]
+    pub max_matches: Option<usize>,
+    /// Include archived/superseded pages (default false).
+    #[serde(default)]
+    pub include_archived: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -470,6 +500,57 @@ impl RustyMind {
     }
 
     #[tool(
+        description = "Search the knowledge base for an exact pattern: a regular expression matched line by line over the pages of the last sync, within your read scope. Use it for identifiers, error strings and commands where meaning-based search is too fuzzy. Archived/superseded pages are hidden unless include_archived."
+    )]
+    async fn kb_grep(
+        &self,
+        Parameters(p): Parameters<KbGrepParams>,
+        McpExtension(parts): McpExtension<Parts>,
+    ) -> String {
+        let principal = match principal_of(&parts) {
+            Ok(p) => p,
+            Err(e) => return error_json(&e),
+        };
+        let coll = match scoped_collection(&principal, p.collection.as_deref()) {
+            Ok(c) => c,
+            Err(e) => return error_json(&e),
+        };
+        let include_archived = p.include_archived.unwrap_or(false);
+        let pages = self.indexer.pages();
+        let allow = |page: &crate::indexer::PageText| {
+            if !coll.is_empty() && page.coll != coll {
+                return false;
+            }
+            if !principal.can_read(&page.coll) {
+                return false;
+            }
+            if include_archived {
+                return true;
+            }
+            let head: String = page.text.chars().take(1500).collect();
+            let mut fields = crate::header::to_index_fields(&crate::header::header_fields(&head));
+            fields.insert("title".to_string(), page.title.clone());
+            !crate::store::is_archived(&fields)
+        };
+        match crate::indexer::grep_pages(
+            &pages,
+            &p.pattern,
+            p.ignore_case.unwrap_or(false),
+            p.max_matches.unwrap_or(50).clamp(1, 200),
+            &allow,
+        ) {
+            Ok((hits, truncated)) => json!({
+                "matches": hits.iter().map(|h| json!({
+                    "id": h.id, "title": h.title, "line": h.line, "text": h.text})).collect::<Vec<_>>(),
+                "truncated": truncated,
+                "pages_searched": pages.len(),
+            })
+            .to_string(),
+            Err(e) => error_json(&e),
+        }
+    }
+
+    #[tool(
         description = "Create a knowledge-base page (single write point; requires write scope for the target repo; secret-scanned before commit; refuses when the id exists)."
     )]
     async fn kb_new(
@@ -633,9 +714,6 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = vault_gate(&self.cfg, &parts) {
-            return error_json(&e);
-        }
         let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
         match self
             .vault
@@ -667,9 +745,6 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = vault_gate(&self.cfg, &parts) {
-            return error_json(&e);
-        }
         let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
         match self.vault.get_full(&principal, &namespace, &p.key).await {
             Ok(Some(e)) => json!({
@@ -694,9 +769,6 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = vault_gate(&self.cfg, &parts) {
-            return error_json(&e);
-        }
         let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
         let filter = EntryFilter {
             namespaces: None,
@@ -731,9 +803,6 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = vault_gate(&self.cfg, &parts) {
-            return error_json(&e);
-        }
         let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
         match self.vault.delete(&principal, &namespace, &p.key).await {
             Ok(deleted) => json!({"ok": true, "deleted": deleted}).to_string(),
@@ -753,9 +822,6 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = vault_gate(&self.cfg, &parts) {
-            return error_json(&e);
-        }
         let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
         match self.vault.history(&principal, &namespace, &p.key).await {
             Ok(items) => json!({
@@ -782,9 +848,6 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = vault_gate(&self.cfg, &parts) {
-            return error_json(&e);
-        }
         let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
         match self
             .vault
@@ -810,9 +873,6 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = vault_gate(&self.cfg, &parts) {
-            return error_json(&e);
-        }
         let out = match p.action.as_str() {
             "stage" => match p.new_token.as_deref() {
                 Some(t) => self
@@ -852,9 +912,6 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = vault_gate(&self.cfg, &parts) {
-            return error_json(&e);
-        }
         match self.vault.grant(&principal, &p.namespace, &p.user).await {
             Ok(()) => json!({"ok": true, "namespace": p.namespace, "granted": p.user}).to_string(),
             Err(e) => error_json(&format!("{e:#}")),
@@ -871,9 +928,6 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = vault_gate(&self.cfg, &parts) {
-            return error_json(&e);
-        }
         match self.vault.revoke(&principal, &p.namespace, &p.user).await {
             Ok(existed) => json!({"ok": true, "revoked": existed}).to_string(),
             Err(e) => error_json(&format!("{e:#}")),
@@ -894,9 +948,6 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        if let Err(e) = vault_gate(&self.cfg, &parts) {
-            return error_json(&e);
-        }
         if !principal.admin {
             return error_json("mirror runs require admin");
         }
@@ -934,17 +985,144 @@ impl RustyMind {
     }
 }
 
+impl RustyMind {
+    /// All tools: the core router plus the admin module's own router.
+    pub fn build_router() -> ToolRouter<RustyMind> {
+        Self::tool_router() + Self::admin_tool_router()
+    }
+
+    /// May the caller use `tool` on this endpoint right now? The single gate behind
+    /// `tools/list`, MCP calls and the REST door. Order: known tool, module enabled on
+    /// the instance, endpoint serves it, user may use the module (and is admin where the
+    /// module requires it), request host may reach the module.
+    pub fn tool_allowed(&self, parts: &Parts, tool: &str) -> Result<(), String> {
+        let principal = parts.extensions.get::<Arc<Principal>>().map(|p| p.as_ref());
+        let host = parts
+            .headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok());
+        modules::check_tool(&self.cfg, self.scope, principal, host, tool)
+    }
+
+    /// Tools the caller may use here, as (tool, module, description, input schema).
+    pub fn visible_tools(&self, parts: &Parts) -> Vec<rmcp::model::Tool> {
+        self.router
+            .list_all()
+            .into_iter()
+            .filter(|t| self.tool_allowed(parts, &t.name).is_ok())
+            .collect()
+    }
+
+    /// Run one tool by name with JSON arguments: the REST door. Same gate, same
+    /// methods as MCP.
+    pub async fn dispatch(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        parts: Parts,
+    ) -> Result<String, String> {
+        self.tool_allowed(&parts, name)?;
+        let args = if args.is_null() { json!({}) } else { args };
+        macro_rules! run {
+            ($method:ident) => {{
+                let p = serde_json::from_value(args)
+                    .map_err(|e| format!("bad arguments for {name}: {e}"))?;
+                Ok(self.$method(Parameters(p), McpExtension(parts)).await)
+            }};
+            ($method:ident, none) => {{
+                Ok(self.$method(McpExtension(parts)).await)
+            }};
+        }
+        match name {
+            "semantic_search" => run!(semantic_search),
+            "list_memories" => run!(list_memories),
+            "kb_read_page" => run!(kb_read_page),
+            "kb_browse" => run!(kb_browse),
+            "kb_grep" => run!(kb_grep),
+            "semantic_status" => run!(semantic_status, none),
+            "kb_cleanup_report" => run!(kb_cleanup_report, none),
+            "kb_new" => run!(kb_new),
+            "kb_update" => run!(kb_update),
+            "kb_archive" => run!(kb_archive),
+            "kb_scan" => run!(kb_scan),
+            "vault_put" => run!(vault_put),
+            "vault_get" => run!(vault_get),
+            "vault_list" => run!(vault_list),
+            "vault_delete" => run!(vault_delete),
+            "vault_history" => run!(vault_history),
+            "vault_restore" => run!(vault_restore),
+            "vault_grant" => run!(vault_grant),
+            "vault_revoke" => run!(vault_revoke),
+            "vault_rewrap" => run!(vault_rewrap),
+            "vault_mirror" => run!(vault_mirror),
+            "kb_mirror" => run!(kb_mirror),
+            "admin_users" => run!(admin_users, none),
+            "admin_user_set" => run!(admin_user_set),
+            "admin_user_rotate" => run!(admin_user_rotate),
+            "admin_user_delete" => run!(admin_user_delete),
+            "admin_audit" => run!(admin_audit),
+            "admin_config" => run!(admin_config, none),
+            other => Err(format!("unknown tool {other:?}")),
+        }
+    }
+}
+
 #[tool_handler(
+    router = self.router,
     name = "rustymind",
-    version = "0.3.0",
-    instructions = "rustyMind: semantic search over the knowledge base (git/Gitea), the single kb write point, a per-user encrypted vault, and two optional mirrors (vault -> Vaultwarden, kb repos -> an external git remote; both admin-triggered, env-configured, off by default). Every call is scoped to the authenticated user: read tools enforce the user's collection scope, write tools require write scope, vault tools enforce namespace ACLs. Archived/superseded memory pages are excluded by default - pass include_archived=true only when history is wanted. Vault values are stored encrypted and never logged; grants and mirror runs are admin-only."
+    instructions = "rustyMind: a knowledge base (semantic search, exact grep, an audited write point) and an encrypted, versioned secret vault, split into modules (kb-read, kb-write, vault, mirror, admin); you see only the tools your user and this endpoint may use. Every call is scoped to the authenticated user: read tools enforce the read scope, write tools require write scope, vault tools enforce namespace access. Archived/superseded pages are excluded by default; pass include_archived=true only when history is wanted. Vault values are stored encrypted and never logged."
 )]
-impl ServerHandler for RustyMind {}
+impl ServerHandler for RustyMind {
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        // Only what the caller may use: a client (and the model behind it) never pays
+        // for, or is tempted by, tools it cannot run.
+        let tools = match context.extensions.get::<Parts>() {
+            Some(parts) => self.visible_tools(parts),
+            None => Vec::new(),
+        };
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|v| v >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        Ok(ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            tools,
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+        })
+    }
+
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        // Enforced on the call, not only hidden in the list.
+        let verdict = match context.extensions.get::<Parts>() {
+            Some(parts) => self.tool_allowed(parts, &request.name),
+            None => Err("unauthenticated: no principal for this request".to_string()),
+        };
+        if let Err(msg) = verdict {
+            return Ok(CallToolResponse::Complete(
+                rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(
+                    error_json(&msg),
+                )]),
+            ));
+        }
+        let tcc = ToolCallContext::new(self, request, context);
+        self.router.call(tcc).await
+    }
+}
 
 /// The principal the auth middleware attached to the HTTP request. rmcp injects the
 /// request Parts into every tool call (stateless included), so this is task-safe -
 /// unlike a task-local, which does not cross rmcp's spawned handler tasks.
-fn principal_of(parts: &Parts) -> Result<Arc<Principal>, String> {
+pub(crate) fn principal_of(parts: &Parts) -> Result<Arc<Principal>, String> {
     parts
         .extensions
         .get::<Arc<Principal>>()
@@ -952,24 +1130,35 @@ fn principal_of(parts: &Parts) -> Result<Arc<Principal>, String> {
         .ok_or_else(|| "unauthenticated: no principal for this request".to_string())
 }
 
-/// The vault is only served on `VAULT_HOSTS` when that list is set.
-fn vault_gate(cfg: &Config, parts: &Parts) -> Result<(), String> {
-    if cfg.vault_hosts.is_empty() {
-        return Ok(());
-    }
-    let ok = parts
-        .headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|h| host_matches(h, &cfg.vault_hosts));
-    if ok {
-        Ok(())
-    } else {
-        Err("vault is not served on this host".to_string())
-    }
-}
-
-fn error_json(msg: &str) -> String {
+pub(crate) fn error_json(msg: &str) -> String {
     serde_json::to_string(&json!({"error": msg}))
         .unwrap_or_else(|_| "{\"error\": \"serialize\"}".into())
+}
+
+#[cfg(test)]
+mod module_tests {
+    use super::*;
+
+    /// The router, the module table and the REST dispatcher must list exactly the same
+    /// tools; adding a tool in one place and forgetting another fails here.
+    #[test]
+    fn router_table_and_dispatch_agree() {
+        let router: std::collections::BTreeSet<String> = RustyMind::build_router()
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        let table: std::collections::BTreeSet<String> = modules::TOOL_MODULES
+            .iter()
+            .map(|t| t.0.to_string())
+            .collect();
+        assert_eq!(router, table, "router tools and TOOL_MODULES differ");
+        let src = include_str!("mcp.rs");
+        for t in &table {
+            assert!(
+                src.contains(&format!("\"{t}\" => run!(")),
+                "dispatch() has no arm for tool {t}"
+            );
+        }
+    }
 }

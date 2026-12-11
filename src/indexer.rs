@@ -8,7 +8,7 @@ use crate::git::{Doc, Git};
 use crate::store::Store;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Default)]
@@ -20,12 +20,23 @@ pub struct IndexerStatus {
     pub removed: usize,
 }
 
+/// A page kept in memory from the last sync, for `kb_grep` (a regex scan needs the
+/// text, and the sync already holds it).
+#[derive(Clone)]
+pub struct PageText {
+    pub id: String,
+    pub coll: String,
+    pub title: String,
+    pub text: String,
+}
+
 pub struct Indexer {
     store: Store,
     git: Git,
     embedder: Embedder,
     cfg: Config,
     status: Mutex<IndexerStatus>,
+    pages: Mutex<Arc<Vec<PageText>>>,
 }
 
 impl Indexer {
@@ -36,7 +47,13 @@ impl Indexer {
             embedder,
             cfg,
             status: Mutex::new(IndexerStatus::default()),
+            pages: Mutex::new(Arc::new(Vec::new())),
         }
+    }
+
+    /// The pages of the last completed sync (cheap to clone: an Arc).
+    pub fn pages(&self) -> Arc<Vec<PageText>> {
+        self.pages.lock().unwrap().clone()
     }
 
     pub fn status_snapshot(&self) -> Value {
@@ -113,6 +130,17 @@ impl Indexer {
             }
         }
 
+        *self.pages.lock().unwrap() = Arc::new(
+            docs.iter()
+                .map(|d| PageText {
+                    id: d.id.clone(),
+                    coll: d.coll.clone(),
+                    title: d.title.clone(),
+                    text: d.text.clone(),
+                })
+                .collect(),
+        );
+
         let result = json!({
             "documents": docs.len(),
             "changed": changed.len(),
@@ -142,5 +170,98 @@ impl Indexer {
             }
             tokio::time::sleep(Duration::from_secs(self.cfg.poll_seconds.max(5))).await;
         }
+    }
+}
+
+/// One match of a regex scan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrepHit {
+    pub id: String,
+    pub title: String,
+    pub line: usize,
+    pub text: String,
+}
+
+/// Regex scan over page text. Pure and bounded: the pattern size is capped (the regex
+/// crate has no backtracking, so a hostile pattern cannot blow up the run time), the
+/// number of matches is capped, and long lines are cut.
+pub fn grep_pages(
+    pages: &[PageText],
+    pattern: &str,
+    ignore_case: bool,
+    max_matches: usize,
+    allow: &dyn Fn(&PageText) -> bool,
+) -> Result<(Vec<GrepHit>, bool), String> {
+    if pattern.is_empty() || pattern.len() > 500 {
+        return Err("pattern must be 1-500 characters".into());
+    }
+    let re = regex::RegexBuilder::new(pattern)
+        .case_insensitive(ignore_case)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|e| format!("invalid pattern: {e}"))?;
+    let mut hits = Vec::new();
+    for page in pages.iter().filter(|p| allow(p)) {
+        for (i, line) in page.text.lines().enumerate() {
+            if re.is_match(line) {
+                if hits.len() >= max_matches {
+                    return Ok((hits, true));
+                }
+                hits.push(GrepHit {
+                    id: page.id.clone(),
+                    title: page.title.clone(),
+                    line: i + 1,
+                    text: line.chars().take(300).collect(),
+                });
+            }
+        }
+    }
+    Ok((hits, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(id: &str, coll: &str, text: &str) -> PageText {
+        PageText {
+            id: id.into(),
+            coll: coll.into(),
+            title: id.into(),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn grep_finds_lines_with_numbers_and_respects_scope() {
+        let pages = vec![
+            page("a", "acme/kb-main", "one\nrotate the Password\nthree"),
+            page("b", "acme/kb-team", "password here too"),
+        ];
+        let (hits, trunc) =
+            grep_pages(&pages, "password", true, 10, &|p| p.coll == "acme/kb-main").unwrap();
+        assert!(!trunc);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].id.as_str(), hits[0].line), ("a", 2));
+        let (hits, _) = grep_pages(&pages, "password", false, 10, &|_| true).unwrap();
+        assert_eq!(
+            hits.len(),
+            1,
+            "case-sensitive matches only the lowercase line"
+        );
+    }
+
+    #[test]
+    fn grep_is_bounded() {
+        let many = "x\n".repeat(50);
+        let pages = vec![page("a", "c", &many)];
+        let (hits, trunc) = grep_pages(&pages, "x", false, 5, &|_| true).unwrap();
+        assert_eq!((hits.len(), trunc), (5, true));
+        assert!(grep_pages(&pages, "", false, 5, &|_| true).is_err());
+        assert!(grep_pages(&pages, &"a".repeat(501), false, 5, &|_| true).is_err());
+        assert!(grep_pages(&pages, "(unclosed", false, 5, &|_| true).is_err());
+        // a pathological pattern still terminates (no backtracking engine)
+        let long = vec![page("a", "c", &"a".repeat(20000))];
+        assert!(grep_pages(&long, "(a+)+$", false, 5, &|_| true).is_ok());
     }
 }

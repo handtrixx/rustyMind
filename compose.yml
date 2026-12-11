@@ -12,7 +12,13 @@
 #
 # Listens on 127.0.0.1:8000 only. To serve it elsewhere, put a reverse proxy in front
 # and list the public host name in ALLOWED_HOSTS (and, to keep the vault private,
-# set VAULT_HOSTS to a host only your private network can reach).
+# set VAULT_HOSTS (vault, mirror) and ADMIN_HOSTS (user management) to a host only your
+# private network can reach).
+#
+# Web GUI: http://127.0.0.1:8000/ui/  (sign in with a token; UI_ENABLED=false removes it).
+# Features: MODULES=kb-read,vault,... limits what the instance serves; empty = all.
+# Managing users from the GUI, rmctl or the admin tools needs the registry mounted read-write:
+# drop the ":ro" on the users.json volume below. The read-only mount is the safer default.
 name: rustymind
 
 services:

@@ -348,6 +348,49 @@ impl Vault {
         );
     }
 
+    /// Audit an administrative action (user changes): names only, never tokens.
+    pub fn audit_action(&self, principal: &str, action: &str, target: &str) {
+        self.audit(principal, action, "", target);
+    }
+
+    /// Audit rows (vault and knowledge-base writes), newest first, optionally filtered by
+    /// principal and/or action. Rows are (kind, ts, principal, action, namespace, target).
+    pub fn audit_query(
+        &self,
+        limit: usize,
+        principal: Option<&str>,
+        action: Option<&str>,
+    ) -> Vec<(String, String, String, String, String, String)> {
+        type Row = (String, String, String, String, String, String);
+        let db = self.db.lock().unwrap();
+        let mut out: Vec<Row> = Vec::new();
+        let like = |o: Option<&str>| o.map(|v| v.to_string()).unwrap_or_default();
+        let (p, a) = (like(principal), like(action));
+        if let Ok(mut st) = db.prepare(
+            "SELECT 'vault', ts, principal, action, namespace, target FROM vault_audit
+             WHERE (?1 = '' OR principal = ?1) AND (?2 = '' OR action = ?2) ORDER BY id DESC LIMIT ?3",
+        ) {
+            if let Ok(rows) = st.query_map(params![p, a, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            }) {
+                out.extend(rows.filter_map(Result::ok));
+            }
+        }
+        if let Ok(mut st) = db.prepare(
+            "SELECT 'kb', ts, principal, action, '', target FROM kb_audit
+             WHERE (?1 = '' OR principal = ?1) AND (?2 = '' OR action = ?2) ORDER BY id DESC LIMIT ?3",
+        ) {
+            if let Ok(rows) = st.query_map(params![p, a, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            }) {
+                out.extend(rows.filter_map(Result::ok));
+            }
+        }
+        out.sort_by(|x, y| y.1.cmp(&x.1));
+        out.truncate(limit);
+        out
+    }
+
     /// Audit a system action (mirror runs): counts and names only, never values.
     pub fn audit_system(&self, action: &str, target: &str) {
         self.audit("system", action, "", target);
@@ -1168,6 +1211,67 @@ impl Vault {
         Ok(next)
     }
 
+    // --- admin: removing a user without orphaning their namespaces ----------------
+
+    /// Namespaces this user holds a wrapped key for.
+    pub fn namespaces_of(&self, user: &str) -> Vec<String> {
+        let db = self.db.lock().unwrap();
+        let mut stmt = match db.prepare(
+            "SELECT namespace FROM vault_namespace_keys WHERE principal=?1 ORDER BY namespace",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map(params![user], |r| r.get::<_, String>(0));
+        match rows {
+            Ok(r) => r.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Give the acting admin their own wrapped copy of every namespace key `user` holds
+    /// (the admin bypass unwraps it through the user's token, which must still be in
+    /// the registry). Call BEFORE removing the user. Returns the namespaces taken over.
+    pub async fn adopt_namespaces(&self, admin: &Principal, user: &str) -> Result<Vec<String>> {
+        if !admin.admin {
+            bail!("requires admin");
+        }
+        let mut taken = Vec::new();
+        for ns in self.namespaces_of(user) {
+            if self.data_key(admin, &ns, false).await?.is_none() {
+                bail!("could not take over namespace {ns:?}; user not removed");
+            }
+            taken.push(ns);
+        }
+        Ok(taken)
+    }
+
+    /// Remove the user's wrapped keys and staged copies. Call AFTER the user is gone
+    /// from the registry and `adopt_namespaces` succeeded.
+    pub fn drop_user_keys(&self, admin: &str, user: &str) -> usize {
+        let n = {
+            let db = self.db.lock().unwrap();
+            let a = db
+                .execute(
+                    "DELETE FROM vault_namespace_keys WHERE principal=?1",
+                    params![user],
+                )
+                .unwrap_or(0);
+            let _ = db.execute(
+                "DELETE FROM vault_namespace_keys_staged WHERE principal=?1",
+                params![user],
+            );
+            a
+        };
+        self.audit(
+            admin,
+            "user-keys-dropped",
+            "",
+            &format!("{user}: {n} key(s)"),
+        );
+        n
+    }
+
     // --- admin: token rotation (re-wrap) ----------------------------------------
     //
     // Rotating a user's token must not orphan their namespaces: every data key
@@ -1562,7 +1666,7 @@ mod tests {
     use super::*;
     use crate::identity::Registry;
 
-    fn temp_vault(name: &str) -> (Vault, Arc<Registry>, std::path::PathBuf) {
+    pub(super) fn temp_vault(name: &str) -> (Vault, Arc<Registry>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("rm-vault-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let users = dir.join("users.json");
@@ -1584,8 +1688,9 @@ mod tests {
         (vault, registry, dir)
     }
 
-    fn principal(name: &str, admin: bool) -> Principal {
+    pub(super) fn principal(name: &str, admin: bool) -> Principal {
         Principal {
+            modules: vec![],
             name: name.into(),
             admin,
             collections: vec![],
@@ -2348,6 +2453,70 @@ mod tests {
             .unwrap();
         assert_eq!((v, m.as_str()), (1, "{}"));
         drop(db);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod user_removal_tests {
+    use super::tests::{principal as principal_pub, temp_vault as temp_vault_pub};
+
+    #[tokio::test]
+    async fn deleting_a_user_never_orphans_their_namespaces() {
+        let (vault, _reg, dir) = temp_vault_pub("adopt");
+        let alice = principal_pub("alice", true);
+        let bob = principal_pub("bob", false);
+        vault
+            .put(&bob, "bob", "secret", "bobs-value", false)
+            .await
+            .unwrap();
+        vault
+            .put(&alice, "shared", "k", "shared-value", false)
+            .await
+            .unwrap();
+        vault.grant(&alice, "shared", "bob").await.unwrap();
+        assert_eq!(
+            vault.namespaces_of("bob"),
+            vec!["bob".to_string(), "shared".to_string()]
+        );
+
+        let taken = vault.adopt_namespaces(&alice, "bob").await.unwrap();
+        assert_eq!(taken, vec!["bob".to_string(), "shared".to_string()]);
+        let dropped = vault.drop_user_keys("alice", "bob");
+        assert_eq!(dropped, 2);
+        assert!(vault.namespaces_of("bob").is_empty());
+        // the admin can still read what the removed user owned
+        assert_eq!(
+            vault.get(&alice, "bob", "secret").await.unwrap().unwrap(),
+            "bobs-value"
+        );
+        assert_eq!(
+            vault.get(&alice, "shared", "k").await.unwrap().unwrap(),
+            "shared-value"
+        );
+        // and a non-admin cannot adopt
+        assert!(vault.adopt_namespaces(&bob, "alice").await.is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn audit_query_filters_and_never_holds_values() {
+        let (vault, _reg, dir) = temp_vault_pub("auditq");
+        let alice = principal_pub("alice", true);
+        vault
+            .put(&alice, "alice", "k", "TOPSECRET", false)
+            .await
+            .unwrap();
+        vault.audit_action("alice", "user-create", "ci");
+        vault.audit_kb("alice", "kb-new", "page-1");
+        let all = vault.audit_query(50, None, None);
+        assert!(all.iter().any(|r| r.0 == "kb") && all.iter().any(|r| r.0 == "vault"));
+        let only = vault.audit_query(50, Some("alice"), Some("user-create"));
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].5, "ci");
+        assert!(vault.audit_query(50, Some("nobody"), None).is_empty());
+        let flat = format!("{all:?}");
+        assert!(!flat.contains("TOPSECRET"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -16,7 +16,9 @@
 //! vault values ALWAYS come from stdin (never argv - argv leaks into ps/history).
 //!
 //! Commands:
-//!   status | tools
+//!   me | modules | tools [--module M]
+//!   call <tool> [--json OBJ | --arg key=value ...] [--module M]   (any tool; JSON on stdin when piped)
+//!   status
 //!   search <query> [--collection C] [--limit N] [--include-archived] [--json]
 //!   memories [--min-importance M] [--tag T] [--include-archived] [--json]
 //!   read <doc_id> [--section S]
@@ -25,7 +27,11 @@
 //!   update <id> [--title T] [--body B | --body-file F | stdin] [--append] [--importance I] [--tags T] [--summary S]
 //!   archive <id> --superseded-by X
 //!   scan [--body T | --body-file F | stdin]
-//!   cleanup
+//!   cleanup | grep <pattern> [--collection C] [-i] [--max N] [--include-archived]
+//!   users | users set <name> [--admin|--no-admin] [--collections a,b] [--write-repos a,b] [--modules m,n]
+//!   users rotate <name> | users delete <name>
+//!   audit [--limit N] [--user U] [--action A] | config
+//!   vault history <ns> <key> | vault restore <ns> <key> <version> | vault rewrap stage|commit|abort <user>
 //!   vault list [ns] | vault get <ns> <key> | vault put <ns> <key> [--no-mirror] (stdin)
 //!   vault delete <ns> <key> | vault grant <ns> <user> | vault revoke <ns> <user>
 //!   mirror vault [--dry-run] | mirror kb [--dry-run] [--repo R]
@@ -55,6 +61,12 @@ vault:  vault list [ns] | vault get <ns> <key> | vault put <ns> <key>
         [--no-mirror] (value on stdin) | vault delete <ns> <key> | vault grant
         <ns> <user> | vault revoke <ns> <user>
 mirror: mirror vault [--dry-run] | mirror kb [--dry-run] [--repo R]
+more:   me | modules | tools [--module M] | grep <pattern> [-i] [--collection C] [--max N]
+        call <tool> [--json OBJ | --arg key=value ...] [--module M]  (any tool)
+        users | users set <name> [--admin|--no-admin] [--collections a,b] [--write-repos a,b]
+        [--modules m,n] | users rotate <name> | users delete <name> | audit [--limit N]
+        [--user U] [--action A] | config | vault history <ns> <key> | vault restore <ns>
+        <key> <version> | vault rewrap stage|commit|abort <user>
 
 env:    RUSTYMIND_URL (default http://127.0.0.1:8000), RUSTYMIND_TOKEN (required)
 "#
@@ -142,15 +154,27 @@ async fn mcp_result(
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
+    mcp_result_at(client, url, "/mcp", token, method, params).await
+}
+
+/// Same, against a specific endpoint: `/mcp` (every module) or `/mcp/<module>`.
+async fn mcp_result_at(
+    client: &reqwest::Client,
+    url: &str,
+    path: &str,
+    token: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
     let resp = client
-        .post(format!("{url}/mcp"))
+        .post(format!("{url}{path}"))
         .header("Authorization", format!("Bearer {token}"))
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
         .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
         .send()
         .await
-        .map_err(|e| format!("request to {url}/mcp: {e}"))?;
+        .map_err(|e| format!("request to {url}{path}: {e}"))?;
     let status = resp.status();
     let text = resp.text().await.map_err(|e| e.to_string())?;
     if !status.is_success() {
@@ -207,9 +231,54 @@ async fn mcp_call(
         return Err(text_of(&result).unwrap_or_else(|| "tool error".into()));
     }
     // Tools answer with a JSON string; parse it for structured handling.
-    Ok(text_of(&result)
+    let value = text_of(&result)
         .map(|t| serde_json::from_str(&t).unwrap_or(Value::String(t)))
-        .unwrap_or(Value::Null))
+        .unwrap_or(Value::Null);
+    // The server reports tool-level failures as {"error": "..."} in the content (not only
+    // through isError), so a script must see a non-zero exit for them too.
+    if let Some(msg) = value.get("error").and_then(Value::as_str) {
+        return Err(msg.to_string());
+    }
+    Ok(value)
+}
+
+/// A GET against the REST door (`/v1/...`) with the bearer token.
+async fn rest_get(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    path: &str,
+) -> Result<Value, String> {
+    let resp = client
+        .get(format!("{url}{path}"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .map_err(|e| format!("request to {url}{path}: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        let detail = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_string))
+            .unwrap_or_else(|| truncate(&text, 200));
+        return Err(format!("HTTP {status}: {detail}"));
+    }
+    serde_json::from_str(&text).map_err(|e| format!("bad response: {e}"))
+}
+
+/// A freshly issued token is printed ONCE, on its own line, to stdout; everything else
+/// goes to stderr, so `TOKEN=$(rmctl users set ci --modules vault)` captures only the token.
+fn print_issued_token(v: &Value) {
+    if let Some(t) = v["token"].as_str() {
+        eprintln!(
+            "user {}: token issued once, store it now",
+            v["name"].as_str().unwrap_or("")
+        );
+        println!("{t}");
+    } else {
+        emit(v);
+    }
 }
 
 fn emit(v: &Value) {
@@ -279,7 +348,11 @@ async fn run(
             Ok(())
         }
         "tools" => {
-            let v = mcp_result(client, url, token, "tools/list", json!({})).await?;
+            let path = match extract(&mut args, "--module") {
+                Some(m) => format!("/mcp/{m}"),
+                None => "/mcp".to_string(),
+            };
+            let v = mcp_result_at(client, url, &path, token, "tools/list", json!({})).await?;
             let names: Vec<&str> = v
                 .get("tools")
                 .and_then(Value::as_array)
@@ -389,6 +462,233 @@ async fn run(
             emit(&call!("kb_cleanup_report", json!({})).await?);
             Ok(())
         }
+        "me" => {
+            emit(&rest_get(client, url, token, "/v1/me").await?);
+            Ok(())
+        }
+        "modules" => {
+            let v = rest_get(client, url, token, "/v1/modules").await?;
+            for m in v["modules"].as_array().cloned().unwrap_or_default() {
+                let state = if m["enabled"] != true {
+                    "disabled"
+                } else if m["usable"] == true {
+                    "yes"
+                } else {
+                    "not for you"
+                };
+                println!(
+                    "{:<10} {:<12} {} tools  {}",
+                    m["name"].as_str().unwrap_or(""),
+                    state,
+                    m["tools"].as_array().map(|t| t.len()).unwrap_or(0),
+                    m["description"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        "call" => {
+            let tool = positional(&mut args)
+                .ok_or("usage: rmctl call <tool> [--json OBJ | --arg key=value ...]")?;
+            let module = extract(&mut args, "--module");
+            let mut obj = match extract(&mut args, "--json") {
+                Some(j) => serde_json::from_str::<Value>(&j).map_err(|e| format!("--json: {e}"))?,
+                None if !std::io::stdin().is_terminal() && !args.iter().any(|a| a == "--arg") => {
+                    let mut text = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut text)
+                        .map_err(|e| format!("stdin: {e}"))?;
+                    if text.trim().is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str(&text).map_err(|e| format!("stdin JSON: {e}"))?
+                    }
+                }
+                None => json!({}),
+            };
+            while let Some(kv) = extract(&mut args, "--arg") {
+                let (k, v) = kv.split_once('=').ok_or("--arg needs key=value")?;
+                // numbers and booleans are passed as such; everything else is a string
+                let value = serde_json::from_str::<Value>(v)
+                    .ok()
+                    .filter(|x| x.is_number() || x.is_boolean())
+                    .unwrap_or_else(|| Value::String(v.to_string()));
+                obj.as_object_mut()
+                    .ok_or("arguments must be a JSON object")?
+                    .insert(k.to_string(), value);
+            }
+            finish(&args)?;
+            let path = module
+                .map(|m| format!("/mcp/{m}"))
+                .unwrap_or_else(|| "/mcp".to_string());
+            let result = mcp_result_at(
+                client,
+                url,
+                &path,
+                token,
+                "tools/call",
+                json!({"name": tool, "arguments": obj}),
+            )
+            .await?;
+            let text = result["content"]
+                .as_array()
+                .and_then(|c| {
+                    c.iter()
+                        .find_map(|x| x["text"].as_str().map(str::to_string))
+                })
+                .unwrap_or_default();
+            let parsed = serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text));
+            let failed = result["isError"] == true || parsed.get("error").is_some();
+            emit(&parsed);
+            if failed {
+                Err("the tool reported an error".into())
+            } else {
+                Ok(())
+            }
+        }
+        "grep" => {
+            let pattern = positional(&mut args).ok_or(
+                "usage: rmctl grep <pattern> [-i] [--collection C] [--max N] [--include-archived]",
+            )?;
+            let ignore = has_flag(&mut args, "-i");
+            let archived = has_flag(&mut args, "--include-archived");
+            let coll = extract(&mut args, "--collection");
+            let max = extract(&mut args, "--max").and_then(|m| m.parse::<u64>().ok());
+            finish(&args)?;
+            let v = call!("kb_grep", json!({"pattern": pattern, "ignore_case": ignore, "include_archived": archived, "collection": coll, "max_matches": max})).await?;
+            for m in v["matches"].as_array().cloned().unwrap_or_default() {
+                println!(
+                    "{}:{}: {}",
+                    m["id"].as_str().unwrap_or("?"),
+                    m["line"],
+                    m["text"].as_str().unwrap_or("")
+                );
+            }
+            if v["truncated"] == true {
+                eprintln!("(truncated: raise --max)");
+            }
+            Ok(())
+        }
+        "users" => {
+            let sub = positional(&mut args).unwrap_or_else(|| "list".to_string());
+            match sub.as_str() {
+                "list" => {
+                    let v = call!("admin_users", json!({})).await?;
+                    if v["writable"] != true {
+                        eprintln!("note: the users registry is read-only; changes are refused");
+                    }
+                    for u in v["users"].as_array().cloned().unwrap_or_default() {
+                        let list = |k: &str, empty: &str| {
+                            let a: Vec<String> = u[k]
+                                .as_array()
+                                .map(|x| {
+                                    x.iter()
+                                        .filter_map(|y| y.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if a.is_empty() {
+                                empty.to_string()
+                            } else {
+                                a.join(",")
+                            }
+                        };
+                        println!(
+                            "{:<20} {:<6} fp={}  modules={}  read={}  write={}",
+                            u["name"].as_str().unwrap_or(""),
+                            if u["admin"] == true { "admin" } else { "-" },
+                            u["token_fp"].as_str().unwrap_or(""),
+                            list("modules", "all"),
+                            list("collections", "all"),
+                            list("write_repos", "none")
+                        );
+                    }
+                    Ok(())
+                }
+                "set" => {
+                    let name =
+                        positional(&mut args).ok_or("usage: rmctl users set <name> [options]")?;
+                    let mut body = json!({"name": name});
+                    if has_flag(&mut args, "--admin") {
+                        body["admin"] = json!(true);
+                    }
+                    if has_flag(&mut args, "--no-admin") {
+                        body["admin"] = json!(false);
+                    }
+                    for (flag, key) in [
+                        ("--collections", "collections"),
+                        ("--write-repos", "write_repos"),
+                        ("--modules", "modules"),
+                    ] {
+                        if let Some(v) = extract(&mut args, flag) {
+                            body[key] = json!(v
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|x| !x.is_empty())
+                                .collect::<Vec<_>>());
+                        }
+                    }
+                    finish(&args)?;
+                    let v = call!("admin_user_set", body).await?;
+                    print_issued_token(&v);
+                    Ok(())
+                }
+                "rotate" => {
+                    let name = positional(&mut args).ok_or("usage: rmctl users rotate <name>")?;
+                    finish(&args)?;
+                    let v = call!("admin_user_rotate", json!({"name": name})).await?;
+                    print_issued_token(&v);
+                    Ok(())
+                }
+                "delete" => {
+                    let name = positional(&mut args).ok_or("usage: rmctl users delete <name>")?;
+                    finish(&args)?;
+                    emit(&call!("admin_user_delete", json!({"name": name})).await?);
+                    Ok(())
+                }
+                other => Err(format!(
+                    "unknown users subcommand {other:?} (list|set|rotate|delete)"
+                )),
+            }
+        }
+        "audit" => {
+            let limit = extract(&mut args, "--limit").and_then(|v| v.parse::<u64>().ok());
+            let user = extract(&mut args, "--user");
+            let action = extract(&mut args, "--action");
+            finish(&args)?;
+            let v = call!(
+                "admin_audit",
+                json!({"limit": limit, "principal": user, "action": action})
+            )
+            .await?;
+            for r in v["rows"].as_array().cloned().unwrap_or_default() {
+                println!(
+                    "{}  {:<5} {:<14} {:<16} {} {}",
+                    r["ts"].as_str().unwrap_or(""),
+                    r["kind"].as_str().unwrap_or(""),
+                    r["principal"].as_str().unwrap_or(""),
+                    r["action"].as_str().unwrap_or(""),
+                    r["namespace"].as_str().unwrap_or(""),
+                    r["target"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        "config" => {
+            let v = call!("admin_config", json!({})).await?;
+            println!(
+                "rustyMind {} (registry writable: {})",
+                v["version"].as_str().unwrap_or("?"),
+                v["registry_writable"]
+            );
+            for c in v["variables"].as_array().cloned().unwrap_or_default() {
+                println!(
+                    "{:<36} {}",
+                    c["name"].as_str().unwrap_or(""),
+                    c["value"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
         "vault" => {
             let sub = positional(&mut args)
                 .ok_or("usage: rmctl vault list|get|put|delete|grant|revoke ...")?;
@@ -432,8 +732,33 @@ async fn run(
                     emit(&call!("vault_revoke", json!({"namespace": ns, "user": user})).await?);
                     Ok(())
                 }
+                "history" => {
+                    let (ns, key) = vault_pair(&mut args)?;
+                    finish(&args)?;
+                    emit(&call!("vault_history", json!({"namespace": ns, "key": key})).await?);
+                    Ok(())
+                }
+                "restore" => {
+                    let (ns, key) = vault_pair(&mut args)?;
+                    let version = positional(&mut args).and_then(|v| v.trim_start_matches('v').parse::<i64>().ok()).ok_or("usage: rmctl vault restore <ns> <key> <version>")?;
+                    finish(&args)?;
+                    emit(&call!("vault_restore", json!({"namespace": ns, "key": key, "version": version})).await?);
+                    Ok(())
+                }
+                "rewrap" => {
+                    let action = positional(&mut args).ok_or("usage: rmctl vault rewrap stage|commit|abort <user>")?;
+                    let user = positional(&mut args).ok_or("usage: rmctl vault rewrap stage|commit|abort <user>")?;
+                    let new_token = if action == "stage" {
+                        let mut t = String::new();
+                        std::io::stdin().read_to_string(&mut t).map_err(|e| format!("stdin: {e}"))?;
+                        Some(t.trim().to_string()).filter(|t| !t.is_empty())
+                    } else { None };
+                    finish(&args)?;
+                    emit(&call!("vault_rewrap", json!({"user": user, "action": action, "new_token": new_token})).await?);
+                    Ok(())
+                }
                 other => Err(format!(
-                    "unknown vault subcommand {other:?} (list|get|put|delete|grant|revoke)"
+                    "unknown vault subcommand {other:?} (list|get|put|delete|grant|revoke|history|restore|rewrap)"
                 )),
             }
         }
@@ -532,6 +857,35 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_errors_are_detected_in_the_content() {
+        let v = json!({"error": "refusing to remove the user you are authenticated as"});
+        assert_eq!(
+            v.get("error").and_then(Value::as_str).map(str::to_string),
+            Some("refusing to remove the user you are authenticated as".to_string())
+        );
+        assert!(json!({"ok": true}).get("error").is_none());
+    }
+
+    #[test]
+    fn call_arguments_are_typed() {
+        let v = serde_json::from_str::<Value>("42")
+            .ok()
+            .filter(|x| x.is_number() || x.is_boolean());
+        assert_eq!(v, Some(json!(42)));
+        assert!(serde_json::from_str::<Value>("\"text\"")
+            .ok()
+            .filter(|x| x.is_number() || x.is_boolean())
+            .is_none());
+        assert!(
+            serde_json::from_str::<Value>("[1]")
+                .ok()
+                .filter(|x| x.is_number() || x.is_boolean())
+                .is_none(),
+            "arrays stay strings (use --json)"
+        );
+    }
 
     #[test]
     fn flag_extraction() {
