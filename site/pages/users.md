@@ -38,6 +38,40 @@ The file is a secret: it holds every token, and the vault keys are derived from 
 and never commit it. The service reloads the file when it changes, and fails closed: when
 the file cannot be read, nobody is authorised.
 
+## Several people on one server
+
+One server can serve people who must not see each other's knowledge or secrets, for example two
+households sharing a host. Give each person a knowledge-base repository of their own and a user pair
+(the person, and their agent), each limited to that repository:
+
+```json
+{"users": [
+  {"name": "alice", "token": "<64 hex>", "collections": ["acme/kb-alice"], "write_repos": ["acme/kb-alice"],
+   "modules": ["kb-read", "kb-write", "vault"], "oidc": ["sub:<alice's subject>"]},
+  {"name": "alice-agent", "token": "<64 hex>", "collections": ["acme/kb-alice"], "write_repos": ["acme/kb-alice"],
+   "modules": ["kb-read", "kb-write"]},
+  {"name": "bob", "token": "<64 hex>", "collections": ["acme/kb-bob"], "write_repos": ["acme/kb-bob"],
+   "modules": ["kb-read", "kb-write", "vault"], "oidc": ["sub:<bob's subject>"]}
+]}
+```
+
+What that gives you, and what the test suite checks on every change:
+
+- **Reading** is limited to `collections`: search, browse, grep and read-by-id answer "not in your read scope"
+  for the other person's repository, and a search without a `collection` only ever returns your own pages.
+- **Writing** is limited to `write_repos`; every commit carries `Written-by: <user>`, so the history shows
+  who (or which agent) wrote what.
+- **The vault** has one namespace per user. Nobody reads another user's namespace, and only an admin can
+  share one (the owner can take the sharing back).
+- **No administration**: neither person (nor an agent) can use the admin module or the mirrors unless you
+  make them an admin or an [operator](admin.html).
+- An agent's `modules` can be narrower than its person's (no vault for the agent, for example), so a leaked agent token
+  reaches only the pages.
+
+An **admin** is the exception on purpose: it can read every repository and every namespace. Keep admin
+for the person who runs the server, and put the others on scoped users. When the registry file is
+edited by hand, note that the OIDC mapping (`oidc`) can only be set by an admin.
+
 ## Four ways to manage users
 
 All of them end in the same code, so the same rules apply.

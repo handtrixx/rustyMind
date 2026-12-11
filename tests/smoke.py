@@ -599,6 +599,62 @@ def main():
         code, out, err = ctl("new", "via-cli", "--title", "Via CLI", "--body", "b", "--repo", "acme/kbw2", token=dual)
         ok(code == 0 and "kb/via-cli.md" in contents2, "rmctl new --repo", out + err)
 
+        print("-- two tenants on one server: separate read scope, write scope, vault and no administration")
+        tokens = {}
+        for who, repo in (("tenant-a", "acme/kbw"), ("tenant-b", "acme/kbw2")):
+            st, r = http("POST", "/v1/tools/admin_user_set", body={"name": who, "collections": [repo], "write_repos": [repo], "modules": ["kb-read", "kb-write", "vault"]})
+            ok(st == 200 and r.get("token"), "admin creates " + who + " with a scope of its own repository", (st, r))
+            tokens[who] = r["token"]
+        ta, tb = tokens["tenant-a"], tokens["tenant-b"]
+        n1, n2 = len(puts), len(puts2)
+        st, r = http("POST", "/v1/tools/kb_new", token=ta, body={"id": "tenant-a-note", "title": "A's note", "body": "a\n"})
+        ok(st == 200 and len(puts) == n1 + 1 and len(puts2) == n2 and puts[-1][1]["message"].endswith("Written-by: tenant-a"), "tenant A writes to its repository, signed as tenant-a", (st, r))
+        st, r = http("POST", "/v1/tools/kb_new", token=tb, body={"id": "tenant-b-note", "title": "B's note", "body": "b\n"})
+        ok(st == 200 and len(puts2) == n2 + 1 and len(puts) == n1 + 1 and puts2[-1][1]["message"].endswith("Written-by: tenant-b"), "tenant B writes to its own, signed as tenant-b", (st, r))
+        n1, n2 = len(puts), len(puts2)
+        st, r = http("POST", "/v1/tools/kb_new", token=tb, body={"id": "intrusion", "title": "x", "body": "x", "repo": "acme/kbw"})
+        ok(st == 403 and len(puts) == n1, "B cannot write to A's repository", (st, r))
+        st, r = http("POST", "/v1/tools/kb_new", token=ta, body={"id": "intrusion", "title": "x", "body": "x", "repo": "acme/kbw2"})
+        ok(st == 403 and len(puts2) == n2, "A cannot write to B's repository", (st, r))
+        st, r = http("POST", "/v1/tools/kb_update", token=ta, body={"id": "tenant-b-note", "body": "hijacked\n", "append": True, "repo": "acme/kbw2"})
+        ok(st == 403 and len(puts2) == n2, "A cannot update a page in B's repository", (st, r))
+        for tool_name, body_ in (("semantic_search", {"query": "note", "collection": "acme/kbw2"}), ("kb_grep", {"pattern": "b", "collection": "acme/kbw2"}),
+                                 ("kb_browse", {"collection": "acme/kbw2"})):
+            st, r = http("POST", "/v1/tools/" + tool_name, token=ta, body=body_)
+            ok(st in (400, 403) and "read scope" in json.dumps(r), f"A cannot use {tool_name} on B's repository", (st, r))
+        st, r = http("POST", "/v1/tools/kb_read_page", token=ta, body={"doc_id": "git:acme/kbw2:kb/tenant-b-note.md"})
+        ok(st in (400, 403) and "read scope" in json.dumps(r), "A cannot read a page of B by its id", (st, r))
+        st, r = http("POST", "/v1/tools/kb_read_page", token=tb, body={"doc_id": "git:acme/kbw2:kb/tenant-b-note.md"})
+        ok("read scope" not in json.dumps(r), "B's own page passes the read-scope check", (st, r))
+        st, r = http("POST", "/v1/tools/kb_read_page", token=tb, body={"doc_id": "git:acme/kbw:kb/tenant-a-note.md"})
+        ok(st in (400, 403) and "read scope" in json.dumps(r), "...and B cannot read A's", (st, r))
+        # the vault: one namespace per user
+        ok(http("POST", "/v1/vault/entry", token=ta, body={"namespace": "tenant-a", "key": "db", "value": "a-secret"})[0] in (200, 201), "A stores a secret in its own namespace")
+        ok(http("POST", "/v1/vault/entry", token=tb, body={"namespace": "tenant-b", "key": "db", "value": "b-secret"})[0] in (200, 201), "B stores one in its own")
+        st, r = http("GET", "/v1/vault/entries?ns=tenant-a", token=tb)
+        ok(st == 403 and "a-secret" not in json.dumps(r), "B cannot read A's namespace", st)
+        st, r = http("GET", "/v1/vault/entries?ns=tenant-b", token=ta)
+        ok(st == 403 and "b-secret" not in json.dumps(r), "A cannot read B's namespace", st)
+        st, r = http("POST", "/v1/vault/entry", token=ta, body={"namespace": "tenant-b", "key": "planted", "value": "x"})
+        ok(st == 403, "A cannot write into B's namespace", st)
+        st, r = http("POST", "/v1/tools/vault_list", token=tb, body={})
+        ok(st == 200 and "tenant-a" not in json.dumps(r), "B's namespace list does not mention A's", (st, r))
+        # no administration, no mirrors, and the other tenant's token is not discoverable
+        for tool_name in ("admin_users", "admin_audit", "admin_settings", "admin_user_set", "kb_mirror", "vault_mirror"):
+            ok(http("POST", "/v1/tools/" + tool_name, token=ta, body={})[0] == 403, f"a tenant cannot use {tool_name}")
+        st, r = http("GET", "/v1/me", token=ta)
+        ok(st == 200 and r.get("name") == "tenant-a" and r.get("collections") == ["acme/kbw"] and tb not in json.dumps(r), "/v1/me tells a tenant who it is and nothing about the others", r)
+        st, r = http("POST", "/v1/tools/vault_grant", token=ta, body={"namespace": "tenant-a", "user": "tenant-b"})
+        ok(st in (400, 403) and http("GET", "/v1/vault/entries?ns=tenant-a", token=tb)[0] == 403, "a tenant cannot hand its namespace to another user (only an admin grants)", (st, r))
+        ok(http("POST", "/v1/tools/vault_grant", body={"namespace": "tenant-a", "user": "tenant-b"})[0] == 200 and http("GET", "/v1/vault/entries?ns=tenant-a", token=tb)[0] == 200, "an admin can share it, and only then B reads it")
+        st, r = http("POST", "/v1/tools/vault_revoke", token=ta, body={"namespace": "tenant-a", "user": "tenant-b"})
+        ok(st == 200 and http("GET", "/v1/vault/entries?ns=tenant-a", token=tb)[0] == 403, "the owner can revoke it again", (st, r))
+        # removing a tenant leaves the other untouched and keeps its secrets with the admin
+        st, r = http("POST", "/v1/tools/admin_user_delete", body={"name": "tenant-b"})
+        ok(st == 200 and http("POST", "/v1/tools/semantic_status", token=ta, body={})[0] == 200 and http("GET", "/v1/vault/entries?ns=tenant-a", token=ta)[0] == 200, "deleting tenant B leaves A working", (st, r))
+        ok(http("GET", "/v1/me", token=tb)[0] == 401, "B's token stops working")
+        http("POST", "/v1/tools/admin_user_delete", body={"name": "tenant-a"})
+
         print("-- rmvault import / export (migrating .env files)")
         envf = os.path.join(work, "legacy.env")
         open(envf, "w").write('# comment\nDB_PASSWORD="pa$$word #1"\nAPI_KEY=abc123\nEMPTY=\n')
