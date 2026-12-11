@@ -49,7 +49,9 @@ chmod 600 users.json
 mkdir -p data && sudo chown 1000:1000 data
 ```
 
-The container runs as user 1000 and reads `users.json` through a read-only mount.
+The container runs as user 1000 and reads `users.json` through a read-only mount. To create
+users and rotate tokens later from the web GUI or `rmctl`, mount it read-write instead (see
+[Users and tokens](users.html)).
 
 ## 3. Start
 
@@ -97,8 +99,21 @@ docker compose --env-file ./app.env up -d
 `fetch` writes an environment file that Docker Compose reads back exactly, mode `0600`, and
 writes nothing at all when a namespace cannot be read.
 
+## 7. Look around in the browser
+
+Open `http://127.0.0.1:8000/ui/` and sign in with the admin token. The Dashboard shows which
+[modules](modules.html) the server offers, the Knowledge base page searches, and the Tools page
+runs any tool from a form. See [Web GUI](gui.html).
+
+## 8. Connect an agent
+
+Point your MCP client at `http://127.0.0.1:8000/mcp` with the header
+`Authorization: Bearer <token>`. [Connect a client](clients.html) has the exact settings for
+Claude Code and Zed, and [Use it from CI](ci.html) covers scripts and pipelines.
+
 ## Next
 
-- [Concepts](concepts.html) explains users, scopes and namespaces.
+- [Concepts](concepts.html) explains users, scopes, modules and namespaces.
+- [Users and tokens](users.html) adds clients with their own limits.
 - [Vault](vault.html) covers versions, files, rotation and delivery.
 - [Operations](operations.html) covers reverse proxies, backups and upgrades.

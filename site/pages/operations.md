@@ -23,6 +23,24 @@ VAULT_HOSTS=vault.internal.example.com
 Then the knowledge base answers on both names and the vault only on the internal one; a vault
 request to `kb.example.com` gets a 403 saying the vault is not served on that host.
 
+`ADMIN_HOSTS` does the same for the `admin` module (user management, audit log, configuration).
+It falls back to `VAULT_HOSTS` when empty, so the line above already protects both. The web GUI
+at `/ui` is served on every allowed host, but the calls it makes follow these rules, so on the
+public name it shows the knowledge base and nothing else.
+
+## Choosing what an instance serves
+
+`MODULES` limits the instance to some [modules](modules.html), for example `MODULES=kb-read` for a
+read-only knowledge-base server. `UI_ENABLED=false` removes the web GUI. Check the result with
+`rmctl modules` and, as an admin, the Settings page or `rmctl config`.
+
+## Managing users from the service
+
+Mount the registry read-write to create users and rotate tokens through the GUI, `rmctl users`
+or the admin tools, and keep the `admin` module on a private host. With the read-only mount
+the quickstart uses, the same calls fail with a message that says why. See
+[Users and tokens](users.html).
+
 ## Backups
 
 The vault is a SQLite database in WAL mode, so a plain file copy can be torn. Take a
@@ -71,7 +89,9 @@ a newer one has migrated.
 
 - `/healthz` returns `ok` without authentication; use it for liveness.
 - Alert when the backup's `LAST-OK` is older than your schedule allows.
-- `semantic_status` (admin) shows index counters and which users were active recently.
+- `semantic_status` (admin) shows index counters and which users were active recently; the
+  Dashboard of the web GUI shows the same.
+- `rmctl audit` and the Audit page list who changed what in the vault and the registry.
 - The container log has one `access` line per request with the user name.
 
 ## Client binaries

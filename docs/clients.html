@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect a client - rustyMind</title>
+<meta name="description" content="Connect Claude Code, Zed or any MCP client to rustyMind with a bearer token.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body class="doc">
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <a class="brand" href="index.html" aria-label="rustyMind home"><img src="assets/logo.svg" alt="" width="28" height="28"><span>rustyMind</span></a>
+  <nav class="top-nav" aria-label="Primary"><a href="quickstart.html">Quickstart</a><a href="security.html">Security</a><a href="reference-tools.html">Reference</a><a href="https://github.com/handtrixx/rustyMind">GitHub</a></nav>
+</header>
+<div class="layout">
+<nav class="side" aria-label="Documentation">
+<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="clients.html" aria-current="page">Connect a client</a></li><li><a href="modules.html">Modules</a></li><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="vault.html">Vault</a></li><li><a href="ci.html">Use it from CI and scripts</a></li><li><a href="gui.html">Web GUI</a></li><li><a href="users.html">Users and tokens</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html">Security model</a></li><li><a href="operations.html">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools and modules</a></li><li><a href="reference-cli.html">CLI</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
+</nav>
+<main id="main">
+<h1 id="connect-a-client">Connect a client</h1>
+<p>rustyMind speaks MCP over streamable HTTP. Any client that supports a remote MCP server with a custom <code>Authorization</code> header can use it. This page gives the settings for the common ones and for a client you write yourself.</p>
+<p>You need three values:</p>
+<ul><li><strong>URL</strong>: <code>https://kb.example.com/mcp</code> for all modules, or <code>https://kb.example.com/mcp/kb-read</code> for one module (see <a href="modules.html">Modules</a>).</li><li><strong>Token</strong>: the user's token from the <a href="users.html">user registry</a>. Give each client its own.</li><li>The <strong>Host</strong> of the URL must be listed in <code>ALLOWED_HOSTS</code> on the server.</li></ul>
+<p>rustyMind has no OAuth flow. Always send the token in the <code>Authorization: Bearer &lt;token&gt;</code> header; a client that tries OAuth against it will fail.</p>
+<h2 id="check-the-connection-first"><a class="anchor" href="#check-the-connection-first" aria-label="Link to this section">#</a>Check the connection first</h2>
+<p>Before you configure an agent, prove the token and the URL work:</p>
+<pre class="lang-bash"><code>curl -s -H "Authorization: Bearer &lt;token&gt;" https://kb.example.com/v1/me</code></pre>
+<p>The answer names the user, their scopes and the modules they may use. <code>401</code> means the token is wrong or unknown, <code>403</code> means the host is not allowed. The same check from the shell client:</p>
+<pre class="lang-bash"><code>export RUSTYMIND_URL=https://kb.example.com
+export RUSTYMIND_TOKEN=&lt;token&gt;
+rmctl me
+rmctl tools</code></pre>
+<h2 id="claude-code"><a class="anchor" href="#claude-code" aria-label="Link to this section">#</a>Claude Code</h2>
+<p>Add the server with the command line:</p>
+<pre class="lang-bash"><code>claude mcp add --transport http rustymind https://kb.example.com/mcp \
+  --header "Authorization: Bearer &lt;token&gt;"</code></pre>
+<p>Or put it in a <code>.mcp.json</code> file in the project. The <code>type</code> field is required for a remote server:</p>
+<pre class="lang-json"><code>{
+  "mcpServers": {
+    "rustymind": {
+      "type": "http",
+      "url": "https://kb.example.com/mcp",
+      "headers": {"Authorization": "Bearer ${RUSTYMIND_KEY}"}
+    }
+  }
+}</code></pre>
+<p><code>${VAR}</code> is expanded from the environment, so the token stays out of the file you commit. Choose a variable name that does not look like a credential: Claude Code can treat variables named like <code>..._TOKEN</code> or <code>..._KEY</code> as secrets and not pass them into a remote server's headers, which sends an empty token and fails with 401. If that happens, use a neutral name, set the header literally in your user-level configuration, or use a <code>headersHelper</code> command.</p>
+<p>To give one agent only the knowledge base, use the narrow endpoint:</p>
+<pre class="lang-bash"><code>claude mcp add --transport http rustymind-kb https://kb.example.com/mcp/kb-read \
+  --header "Authorization: Bearer &lt;read-only-token&gt;"</code></pre>
+<h2 id="zed"><a class="anchor" href="#zed" aria-label="Link to this section">#</a>Zed</h2>
+<p>Add a context server to Zed's <code>settings.json</code>. A remote server without an <code>Authorization</code> header makes Zed start an OAuth flow, so always set the header:</p>
+<pre class="lang-json"><code>{
+  "context_servers": {
+    "rustymind": {
+      "url": "https://kb.example.com/mcp",
+      "headers": {"Authorization": "Bearer &lt;token&gt;"}
+    }
+  }
+}</code></pre>
+<p>The settings file is plain text. If it is shared or synced, use a token that can only read the knowledge base (<code>modules: ["kb-read"]</code>).</p>
+<h2 id="codex"><a class="anchor" href="#codex" aria-label="Link to this section">#</a>Codex</h2>
+<p>Codex reads MCP servers from <code>~/.codex/config.toml</code> (or a trusted project's <code>.codex/config.toml</code>). <code>bearer_token_env_var</code> names an environment variable whose value Codex sends as the bearer token:</p>
+<pre class="lang-toml"><code>[mcp_servers.rustymind]
+url = "https://kb.example.com/mcp"
+bearer_token_env_var = "RUSTYMIND_KEY"</code></pre>
+<p>Set <code>RUSTYMIND_KEY</code> in the environment that starts Codex. Codex's own <code>enabled_tools</code> and <code>disabled_tools</code> options can narrow the tool list further on the client side; the server-side modules remain the limit that cannot be bypassed.</p>
+<h2 id="any-other-mcp-client"><a class="anchor" href="#any-other-mcp-client" aria-label="Link to this section">#</a>Any other MCP client</h2>
+<p>Look for "remote", "HTTP" or "streamable HTTP" server support with custom headers, and give it the URL and the header above. If a client can only start local programs (stdio), run a bridge that forwards to the URL with the header, or skip MCP and use the <a href="ci.html">REST door</a> or <code>rmctl</code>, which need no MCP support at all.</p>
+<p>A hosted client that can only add a server through an OAuth sign-in (some chat products' web connectors) cannot connect, because rustyMind authenticates with a bearer token only. Use a local client, or <code>rmctl</code> and the REST door, instead.</p>
+<p>If you write a client, send JSON-RPC <code>initialize</code>, <code>tools/list</code> and <code>tools/call</code> to the URL with <code>Content-Type: application/json</code> and <code>Accept: application/json, text/event-stream</code>. The result of a tool call is a text content item holding a JSON document.</p>
+<h2 id="what-the-agent-sees"><a class="anchor" href="#what-the-agent-sees" aria-label="Link to this section">#</a>What the agent sees</h2>
+<p><code>tools/list</code> returns only the tools the token's user may use on that endpoint. A user limited to <code>kb-read</code> sees the read tools and nothing else; the server also refuses a call to a tool it does not list. The agent gets an error object, <code>{"error": "..."}</code>, rather than a protocol failure, so it can read the reason.</p>
+<h2 id="troubleshooting"><a class="anchor" href="#troubleshooting" aria-label="Link to this section">#</a>Troubleshooting</h2>
+<div class="table-wrap"><table><thead><tr><th scope="col">Symptom</th><th scope="col">Likely cause</th></tr></thead><tbody><tr><td>401 on every call</td><td>wrong token, or the client did not send the header (check variable expansion)</td></tr><tr><td>403 with a host message</td><td>the URL's host is not in <code>ALLOWED_HOSTS</code>, or the module is limited by <code>VAULT_HOSTS</code> or <code>ADMIN_HOSTS</code></td></tr><tr><td>a tool is missing from the list</td><td>the module is off in <code>MODULES</code>, not in the user's <code>modules</code>, or not served on this endpoint</td></tr><tr><td>client asks to log in with a browser</td><td>it found no <code>Authorization</code> header and fell back to OAuth</td></tr><tr><td><code>no access to namespace</code></td><td>the user has no grant on that vault namespace</td></tr></tbody></table></div>
+</main>
+</div>
+<footer class="foot"><p>rustyMind 0.5.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+</body>
+</html>

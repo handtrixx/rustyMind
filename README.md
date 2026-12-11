@@ -13,6 +13,17 @@ authentication layer:
   (restore any of the last ten versions), delivered to deployments as an environment file,
   files, or a process environment, and rotated without locking anyone out.
 
+It is **modular** and reachable four ways, all running the same code with the same token and
+limits:
+
+- **MCP** for agents: one endpoint for everything, or one per module (`/mcp/kb-read`, ...), so an
+  agent gets only the features it needs. Modules: `kb-read`, `kb-write`, `vault`, `mirror`, `admin`.
+  Switch them off per instance (`MODULES`) or per user.
+- **REST and CLI** for pipelines and servers: `POST /v1/tools/<name>` runs any tool, `rmctl` runs
+  any tool or administers users, `rmvault` delivers secrets.
+- **Web GUI** at `/ui`: search and edit pages, manage secrets and versions, users, audit log,
+  settings, and a form for every tool.
+
 Documentation: **https://handtrixx.github.io/rustyMind/**
 
 ## Quickstart
@@ -30,7 +41,10 @@ curl -s http://127.0.0.1:8000/healthz        # ok
 ```
 
 The [quickstart](https://handtrixx.github.io/rustyMind/quickstart.html) continues from here:
-store a first secret, search a first page, deliver secrets to a deployment.
+store a first secret, search a first page, deliver secrets to a deployment. Then open
+`http://127.0.0.1:8000/ui/` and sign in with the admin token, or see
+[connect a client](https://handtrixx.github.io/rustyMind/clients.html) for Claude Code and Zed and
+[use it from CI](https://handtrixx.github.io/rustyMind/ci.html) for pipelines.
 
 ## Security in one paragraph
 
@@ -45,7 +59,7 @@ secrets.
 ```bash
 ./run lint         # cargo fmt --check + clippy, warnings are errors
 ./run test         # unit tests
-python3 tests/smoke.py   # end-to-end smoke test in Docker (vault, auth, CLI, rotation)
+python3 tests/smoke.py   # end-to-end smoke test in Docker (modules, REST, GUI assets, CLI, vault, rotation)
 ./run site         # regenerate docs/ from site/ and the code
 ./run site-check   # enforce the site rules (site/RULES.md)
 ```
@@ -58,7 +72,7 @@ in [`site/RULES.md`](site/RULES.md) and [`tools/site_check.py`](tools/site_check
 
 | Path | What |
 |---|---|
-| `src/` | the service (`rustymind`) and the clients `rmvault` and `rmctl` |
+| `src/` | the service (`rustymind`, with `src/ui/` for the web GUI) and the clients `rmvault` and `rmctl` |
 | `tests/smoke.py` | end-to-end smoke test |
 | `tools/ops/` | backup, restore drill, token rotation, client builds |
 | `site/`, `docs/` | documentation sources and the generated GitHub Pages site |

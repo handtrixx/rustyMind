@@ -17,7 +17,7 @@
 </header>
 <div class="layout">
 <nav class="side" aria-label="Documentation">
-<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="vault.html">Vault</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html">Security model</a></li><li><a href="operations.html" aria-current="page">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools</a></li><li><a href="reference-cli.html">CLI</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
+<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="clients.html">Connect a client</a></li><li><a href="modules.html">Modules</a></li><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="vault.html">Vault</a></li><li><a href="ci.html">Use it from CI and scripts</a></li><li><a href="gui.html">Web GUI</a></li><li><a href="users.html">Users and tokens</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html">Security model</a></li><li><a href="operations.html" aria-current="page">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools and modules</a></li><li><a href="reference-cli.html">CLI</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
 </nav>
 <main id="main">
 <h1 id="operations">Operations</h1>
@@ -27,6 +27,11 @@
 <pre class="lang-bash"><code>ALLOWED_HOSTS=kb.example.com,vault.internal.example.com
 VAULT_HOSTS=vault.internal.example.com</code></pre>
 <p>Then the knowledge base answers on both names and the vault only on the internal one; a vault request to <code>kb.example.com</code> gets a 403 saying the vault is not served on that host.</p>
+<p><code>ADMIN_HOSTS</code> does the same for the <code>admin</code> module (user management, audit log, configuration). It falls back to <code>VAULT_HOSTS</code> when empty, so the line above already protects both. The web GUI at <code>/ui</code> is served on every allowed host, but the calls it makes follow these rules, so on the public name it shows the knowledge base and nothing else.</p>
+<h2 id="choosing-what-an-instance-serves"><a class="anchor" href="#choosing-what-an-instance-serves" aria-label="Link to this section">#</a>Choosing what an instance serves</h2>
+<p><code>MODULES</code> limits the instance to some <a href="modules.html">modules</a>, for example <code>MODULES=kb-read</code> for a read-only knowledge-base server. <code>UI_ENABLED=false</code> removes the web GUI. Check the result with <code>rmctl modules</code> and, as an admin, the Settings page or <code>rmctl config</code>.</p>
+<h2 id="managing-users-from-the-service"><a class="anchor" href="#managing-users-from-the-service" aria-label="Link to this section">#</a>Managing users from the service</h2>
+<p>Mount the registry read-write to create users and rotate tokens through the GUI, <code>rmctl users</code> or the admin tools, and keep the <code>admin</code> module on a private host. With the read-only mount the quickstart uses, the same calls fail with a message that says why. See <a href="users.html">Users and tokens</a>.</p>
 <h2 id="backups"><a class="anchor" href="#backups" aria-label="Link to this section">#</a>Backups</h2>
 <p>The vault is a SQLite database in WAL mode, so a plain file copy can be torn. Take a consistent snapshot with the helper:</p>
 <pre class="lang-bash"><code>python3 tools/ops/vault-backup.py --db ./data/vault.sqlite3 --users ./users.json --dir ./backup --keep 14</code></pre>
@@ -41,11 +46,11 @@ VAULT_HOSTS=vault.internal.example.com</code></pre>
 <ol><li>Take a fresh snapshot and run the drill with the new image.</li><li>Keep the current image tagged so you can go back.</li><li>Build the new image and recreate only the <code>rustymind</code> service. Redis keeps its index.</li><li>Check <code>/healthz</code>, one search, and one vault read.</li></ol>
 <p>Schema changes to the vault database are additive; an older image still opens a database that a newer one has migrated.</p>
 <h2 id="monitoring"><a class="anchor" href="#monitoring" aria-label="Link to this section">#</a>Monitoring</h2>
-<ul><li><code>/healthz</code> returns <code>ok</code> without authentication; use it for liveness.</li><li>Alert when the backup's <code>LAST-OK</code> is older than your schedule allows.</li><li><code>semantic_status</code> (admin) shows index counters and which users were active recently.</li><li>The container log has one <code>access</code> line per request with the user name.</li></ul>
+<ul><li><code>/healthz</code> returns <code>ok</code> without authentication; use it for liveness.</li><li>Alert when the backup's <code>LAST-OK</code> is older than your schedule allows.</li><li><code>semantic_status</code> (admin) shows index counters and which users were active recently; the Dashboard of the web GUI shows the same.</li><li><code>rmctl audit</code> and the Audit page list who changed what in the vault and the registry.</li><li>The container log has one <code>access</code> line per request with the user name.</li></ul>
 <h2 id="client-binaries"><a class="anchor" href="#client-binaries" aria-label="Link to this section">#</a>Client binaries</h2>
 <p><code>tools/ops/build-clients.sh</code> cross-builds <code>rmvault</code> and <code>rmctl</code> as static Linux binaries for x86-64 and arm64, and for macOS on Apple silicon, into <code>dist/</code> with a <code>SHA256SUMS</code> file.</p>
 </main>
 </div>
-<footer class="foot"><p>rustyMind 0.4.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+<footer class="foot"><p>rustyMind 0.5.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
 </body>
 </html>

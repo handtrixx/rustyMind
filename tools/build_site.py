@@ -7,7 +7,8 @@
 Standard library only. Hand-written pages are Markdown in site/pages/; the reference
 pages are GENERATED from the code (site/RULES.md, rule C1):
 
-  reference-tools.html    <- #[tool(...)] blocks + their parameter structs in src/mcp.rs
+  reference-tools.html    <- #[tool(...)] blocks + their parameter structs in src/mcp.rs and
+                             src/admin.rs, grouped by the module tables in src/modules.rs
   reference-cli.html      <- the //! headers of src/bin/rmvault.rs and src/bin/rmctl.rs
   reference-config.html   <- .env.example (variables, defaults, the comments above them)
 
@@ -206,12 +207,12 @@ def doc_comment_of_fields(struct_src):
 
 
 def parse_tools():
-    s = read("src", "mcp.rs")
+    s = read("src", "mcp.rs") + "\n" + read("src", "admin.rs")
     structs = {}
     for m in re.finditer(r"pub struct (\w+)\s*\{(.*?)\n\}", s, re.S):
         structs[m.group(1)] = m.group(2)
     tools = []
-    for m in re.finditer(r'#\[tool\(\s*description\s*=\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)\]\s*async fn (\w+)\((.*?)\)\s*->', s, re.S):
+    for m in re.finditer(r'#\[tool\(\s*description\s*=\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)\]\s*(?:pub(?:\([^)]*\))?\s+)?async fn (\w+)\((.*?)\)\s*->', s, re.S):
         desc, name, args = m.groups()
         desc = desc.replace('\\"', '"').replace("\\n", " ")
         p = re.search(r"Parameters<(\w+)>", args)
@@ -222,31 +223,64 @@ def parse_tools():
     return tools
 
 
-TOOL_GROUPS = [
-    ("Knowledge base: search and read", ["semantic_search", "list_memories", "kb_read_page", "kb_browse", "semantic_status"]),
-    ("Knowledge base: write", ["kb_new", "kb_update", "kb_archive", "kb_scan", "kb_cleanup_report"]),
-    ("Vault", ["vault_put", "vault_get", "vault_list", "vault_delete", "vault_history", "vault_restore", "vault_grant", "vault_revoke", "vault_rewrap"]),
-    ("Mirrors", ["vault_mirror", "kb_mirror"]),
-]
+def parse_modules():
+    """[(variant, name, description, admin_only)] from the MODULES table in src/modules.rs."""
+    s = read("src", "modules.rs")
+    m = re.search(r"pub const MODULES:[^=]*=\s*&\[(.*?)\n\];", s, re.S)
+    if not m:
+        raise SystemExit("MODULES table not found in src/modules.rs")
+    out = []
+    for t in re.finditer(r'\(\s*Module::(\w+),\s*"([^"]+)",\s*"((?:[^"\\]|\\.)*)",\s*(true|false),?\s*\)', m.group(1)):
+        out.append((t.group(1), t.group(2), t.group(3).replace('\\"', '"'), t.group(4) == "true"))
+    if not out:
+        raise SystemExit("no modules parsed from src/modules.rs")
+    return out
+
+
+def parse_tool_modules():
+    """[(tool, module variant)] in table order from TOOL_MODULES in src/modules.rs."""
+    s = read("src", "modules.rs")
+    m = re.search(r"pub const TOOL_MODULES:[^=]*=\s*&\[(.*?)\n\];", s, re.S)
+    if not m:
+        raise SystemExit("TOOL_MODULES table not found in src/modules.rs")
+    return re.findall(r'\(\s*"(\w+)",\s*Module::(\w+)\s*\)', m.group(1))
 
 
 def reference_tools():
     tools = {t[0]: t for t in parse_tools()}
-    grouped = {n for _, names in TOOL_GROUPS for n in names}
-    missing = sorted(set(tools) - grouped)
+    modules = parse_modules()
+    tool_modules = parse_tool_modules()
+    mapped = {t for t, _ in tool_modules}
+    missing = sorted(set(tools) - mapped)
     if missing:
-        raise SystemExit("tools without a group in tools/build_site.py: " + ", ".join(missing))
-    out = ["# MCP tool reference", "",
-           "Generated from `src/mcp.rs`. Every tool is called with an authenticated "
-           "request; what it may touch depends on the user's entry in the users registry "
-           "(see [Security model](security.html)).", ""]
-    for title, names in TOOL_GROUPS:
-        out += [f"## {title}", ""]
-        for n in names:
-            if n not in tools:
-                raise SystemExit(f"tool {n} listed in a group but not found in src/mcp.rs")
-            _, desc, fields = tools[n]
-            out += [f"### {n}", "", desc, ""]
+        raise SystemExit("tools without a module in TOOL_MODULES (src/modules.rs): " + ", ".join(missing))
+    unknown = sorted(mapped - set(tools))
+    if unknown:
+        raise SystemExit("TOOL_MODULES lists tools that do not exist: " + ", ".join(unknown))
+    out = ["# MCP tools and modules", "",
+           "Generated from `src/mcp.rs`, `src/admin.rs` and the tables in `src/modules.rs`. "
+           "Tools are grouped into **modules**. A module can be switched off for the whole "
+           "instance (`MODULES`), served on its own endpoint (`/mcp/<module>`), and granted or "
+           "withheld per user (`modules` in the users registry). What a tool may touch also "
+           "depends on the user's scopes (see [Security model](security.html)). "
+           "[Modules and clients](modules.html) explains how to combine them.", "",
+           "## Modules", "",
+           "| Module | Endpoint | Admin only | Tools | What it does |", "|---|---|---|---|---|"]
+    for var, name, desc, admin in modules:
+        names = [t for t, v in tool_modules if v == var]
+        out.append(f"| `{name}` | `/mcp/{name}` | {'yes' if admin else 'no'} | {len(names)} | {desc.replace('|', '/')} |")
+    out += ["", "The endpoint `/mcp` serves every module that is enabled and that the caller may use. "
+            "Modules marked \"admin only\" additionally require a user with `admin` set. "
+            "Host restrictions: `vault` and `mirror` follow `VAULT_HOSTS`, `admin` follows "
+            "`ADMIN_HOSTS` (and `VAULT_HOSTS` when that is empty); an empty list means every "
+            "allowed host.", ""]
+    for var, name, desc, admin in modules:
+        out += [f"## Module {name}", "", desc, ""]
+        for t, v in tool_modules:
+            if v != var:
+                continue
+            _, tdesc, fields = tools[t]
+            out += [f"### {t}", "", tdesc, ""]
             if fields:
                 out += ["| Parameter | Type | Description |", "|---|---|---|"]
                 for fname, ftype, fdoc, optional in fields:
@@ -391,7 +425,7 @@ def build():
     ref_tools, _ = reference_tools()
     ref_cfg, _ = reference_config()
     generated = [
-        ({"title": "MCP tools", "nav": "reference", "order": "10", "description": "Every MCP tool rustyMind exposes, generated from the source."}, ref_tools, "reference-tools.html"),
+        ({"title": "MCP tools and modules", "nav": "reference", "order": "10", "description": "Every module and MCP tool rustyMind exposes, generated from the source."}, ref_tools, "reference-tools.html"),
         ({"title": "CLI", "nav": "reference", "order": "20", "description": "rmvault and rmctl command reference, generated from the source."}, reference_cli(), "reference-cli.html"),
         ({"title": "Configuration", "nav": "reference", "order": "30", "description": "Every environment variable rustyMind reads, generated from .env.example."}, ref_cfg, "reference-config.html"),
     ]

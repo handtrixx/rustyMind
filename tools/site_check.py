@@ -245,20 +245,101 @@ def check_public_safety(root, files, rep, denylist):
 
 
 def parse_for_c2(root):
-    mcp = read_text(root, "src/mcp.rs") or ""
-    tools = re.findall(r'#\[tool\(\s*description\s*=\s*"(?:[^"\\]|\\.)*"\s*,?\s*\)\]\s*async fn (\w+)\(', mcp, re.S)
+    src = (read_text(root, "src/mcp.rs") or "") + "\n" + (read_text(root, "src/admin.rs") or "")
+    tools = re.findall(r'#\[tool\(\s*description\s*=\s*"(?:[^"\\]|\\.)*"\s*,?\s*\)\]\s*(?:pub(?:\([^)]*\))?\s+)?async fn (\w+)\(', src, re.S)
     cfg = read_text(root, "src/config.rs") or ""
     envs = sorted(e for e in set(re.findall(r'env_(?:str|list|u64|usize|f32|bool)\(\s*"([A-Z][A-Z0-9_]+)"', cfg))
                   if not e.startswith("RM_TEST_"))
     cmds = {}
-    for name, path in (("rmvault", "src/bin/rmvault.rs"), ("rmctl", "src/bin/rmctl.rs")):
-        src = read_text(root, path) or ""
-        header = "\n".join(l[3:] for l in src.split("\n") if l.startswith("//!"))
-        found = set()
-        for m in re.finditer(r"^\s{1,4}(list|get|put|delete|history|restore|fp|fetch|exec|render|diff-env|rewrap|status|tools|search|memories|read|browse|new|update|archive|scan|cleanup|vault|mirror)\b", header, re.M):
-            found.add(m.group(1))
-        cmds[name] = sorted(found)
+    # rmctl: every top-level command is a match arm in main; rmvault: the header lists them
+    ctl = read_text(root, "src/bin/rmctl.rs") or ""
+    cmds["rmctl"] = sorted(set(re.findall(r'(?m)^        "([a-z][a-z-]*)"(?: \| "[^"]+")* =>', ctl)) - {"help"})
+    vsrc = read_text(root, "src/bin/rmvault.rs") or ""
+    header = "\n".join(l[3:] for l in vsrc.split("\n") if l.startswith("//!"))
+    cmds["rmvault"] = sorted(set(re.findall(r"(?m)^\s{1,4}(list|get|put|delete|history|restore|fp|fetch|import|exec|render|diff-env|rewrap)\b", header)))
     return tools, envs, cmds
+
+
+def parse_modules(root):
+    """Module names from the MODULES table, and the REST routes from src/main.rs."""
+    mod = read_text(root, "src/modules.rs") or ""
+    block = re.search(r"pub const MODULES:[^=]*=\s*&\[(.*?)\n\];", mod, re.S)
+    names = re.findall(r'Module::\w+,\s*"([a-z-]+)"', block.group(1)) if block else []
+    main = read_text(root, "src/main.rs") or ""
+    routes = sorted(set(re.findall(r'\.route\(\s*"(/v1/[^"]+)"', main)))
+    return names, routes
+
+
+CONSUMER_PAGES = ("modules", "clients", "ci", "users", "gui")
+
+
+def check_consumers(root, pages, rep):
+    """C8: every way a consumer reaches a feature is documented, from the code's own tables."""
+    names, routes = parse_modules(root)
+    plain = {fn: html.unescape(re.sub(r"<[^>]+>", " ", t)) for fn, t in pages.items()}
+    if not names:
+        rep.add("C8", "src/modules.rs", "no MODULES table found - modules cannot be checked against the docs")
+    for pg in CONSUMER_PAGES:
+        if f"{pg}.html" not in pages:
+            rep.add("C8", f"docs/{pg}.html", "consumer page is missing (modules, clients, ci, users, gui)")
+    for n in names:
+        for fn in ("modules.html", "reference-tools.html"):
+            if n not in plain.get(fn, ""):
+                rep.add("C8", f"docs/{fn}", f"module {n} is not documented")
+        if f"/mcp/{n}" not in plain.get("modules.html", ""):
+            rep.add("C8", "docs/modules.html", f"endpoint /mcp/{n} is not documented")
+    everything = "\n".join(plain.values())
+    for r in routes:
+        shown = re.sub(r"\{(\w+)\}", r"<\1>", r)
+        if shown not in everything and r not in everything:
+            rep.add("C8", "docs/", f"REST route {r} is not documented")
+    # the web GUI: every page of the interface is described on the GUI page
+    js = read_text(root, "src/ui/app.js") or ""
+    labels = re.findall(r'\{\s*id:\s*"\w+",\s*label:\s*"([^"]+)"', js)
+    if (read_text(root, "src/ui.rs") is not None) and not labels:
+        rep.add("C8", "src/ui/app.js", "no GUI pages found - the PAGES table moved, update site_check.py")
+    for lab in labels:
+        if lab not in plain.get("gui.html", ""):
+            rep.add("C8", "docs/gui.html", f"GUI page {lab!r} is not documented")
+    # configuration that selects features must be explained where a consumer reads
+    for var in ("MODULES", "ADMIN_HOSTS", "UI_ENABLED"):
+        if var not in plain.get("modules.html", "") + plain.get("gui.html", "") + plain.get("operations.html", ""):
+            rep.add("C8", "docs/", f"{var} is not explained in the modules, GUI or operations pages")
+
+
+UI_FORBIDDEN = (
+    (r"innerHTML|outerHTML|insertAdjacentHTML", "inserts markup from a string"),
+    (r"\beval\s*\(|new\s+Function\s*\(|document\.write", "evaluates or writes code"),
+    (r"<script\b(?![^>]*\bsrc=)", "inline script"),
+    (r"<style\b|\sstyle\s*=", "inline style"),
+    (r"\son[a-z]+\s*=\s*[\"']", "inline event handler"),
+)
+
+
+def check_ui(root, rep):
+    """D6: the web interface's assets obey the rules its Content-Security-Policy relies on."""
+    ui = os.path.join(root, "src", "ui")
+    if read_text(root, "src/ui.rs") is None:
+        return
+    if not os.path.isdir(ui) or not os.listdir(ui):
+        rep.add("D6", "src/ui", "src/ui.rs exists but the asset directory is empty or missing")
+        return
+    for fn in sorted(os.listdir(ui)):
+        text = read_text(root, f"src/ui/{fn}") or ""
+        where = f"src/ui/{fn}"
+        for pat, why in UI_FORBIDDEN:
+            if fn.endswith(".svg") and "script" not in why:
+                continue
+            if re.search(pat, text):
+                rep.add("D6", where, why)
+        for m in URL.finditer(text):
+            if not domain_ok(m.group(1)):
+                rep.add("D6", where, f"external reference to {m.group(1)!r}")
+        if re.search(r"""(?:src|href)\s*=\s*["']https?://""", text) and not fn.endswith(".svg"):
+            rep.add("D6", where, "loads a resource from another origin")
+    ui_rs = read_text(root, "src/ui.rs") or ""
+    if "default-src 'none'" not in ui_rs:
+        rep.add("D6", "src/ui.rs", "the strict Content-Security-Policy (default-src 'none') is missing")
 
 
 def check_content(root, rep):
@@ -294,6 +375,8 @@ def check_content(root, rep):
         for c in cs:
             if not re.search(r"(?m)^\s*" + re.escape(c) + r"\b", html.unescape(re.sub(r"<[^>]+>", "", ref_cli))) and c not in html.unescape(ref_cli):
                 rep.add("C2", "docs/reference-cli.html", f"{name} command {c} is not documented")
+    # C8: consumer paths (modules, REST, GUI, CLI)
+    check_consumers(root, pages, rep)
     # C3: one version
     cargo = read_text(root, "Cargo.toml") or ""
     ver = (re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M) or [None, None])[1]
@@ -471,6 +554,7 @@ def run_checks(root, require_denylist):
     check_authors(root, rep)
     check_content(root, rep)
     check_design(root, rep)
+    check_ui(root, rep)
     check_rules_file(root, rep)
     return rep, dpath, len(files)
 
@@ -492,6 +576,10 @@ def _bad_tree():
         "README.md": f"Contact {mail}. Token: {tok}. {decided}.\n",
         "compose.prod.yml": "services: {}\n",
         "notes.md": f"See host zephyr-host and the W3 plan. {pw}\n",
+        # consumer paths (C8) and the web interface (D6)
+        "src/modules.rs": 'pub const MODULES: &[(Module, &str, &str, bool)] = &[\n    (Module::A, "undocumented-module", "x", false),\n];\n',
+        "src/ui.rs": "// serves the web interface\n",
+        "src/ui/app.js": 'el.innerHTML = data; fetch("https://' + "cdn." + "unlisted-host" + '.net/x.js");\n',
     }
 
 
@@ -510,7 +598,7 @@ def self_test():
         os.environ["SITE_DENYLIST"] = deny
         rep, _, _ = run_checks(root, True)
         seen = {r for r, _, _ in rep.items}
-        expect = {"R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "C1"}
+        expect = {"R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "C1", "C8", "D6"}
         missing = expect - seen
         for r in sorted(seen):
             print(f"  tripped {r}")

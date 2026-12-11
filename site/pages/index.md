@@ -52,6 +52,19 @@ description: rustyMind is a self-hosted service that gives your agents and serve
 </div>
 </section>
 
+<section class="rows" aria-labelledby="doors-h">
+<h2 id="doors-h">Every feature, four doors</h2>
+<div>
+<p>Each consumer uses the door that suits it, and all four reach the same code with the same token and the same limits. Nothing exists only in one of them.</p>
+<ul>
+<li><strong>MCP</strong> for agents: one combined endpoint and one endpoint per module. <a href="clients.html">Connect Claude Code, Zed or any client</a>.</li>
+<li><strong>REST and CLI</strong> for pipelines and servers: every tool is a <code>POST</code>, <code>rmctl</code> runs any tool, <code>rmvault</code> delivers secrets. <a href="ci.html">Use it from CI</a>.</li>
+<li><strong>Web GUI</strong> for people: search, edit, secrets, users, audit and a form for every tool. <a href="gui.html">Web GUI</a>.</li>
+<li><strong>Modules</strong> decide who gets what: switch features off for an instance, an endpoint or a single user. <a href="modules.html">Modules</a>.</li>
+</ul>
+</div>
+</section>
+
 <section class="rows" aria-labelledby="try-h">
 <h2 id="try-h">Try it</h2>
 <div>

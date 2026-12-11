@@ -1,7 +1,7 @@
 ---
 title: Vault
 nav: use
-order: 20
+order: 40
 description: Store, version, restore, deliver and rotate secrets with the rustyMind vault.
 ---
 # Vault
@@ -80,6 +80,43 @@ own metadata. Delivering through a file removes plaintext from your project fold
 backups, but not from the runtime's inspection output. Files mounted from memory-backed
 storage do not have that limit.
 
+## Moving an existing `.env` into the vault
+
+`rmvault import` creates one entry per `KEY=value` line of a dotenv file. It refuses empty values,
+verifies every entry by fingerprint after writing it, can be repeated safely, and `--dry-run`
+shows the plan by key name only. `rmvault diff-env` then proves, by key name and never by value,
+that the file and the vault agree (exit code 3 on any difference). `rmvault fetch --env-out -`
+writes the entries back as an environment file when you need one.
+
+```bash
+rmvault import --ns app --env-file ./.env --dry-run
+rmvault import --ns app --env-file ./.env --tag app
+rmvault diff-env --ns app --env-file ./.env
+```
+
+The vault tools belong to the `vault` module. In the [web GUI](gui.html) the Vault page lists
+entries, shows or copies a value, edits, restores older versions and grants access. From a pipeline
+see [Use it from CI](ci.html).
+
+## The vault REST API
+
+`rmvault` and the web GUI use these routes; you can call them directly from any language. All need
+`Authorization: Bearer <token>`, answer JSON, and map a missing namespace grant to 403. They follow
+the `vault` module's rules, including `VAULT_HOSTS`.
+
+| Route | Purpose |
+|---|---|
+| `GET /v1/vault/entries?ns=a,b&tag=T&prefix=P&retired=1` | the entries with their values; with `ns` it is strict (an unreadable namespace is a 403) |
+| `POST /v1/vault/entry` | create or change an entry: `namespace`, `key`, `value`, optional `no_mirror` and `meta` |
+| `DELETE /v1/vault/entry` | delete an entry: `namespace`, `key` (its last state stays in the history) |
+| `GET /v1/vault/history?ns=N&key=K` | the versions of an entry, with fingerprints and who changed them |
+| `POST /v1/vault/restore` | make an older version current: `namespace`, `key`, `version` |
+| `POST /v1/vault/rewrap` | token rotation in two phases: `user`, `action` (`stage`, `commit` or `abort`) and, for `stage`, `new_token`; admin only |
+
+Without `namespace` (or `ns`) the user's own namespace is used. The same operations are also
+available as the `vault_*` tools through `POST /v1/tools/<name>`, which is what
+[CI scripts](ci.html) usually want.
+
 ## Granting access
 
 ```bash
@@ -88,6 +125,10 @@ rmctl vault revoke proj-web ci
 ```
 
 ## Rotating a user's token
+
+With a read-write registry the service does the whole procedure itself: `rmctl users rotate <name>`
+or the Rotate button on the Users page of the [web GUI](gui.html) (see
+[Users and tokens](users.html)). On a read-only registry mount, use the helper below.
 
 Changing a token has to keep that user's namespaces readable. The rotation helper does it in
 two phases so there is no window in which the user is locked out:

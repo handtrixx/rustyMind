@@ -17,7 +17,7 @@
 </header>
 <div class="layout">
 <nav class="side" aria-label="Documentation">
-<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="vault.html">Vault</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html">Security model</a></li><li><a href="operations.html">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools</a></li><li><a href="reference-cli.html" aria-current="page">CLI</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
+<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="clients.html">Connect a client</a></li><li><a href="modules.html">Modules</a></li><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="vault.html">Vault</a></li><li><a href="ci.html">Use it from CI and scripts</a></li><li><a href="gui.html">Web GUI</a></li><li><a href="users.html">Users and tokens</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html">Security model</a></li><li><a href="operations.html">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools and modules</a></li><li><a href="reference-cli.html" aria-current="page">CLI</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
 </nav>
 <main id="main">
 <h1 id="cli-reference">CLI reference</h1>
@@ -45,6 +45,11 @@ Usage: rmvault [--url URL] [--token TOKEN | --token-file PATH] &lt;command&gt; .
                                     write the namespaces' text entries as a
                                     docker-compose-safe env file and file entries
                                     as files (mode 0600 from creation, atomic)
+  import --ns NS --env-file PATH [--tag T]... [--consumer C]... [--status S] [--only K,K]
+         [--dry-run]            create/update one entry per KEY=value of a dotenv file;
+                                empty values are refused, every entry is verified by
+                                fingerprint after writing, --dry-run shows the plan
+                                (key names only) and writes nothing
   diff-env --ns a,b --env-file PATH [--tag T] [--prefix P]
                                     compare a project .env with the vault BY KEY NAME
                                     (same / differs / missing / only-in-file; never
@@ -82,7 +87,9 @@ Bodies for new/update/scan come from --body, --body-file, or stdin (piped);
 vault values ALWAYS come from stdin (never argv - argv leaks into ps/history).
 
 Commands:
-  status | tools
+  me | modules | tools [--module M]
+  call &lt;tool&gt; [--json OBJ | --arg key=value ...] [--module M]   (any tool; JSON on stdin when piped)
+  status
   search &lt;query&gt; [--collection C] [--limit N] [--include-archived] [--json]
   memories [--min-importance M] [--tag T] [--include-archived] [--json]
   read &lt;doc_id&gt; [--section S]
@@ -91,12 +98,16 @@ Commands:
   update &lt;id&gt; [--title T] [--body B | --body-file F | stdin] [--append] [--importance I] [--tags T] [--summary S]
   archive &lt;id&gt; --superseded-by X
   scan [--body T | --body-file F | stdin]
-  cleanup
+  cleanup | grep &lt;pattern&gt; [--collection C] [-i] [--max N] [--include-archived]
+  users | users set &lt;name&gt; [--admin|--no-admin] [--collections a,b] [--write-repos a,b] [--modules m,n]
+  users rotate &lt;name&gt; | users delete &lt;name&gt;
+  audit [--limit N] [--user U] [--action A] | config
+  vault history &lt;ns&gt; &lt;key&gt; | vault restore &lt;ns&gt; &lt;key&gt; &lt;version&gt; | vault rewrap stage|commit|abort &lt;user&gt;
   vault list [ns] | vault get &lt;ns&gt; &lt;key&gt; | vault put &lt;ns&gt; &lt;key&gt; [--no-mirror] (stdin)
   vault delete &lt;ns&gt; &lt;key&gt; | vault grant &lt;ns&gt; &lt;user&gt; | vault revoke &lt;ns&gt; &lt;user&gt;
   mirror vault [--dry-run] | mirror kb [--dry-run] [--repo R]</code></pre>
 </main>
 </div>
-<footer class="foot"><p>rustyMind 0.4.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+<footer class="foot"><p>rustyMind 0.5.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
 </body>
 </html>

@@ -49,10 +49,41 @@ Practical consequences:
 - `VAULT_HOSTS` additionally restricts the vault (the REST routes and the `vault_*` tools) to a
   subset of those hosts. Serve the knowledge base on a public host if you must, and the vault
   only on a host that is reachable from a private network.
+- `ADMIN_HOSTS` restricts the `admin` module (users, tokens, audit, configuration) the same way,
+  and falls back to `VAULT_HOSTS` when it is empty.
 - Terminate TLS in front of the service. Tokens and secret values travel in request bodies and
   headers, so never expose it over plain HTTP outside localhost.
 - The server does not rate-limit login attempts; put a proxy with limits in front if it is
   reachable from the internet.
+
+## Modules and administration
+
+- Every tool belongs to exactly one [module](modules.html). One function decides whether a call is
+  allowed, and the MCP endpoints, the REST door and the web GUI all use it, so they cannot
+  disagree. It checks, in order: the tool exists, its module is enabled (`MODULES`), the endpoint
+  serves it, the user may use the module (and is an admin where the module requires it), and the
+  request's host is allowed for the module.
+- `tools/list` shows a user only what they may call, and a call to anything else is refused.
+- The `admin` module can create users and rotate tokens, so it can mint access. It needs a
+  writable registry; with the default read-only mount it cannot change anything. Enable the
+  writable mount only where you need it, and put the module on a private host with
+  `ADMIN_HOSTS`.
+- User management refuses to leave the registry without an admin, and a token is returned once,
+  in the response that creates or rotates it; `admin_users` shows only a fingerprint.
+- Audit rows are written for user creation, change, rotation and deletion, with the names
+  involved and never a token.
+
+## The web GUI
+
+- The files are served without authentication and carry no data; every value comes from a call
+  the visitor makes with their own token.
+- The GUI sets a Content-Security-Policy that allows only its own scripts and styles and no
+  framing or external connections, and the code never inserts markup from data. A test in the
+  repository fails if inline script, `innerHTML` or an external reference appears in the assets.
+- The token lives in the browser tab's session storage and is sent in a header. Anyone who can run
+  script in that origin could read it; this is why the policy is strict and why you should serve
+  the GUI only over HTTPS.
+- Turn it off with `UI_ENABLED=false`.
 
 ## Accountability
 

@@ -3,6 +3,27 @@
 All notable changes to rustyMind are listed here, newest first. Versions follow Cargo
 (`0.x`: the interface may still change between minor versions).
 
+## 0.5.0
+
+- Modules: every tool belongs to one of `kb-read`, `kb-write`, `vault`, `mirror` and `admin`.
+  Enable them per instance (`MODULES`), per endpoint (`/mcp/<module>`) and per user (`modules`
+  in the user registry). One function decides every call, so MCP, REST and the web GUI agree.
+- REST door: `POST /v1/tools/<name>` runs any tool; `GET /v1/me`, `/v1/modules` and `/v1/tools`
+  describe what the token may use. Refusals are `{"error": ...}` with a 4xx status.
+- Admin module: `admin_users`, `admin_user_set`, `admin_user_rotate`, `admin_user_delete`,
+  `admin_audit`, `admin_config`; `vault_rewrap` moves into it. User management needs a writable
+  registry mount and keeps at least one admin. `ADMIN_HOSTS` restricts it to chosen hosts.
+- Web GUI at `/ui` (`UI_ENABLED`): dashboard, knowledge base, vault, users, audit, settings and a
+  generic runner for every tool, under a strict Content-Security-Policy.
+- New tool `kb_grep`: exact (regex) search over the indexed pages.
+- `rmctl`: `me`, `modules`, `tools --module`, `call`, `grep`, `users`, `audit`, `config`,
+  `vault history|restore|rewrap`; a tool error now exits non-zero. `rmvault`: `import` (dotenv
+  into the vault, verified by fingerprint) and `fetch --env-out -`.
+- Fix: rotating a user who owns no vault namespace no longer fails.
+- Documentation: pages for modules, connecting clients, CI use, users and the GUI; the tool
+  reference is grouped by module; the site checker now verifies every consumer path and
+  the GUI assets.
+
 ## 0.4.0
 
 - Vault: every real change keeps the previous version (last ten), with `vault_history` and

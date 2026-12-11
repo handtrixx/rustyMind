@@ -1,7 +1,7 @@
 ---
 title: Knowledge base
 nav: use
-order: 10
+order: 30
 description: How rustyMind indexes, searches and writes a git-backed Markdown knowledge base.
 ---
 # Knowledge base
@@ -45,8 +45,14 @@ unless a client asks for them.
 `semantic_search` embeds the query and combines the nearest chunks with a BM25 keyword match
 by reciprocal rank fusion (`TEXT_WEIGHT` sets the keyword share). It returns the best chunk
 per page, with a snippet and which signals matched. `list_memories` lists pages by
-importance, `kb_read_page` reads a page or one section, and `kb_browse` lists paths.
+importance, `kb_read_page` reads a page or one section, and `kb_browse` lists paths. `kb_grep` matches a
+regular expression line by line, for the exact string that a meaning search ranks too low.
 All of them are restricted to the caller's read scope.
+
+From a shell: `rmctl search`, `rmctl grep`, `rmctl read`, `rmctl browse`. In the browser: the
+Knowledge base page of the [web GUI](gui.html). These tools belong to the `kb-read` module and
+the write tools below to `kb-write` (see [Modules](modules.html)), so an agent can be given
+search without write.
 
 ## Writing
 

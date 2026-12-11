@@ -63,8 +63,8 @@ has to name what it protects:
 
 ## Content (C)
 
-- **C1 Docs cannot drift from the code.** Reference pages are generated: the MCP tool list
-  from `src/mcp.rs`, the CLI usage from `src/bin/rmvault.rs` and `src/bin/rmctl.rs`, the
+- **C1 Docs cannot drift from the code.** Reference pages are generated: the MCP tool and
+  module list from `src/mcp.rs`, `src/admin.rs` and `src/modules.rs`, the CLI usage from `src/bin/rmvault.rs` and `src/bin/rmctl.rs`, the
   configuration table from `.env.example`. `./run site` regenerates `docs/`; the checker
   fails when the committed `docs/` differs from a fresh build.
 - **C2 Everything is documented.** Every MCP tool, every `rmvault` and `rmctl` command and
@@ -79,6 +79,14 @@ has to name what it protects:
   machine.
 - **C6 Links resolve.** Every internal link and fragment points at an existing page and
   anchor. External links go only to allow-listed hosts.
+- **C8 Every consumer path is documented.** A feature must be usable by someone who reads only
+  the docs, whichever door they use. The checker derives the list from the code: every module in
+  the `MODULES` table and its `/mcp/<module>` endpoint appear on the modules page and in the
+  tool reference; every REST route in `src/main.rs` is named somewhere on the site; every page of
+  the web interface (the `PAGES` table in `src/ui/app.js`) is described on the GUI page; the
+  pages for modules, connecting clients, CI use, users and the GUI exist; the variables that
+  select features (`MODULES`, `ADMIN_HOSTS`, `UI_ENABLED`) are explained. Every `rmctl` and
+  `rmvault` command is covered by C2.
 - **C7 One term per thing.** namespace, entry, version, token, user registry, knowledge
   base, vault. Do not alternate synonyms.
 
@@ -120,6 +128,11 @@ else hard-codes a color or size.
   `alt`, no information carried by color alone, text contrast at least 4.5:1 (checked on
   the stylesheet's token pairs).
 - **D4 Responsive.** Readable from 320 px up; code blocks scroll instead of widening the page.
+- **D6 The web interface obeys its own policy.** The assets under `src/ui/` (served at `/ui`
+  under a strict Content-Security-Policy) contain no inline script, style or event handler, no
+  `innerHTML`, `eval` or `document.write`, and no reference to another origin; the policy header
+  in `src/ui.rs` starts from `default-src 'none'`. Unit tests in the service check the same
+  things, so a violation fails twice.
 - **D5 Small.** Each page under 60 KB of HTML and the stylesheet under 40 KB.
 
 ## Releases

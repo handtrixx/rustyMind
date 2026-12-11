@@ -17,7 +17,7 @@
 </header>
 <div class="layout">
 <nav class="side" aria-label="Documentation">
-<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html" aria-current="page">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="vault.html">Vault</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html">Security model</a></li><li><a href="operations.html">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools</a></li><li><a href="reference-cli.html">CLI</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
+<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html" aria-current="page">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="clients.html">Connect a client</a></li><li><a href="modules.html">Modules</a></li><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="vault.html">Vault</a></li><li><a href="ci.html">Use it from CI and scripts</a></li><li><a href="gui.html">Web GUI</a></li><li><a href="users.html">Users and tokens</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html">Security model</a></li><li><a href="operations.html">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools and modules</a></li><li><a href="reference-cli.html">CLI</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
 </nav>
 <main id="main">
 <h1 id="quickstart">Quickstart</h1>
@@ -40,7 +40,7 @@ json.dump(users, open("users.json", "w"))
 PY
 chmod 600 users.json
 mkdir -p data &amp;&amp; sudo chown 1000:1000 data</code></pre>
-<p>The container runs as user 1000 and reads <code>users.json</code> through a read-only mount.</p>
+<p>The container runs as user 1000 and reads <code>users.json</code> through a read-only mount. To create users and rotate tokens later from the web GUI or <code>rmctl</code>, mount it read-write instead (see <a href="users.html">Users and tokens</a>).</p>
 <h2 id="3-start"><a class="anchor" href="#3-start" aria-label="Link to this section">#</a>3. Start</h2>
 <pre class="lang-bash"><code>docker compose up -d --build
 curl -s http://127.0.0.1:8000/healthz</code></pre>
@@ -62,10 +62,14 @@ rmctl search "how do we rotate the database password"</code></pre>
 <pre class="lang-bash"><code>rmvault fetch --ns app --env-out ./app.env
 docker compose --env-file ./app.env up -d</code></pre>
 <p><code>fetch</code> writes an environment file that Docker Compose reads back exactly, mode <code>0600</code>, and writes nothing at all when a namespace cannot be read.</p>
+<h2 id="7-look-around-in-the-browser"><a class="anchor" href="#7-look-around-in-the-browser" aria-label="Link to this section">#</a>7. Look around in the browser</h2>
+<p>Open <code>http://127.0.0.1:8000/ui/</code> and sign in with the admin token. The Dashboard shows which <a href="modules.html">modules</a> the server offers, the Knowledge base page searches, and the Tools page runs any tool from a form. See <a href="gui.html">Web GUI</a>.</p>
+<h2 id="8-connect-an-agent"><a class="anchor" href="#8-connect-an-agent" aria-label="Link to this section">#</a>8. Connect an agent</h2>
+<p>Point your MCP client at <code>http://127.0.0.1:8000/mcp</code> with the header <code>Authorization: Bearer &lt;token&gt;</code>. <a href="clients.html">Connect a client</a> has the exact settings for Claude Code and Zed, and <a href="ci.html">Use it from CI</a> covers scripts and pipelines.</p>
 <h2 id="next"><a class="anchor" href="#next" aria-label="Link to this section">#</a>Next</h2>
-<ul><li><a href="concepts.html">Concepts</a> explains users, scopes and namespaces.</li><li><a href="vault.html">Vault</a> covers versions, files, rotation and delivery.</li><li><a href="operations.html">Operations</a> covers reverse proxies, backups and upgrades.</li></ul>
+<ul><li><a href="concepts.html">Concepts</a> explains users, scopes, modules and namespaces.</li><li><a href="users.html">Users and tokens</a> adds clients with their own limits.</li><li><a href="vault.html">Vault</a> covers versions, files, rotation and delivery.</li><li><a href="operations.html">Operations</a> covers reverse proxies, backups and upgrades.</li></ul>
 </main>
 </div>
-<footer class="foot"><p>rustyMind 0.4.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+<footer class="foot"><p>rustyMind 0.5.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
 </body>
 </html>

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Use it from CI and scripts - rustyMind</title>
+<meta name="description" content="Call every rustyMind feature from a pipeline or a shell script with the REST door, rmctl and rmvault.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body class="doc">
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <a class="brand" href="index.html" aria-label="rustyMind home"><img src="assets/logo.svg" alt="" width="28" height="28"><span>rustyMind</span></a>
+  <nav class="top-nav" aria-label="Primary"><a href="quickstart.html">Quickstart</a><a href="security.html">Security</a><a href="reference-tools.html">Reference</a><a href="https://github.com/handtrixx/rustyMind">GitHub</a></nav>
+</header>
+<div class="layout">
+<nav class="side" aria-label="Documentation">
+<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="clients.html">Connect a client</a></li><li><a href="modules.html">Modules</a></li><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="vault.html">Vault</a></li><li><a href="ci.html" aria-current="page">Use it from CI and scripts</a></li><li><a href="gui.html">Web GUI</a></li><li><a href="users.html">Users and tokens</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html">Security model</a></li><li><a href="operations.html">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools and modules</a></li><li><a href="reference-cli.html">CLI</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
+</nav>
+<main id="main">
+<h1 id="use-it-from-ci-and-scripts">Use it from CI and scripts</h1>
+<p>Everything an agent can do over MCP can be done from a pipeline, a cron job or a shell script, with no MCP client. There are three ways in; all of them use the same code on the server and the same token, so the same permissions apply.</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">You want</th><th scope="col">Use</th></tr></thead><tbody><tr><td>to run any tool, or script against JSON</td><td>the REST door, <code>POST /v1/tools/&lt;name&gt;</code></td></tr><tr><td>to run a tool by hand or in a shell script</td><td><code>rmctl call &lt;tool&gt;</code> and the named <code>rmctl</code> commands</td></tr><tr><td>to deliver secrets to a deployment</td><td><code>rmvault fetch</code>, <code>rmvault exec</code>, <code>rmvault render</code></td></tr></tbody></table></div>
+<h2 id="give-the-pipeline-its-own-user"><a class="anchor" href="#give-the-pipeline-its-own-user" aria-label="Link to this section">#</a>Give the pipeline its own user</h2>
+<p>Create one user per pipeline, with only the modules and scopes it needs, and rotate its token like any other. A deployment job that only reads one namespace:</p>
+<pre class="lang-bash"><code>rmctl users set deploy-app --modules vault
+rmctl vault grant app deploy-app</code></pre>
+<p><code>users set</code> prints the new token once. Store it in your CI system's protected variables, not in the repository. See <a href="users.html">Users and tokens</a>.</p>
+<h2 id="the-rest-door"><a class="anchor" href="#the-rest-door" aria-label="Link to this section">#</a>The REST door</h2>
+<p>Every tool is a POST with a JSON object of its arguments. The response body is the tool's own JSON.</p>
+<pre class="lang-bash"><code>curl -s -X POST https://kb.example.com/v1/tools/semantic_search \
+  -H "Authorization: Bearer &lt;token&gt;" -H "Content-Type: application/json" \
+  -d '{"query": "how do we rotate the database password", "limit": 3}'</code></pre>
+<p>Discover what is available to the token first:</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">Request</th><th scope="col">Answer</th></tr></thead><tbody><tr><td><code>GET /v1/me</code></td><td>the user, scopes, modules and server version</td></tr><tr><td><code>GET /v1/modules</code></td><td>each module, whether it is enabled and whether you may use it</td></tr><tr><td><code>GET /v1/tools?module=&lt;name&gt;</code></td><td>the tools you may use, each with its JSON input schema</td></tr></tbody></table></div>
+<p>Status codes:</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">Code</th><th scope="col">Meaning</th></tr></thead><tbody><tr><td>200</td><td>the tool ran and returned a result</td></tr><tr><td>400</td><td>bad arguments, or the tool refused the request (the body says why)</td></tr><tr><td>401</td><td>missing or unknown token</td></tr><tr><td>403</td><td>the module is off, not yours, not served on this host, or a scope or namespace forbids it</td></tr><tr><td>404</td><td>no such tool</td></tr></tbody></table></div>
+<p>A refusal is always <code>{"error": "&lt;reason&gt;"}</code> with a non-200 status, so <code>curl --fail</code> and <code>curl --fail-with-body</code> work as expected in a pipeline. The request body is limited to 2 MiB.</p>
+<h2 id="rmctl-in-a-script"><a class="anchor" href="#rmctl-in-a-script" aria-label="Link to this section">#</a>rmctl in a script</h2>
+<p><code>rmctl</code> talks MCP to the server (so it needs no REST support and shows exactly what an agent would get). It reads <code>RUSTYMIND_URL</code> and <code>RUSTYMIND_TOKEN</code>. It exits non-zero when a tool returns an error, so <code>set -e</code> stops the job.</p>
+<pre class="lang-bash"><code>export RUSTYMIND_URL=https://kb.example.com
+# RUSTYMIND_TOKEN comes from the CI system's protected variables
+
+rmctl search "release checklist" --json
+rmctl call kb_grep --arg pattern="TODO" --arg max_matches=20
+rmctl call vault_list --json '{"namespace": "app"}'</code></pre>
+<p>For a tool the named commands do not cover, <code>rmctl call &lt;tool&gt;</code> takes arguments as <code>--arg key=value</code> (numbers and booleans are recognised), as <code>--json '{...}'</code>, or as JSON on standard input. Tool names and parameters are in the <a href="reference-tools.html">tool reference</a>.</p>
+<h2 id="secrets-for-a-deployment"><a class="anchor" href="#secrets-for-a-deployment" aria-label="Link to this section">#</a>Secrets for a deployment</h2>
+<p><code>rmvault</code> is built for the moment a service starts. It is strict: if one namespace cannot be read or one entry cannot be decrypted, it writes nothing and exits non-zero, so a deploy never starts with half its secrets.</p>
+<pre class="lang-bash"><code># as an environment file that Docker Compose reads back exactly (mode 0600)
+rmvault fetch --ns app --env-out ./app.env
+docker compose --env-file ./app.env up -d
+
+# or without a file on disk
+rmvault exec --ns app -- ./start-service.sh</code></pre>
+<p><code>rmvault diff-env</code> compares an existing <code>.env</code> with the vault by key name, never by value, and exits 3 when they differ. It is the check to run before and after you move a project to the vault. <code>rmvault import</code> does the move: it creates one entry per <code>KEY=value</code> line, refuses empty values, verifies each entry by fingerprint and supports <code>--dry-run</code>.</p>
+<pre class="lang-bash"><code>rmvault import --ns app --env-file ./.env --dry-run
+rmvault import --ns app --env-file ./.env
+rmvault diff-env --ns app --env-file ./.env</code></pre>
+<h2 id="example-a-github-actions-job"><a class="anchor" href="#example-a-github-actions-job" aria-label="Link to this section">#</a>Example: a GitHub Actions job</h2>
+<p>Store the token as a repository secret and pass it through the environment. Do not echo it, and do not put it in the command line.</p>
+<pre class="lang-yaml"><code>name: deploy
+on: workflow_dispatch
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      RUSTYMIND_URL: https://kb.example.com
+      RUSTYMIND_TOKEN: ${{ secrets.RUSTYMIND_DEPLOY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the client
+        run: |
+          curl -fsSL -o rmvault https://example.com/downloads/rmvault-x86_64-linux
+          chmod +x rmvault
+      - name: Fetch secrets
+        run: ./rmvault fetch --ns app --env-out ./app.env
+      - name: Deploy
+        run: docker compose --env-file ./app.env up -d
+      - name: Remove the environment file
+        if: always()
+        run: rm -f ./app.env</code></pre>
+<p>Build the client binaries with <code>tools/ops/build-clients.sh</code> and host them where your runners can fetch them; the script writes static Linux and macOS builds with a <code>SHA256SUMS</code> file to <code>dist/</code>. Verify the checksum in the job.</p>
+<h2 id="keep-secrets-out-of-logs"><a class="anchor" href="#keep-secrets-out-of-logs" aria-label="Link to this section">#</a>Keep secrets out of logs</h2>
+<ul><li>Values go to the vault on standard input (<code>rmvault put</code>, <code>rmctl vault put</code>), never on the command line, which shows up in process lists and shell history.</li><li><code>rmvault fp &lt;ns&gt; &lt;key&gt;</code> prints a 12-character fingerprint, which proves two copies are equal without printing either.</li><li>A CI system masks only the values it knows. Do not print <code>RUSTYMIND_TOKEN</code>, an env file or a <code>rmvault get</code> result.</li><li>A runner that can be reached by untrusted code (pull requests from forks) should not receive the token at all.</li></ul>
+</main>
+</div>
+<footer class="foot"><p>rustyMind 0.5.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+</body>
+</html>
