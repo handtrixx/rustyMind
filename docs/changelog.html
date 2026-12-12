@@ -22,6 +22,8 @@
 <main id="main">
 <h1 id="changelog">Changelog</h1>
 <p>All notable changes to rustyMind are listed here, newest first. Versions follow Cargo (<code>0.x</code>: the interface may still change between minor versions).</p>
+<h2 id="0-12-2"><a class="anchor" href="#0-12-2" aria-label="Link to this section">#</a>0.12.2</h2>
+<ul><li>Fix: the bare address of an instance (<code>https://&lt;host&gt;/</code>) answered an empty 404, which a browser shows as a white page. It now redirects to the web interface at <code>/ui/</code> (temporary redirect, so a landing page can replace it later). When the web interface is switched off (<code>UI_ENABLED=false</code>) the root stays a 404. The smoke test checks the redirect, the page with its Content-Security-Policy, and the <code>/ui</code> redirect.</li></ul>
 <h2 id="0-12-1"><a class="anchor" href="#0-12-1" aria-label="Link to this section">#</a>0.12.1</h2>
 <ul><li>Fix: the connection to Redis is replaced when it breaks. Before, one dropped connection (a Redis restart, a network blip, a server-side client kill) left indexing and search failing with "broken pipe" until the service was restarted by hand. The first call after a drop now reconnects and retries once, and the smoke test kills every client connection and checks that the service carries on.</li></ul>
 <h2 id="0-12-0"><a class="anchor" href="#0-12-0" aria-label="Link to this section">#</a>0.12.0</h2>
@@ -54,6 +56,6 @@
 <ul><li>Semantic search over a git knowledge base: Markdown pages from Gitea, heading-based chunks, embeddings, Redis vector and keyword search combined by rank fusion.</li><li>Single write point for pages (<code>kb_new</code>, <code>kb_update</code>, <code>kb_archive</code>) with a secret scan, and a deterministic staleness report.</li></ul>
 </main>
 </div>
-<footer class="foot"><p>rustyMind 0.12.1. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+<footer class="foot"><p>rustyMind 0.12.2. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
 </body>
 </html>

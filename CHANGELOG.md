@@ -3,6 +3,13 @@
 All notable changes to rustyMind are listed here, newest first. Versions follow Cargo
 (`0.x`: the interface may still change between minor versions).
 
+## 0.12.2
+
+- Fix: the bare address of an instance (`https://<host>/`) answered an empty 404, which a browser shows as a white
+  page. It now redirects to the web interface at `/ui/` (temporary redirect, so a landing page can replace it
+  later). When the web interface is switched off (`UI_ENABLED=false`) the root stays a 404. The smoke test checks
+  the redirect, the page with its Content-Security-Policy, and the `/ui` redirect.
+
 ## 0.12.1
 
 - Fix: the connection to Redis is replaced when it breaks. Before, one dropped connection (a Redis restart,

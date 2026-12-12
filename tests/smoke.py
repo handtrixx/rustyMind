@@ -998,6 +998,15 @@ def main():
             except urllib.error.HTTPError as e:
                 return e.code, e.headers, e.read().decode(errors="replace")
 
+        # the bare address of an instance must lead to the web interface, not to an empty page
+        st, hh, _ = raw("GET", base + "/")
+        ok(st in (302, 307) and hh["Location"] == "/ui/", "the root address redirects to the web interface", (st, hh.get("Location")))
+        st, hh, text = raw("GET", base + "/ui/")
+        ok(st == 200 and "<title>rustyMind</title>" in text and "default-src 'none'" in (hh.get("Content-Security-Policy") or ""),
+           "the web interface page is served with its strict Content-Security-Policy")
+        st, hh, _ = raw("GET", base + "/ui")
+        ok(st == 308 and hh["Location"] == "/ui/", "/ui redirects to /ui/")
+
         def cookie_of(headers, cname):
             for c in headers.get_all("Set-Cookie") or []:
                 if c.startswith(cname + "="):

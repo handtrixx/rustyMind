@@ -41,6 +41,12 @@ fn asset(body: &'static str, content_type: &'static str) -> Response {
 
 pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
+        // The bare address of an instance used to answer an empty 404 (a white page in a browser). Temporary redirect, so a landing
+        // page can take its place later without clients having cached it.
+        .route(
+            "/",
+            get(|| async { axum::response::Redirect::temporary("/ui/") }),
+        )
         .route(
             "/ui",
             get(|| async { axum::response::Redirect::permanent("/ui/") }),
