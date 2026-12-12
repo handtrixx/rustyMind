@@ -3,6 +3,13 @@
 All notable changes to rustyMind are listed here, newest first. Versions follow Cargo
 (`0.x`: the interface may still change between minor versions).
 
+## 0.12.1
+
+- Fix: the connection to Redis is replaced when it breaks. Before, one dropped connection (a Redis restart,
+  a network blip, a server-side client kill) left indexing and search failing with "broken pipe" until the
+  service was restarted by hand. The first call after a drop now reconnects and retries once, and the
+  smoke test kills every client connection and checks that the service carries on.
+
 ## 0.12.0
 
 - Web interface: **Rules** page (what an agent receives for a host, with its size against the 12k advice; admins

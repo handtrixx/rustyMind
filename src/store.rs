@@ -28,10 +28,12 @@ macro_rules! cmd {
 
 #[derive(Clone)]
 pub struct Store {
-    #[allow(dead_code)]
     client: Client,
     cfg: Config,
-    /// Redis 8 single-node: one multiplexed connection is enough and avoids pool churn.
+    /// Redis 8 single-node: one multiplexed connection is enough and avoids pool churn. It is
+    /// replaced when it breaks (see `exec`): a connection made at start does not survive a Redis
+    /// restart, a network blip or a server-side client kill, and without a replacement every
+    /// indexing and search call would fail until the service was restarted.
     conn: Arc<Mutex<MultiplexedConnection>>,
 }
 
@@ -77,9 +79,17 @@ impl Store {
 
     async fn exec(&self, cmd: redis::Cmd) -> anyhow::Result<RValue> {
         let mut conn = self.conn.lock().await;
-        cmd.query_async::<RValue>(&mut *conn)
-            .await
-            .map_err(Into::into)
+        match cmd.query_async::<RValue>(&mut *conn).await {
+            Ok(v) => Ok(v),
+            Err(e) if e.is_connection_dropped() || e.is_io_error() || e.is_connection_refusal() => {
+                tracing::warn!("redis connection lost ({e}); reconnecting");
+                *conn = self.client.get_multiplexed_async_connection().await?;
+                cmd.query_async::<RValue>(&mut *conn)
+                    .await
+                    .map_err(Into::into)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Create the index if needed. Returns true if everything was reset (full re-index needed).

@@ -22,6 +22,8 @@
 <main id="main">
 <h1 id="changelog">Changelog</h1>
 <p>All notable changes to rustyMind are listed here, newest first. Versions follow Cargo (<code>0.x</code>: the interface may still change between minor versions).</p>
+<h2 id="0-12-1"><a class="anchor" href="#0-12-1" aria-label="Link to this section">#</a>0.12.1</h2>
+<ul><li>Fix: the connection to Redis is replaced when it breaks. Before, one dropped connection (a Redis restart, a network blip, a server-side client kill) left indexing and search failing with "broken pipe" until the service was restarted by hand. The first call after a drop now reconnects and retries once, and the smoke test kills every client connection and checks that the service carries on.</li></ul>
 <h2 id="0-12-0"><a class="anchor" href="#0-12-0" aria-label="Link to this section">#</a>0.12.0</h2>
 <ul><li>Web interface: <strong>Rules</strong> page (what an agent receives for a host, with its size against the 12k advice; admins edit the shared rules and the host notes and preview the render per host) and <strong>Skills</strong> page (list with trigger and audience, show with reference files, create, edit, add files, archive). <code>rules_get</code> and <code>skill</code> take <code>json: true</code> and return structured data for the interface and for scripts; the editable sources go only to admins.</li></ul>
 <h2 id="0-11-0"><a class="anchor" href="#0-11-0" aria-label="Link to this section">#</a>0.11.0</h2>
@@ -52,6 +54,6 @@
 <ul><li>Semantic search over a git knowledge base: Markdown pages from Gitea, heading-based chunks, embeddings, Redis vector and keyword search combined by rank fusion.</li><li>Single write point for pages (<code>kb_new</code>, <code>kb_update</code>, <code>kb_archive</code>) with a secret scan, and a deterministic staleness report.</li></ul>
 </main>
 </div>
-<footer class="foot"><p>rustyMind 0.12.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+<footer class="foot"><p>rustyMind 0.12.1. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
 </body>
 </html>

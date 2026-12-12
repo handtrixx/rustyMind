@@ -400,6 +400,15 @@ def main():
             except ValueError:
                 return {"raw": text}
 
+        print("-- resilience: a dropped Redis connection is replaced")
+        st, r = http("POST", "/v1/tools/semantic_status", body={})
+        ok(st == 200 and "documents" in r, "the index answers before the connection is dropped", st)
+        sh("docker", "exec", name + "-redis", "redis-cli", "CLIENT", "KILL", "TYPE", "normal")
+        st, r = http("POST", "/v1/tools/semantic_status", body={})
+        ok(st == 200 and "documents" in r, "after the server kills every client connection the next call reconnects instead of failing", (st, r))
+        st, r = http("POST", "/v1/tools/semantic_status", body={})
+        ok(st == 200 and "documents" in r, "...and keeps working")
+
         print("-- modules: what each consumer sees")
         st, r = http("GET", "/v1/modules")
         mods = {m["name"]: m for m in r.get("modules", [])}
