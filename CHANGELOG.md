@@ -3,6 +3,25 @@
 All notable changes to rustyMind are listed here, newest first. Versions follow Cargo
 (`0.x`: the interface may still change between minor versions).
 
+## 0.12.3
+
+- Fix: the write path kept a page's old header block in the body and prepended a freshly rendered one, so every
+  metadata update or append left a duplicate header behind (57 pages had accumulated them, up to nine stacked
+  blocks on one page). `kb_update`/`kb_archive`/`kb_new` now strip all page furniture - front matter, header
+  groups of both bullet styles, migration-leftover front-matter blocks - outside code fences, and render exactly
+  one canonical header block. Re-saving a legacy page heals it.
+- Fix: `header_fields` dropped the LAST free-text field of a header when body text followed it (a Python-parity
+  quirk). On pages whose header ended with `summary`, every write silently dropped the summary, and appends
+  could not restore it. Free-text values are now kept to the end of the line; the index also gains the
+  summaries it used to miss.
+- Fix: `kb_update`/`kb_archive`/`kb_new` resolve an id as file stem, then by `kb-id` header through the search
+  index, then by stem-substring candidates verified against the parsed header. A page can now be updated by its
+  kb-id even when the kb-id differs from the file name (stems carrying a random suffix), and full
+  `git:<repo>:<path>` doc ids are accepted.
+- Fix: `title_of` returned the raw `>-` for YAML folded/block-scalar titles; it now folds the indented
+  continuation lines (spaces for `>`, newlines for `|`) and falls through to the heading when the block is
+  empty.
+
 ## 0.12.2
 
 - Fix: the bare address of an instance (`https://<host>/`) answered an empty 404, which a browser shows as a white

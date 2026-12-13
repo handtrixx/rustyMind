@@ -8,8 +8,9 @@
 //! writer identity, not a repo-wide token.
 
 use crate::config::Config;
-use crate::header::{header_fields, strip_front_matter, title_of};
+use crate::header::{header_fields, strip_page_furniture, title_of};
 use crate::scan::scan_text;
+use crate::store::Store;
 use anyhow::Context;
 use base64::Engine;
 use regex::Regex;
@@ -30,6 +31,8 @@ const HEADER_KEYS: [&str; 7] = [
 pub struct Writer {
     http: reqwest::Client,
     cfg: Config,
+    /// The search index: resolves a kb-id to its file when the two differ.
+    store: Option<Store>,
 }
 
 /// The commit message with the requesting user as a trailer, e.g.
@@ -44,12 +47,12 @@ fn id_re() -> &'static Regex {
 }
 
 impl Writer {
-    pub fn new(cfg: Config) -> Self {
+    pub fn new(cfg: Config, store: Option<Store>) -> Self {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .expect("reqwest client");
-        Writer { http, cfg }
+        Writer { http, cfg, store }
     }
 
     fn token(&self) -> anyhow::Result<&str> {
@@ -83,6 +86,90 @@ impl Writer {
             self.cfg.git_prefix.trim_matches('/'),
             id
         ))
+    }
+
+    /// Split an id into an optional repo and a page path: full doc ids
+    /// (`git:<repo>:<path>`) carry both, plain slugs/paths carry only the latter.
+    fn normalize_id(id: &str) -> (Option<String>, String) {
+        if let Some(rest) = id.strip_prefix("git:") {
+            if let Some((repo, path)) = rest.split_once(':') {
+                return (Some(repo.to_string()), path.to_string());
+            }
+        }
+        (None, id.to_string())
+    }
+
+    /// Resolve an id to an existing page: (1) as a file path - plain slug
+    /// (`kb/<id>.md`) or full doc id; (2) by `kb-id` header through the search
+    /// index (for pages whose kb-id differs from their file stem); (3) among
+    /// directory entries whose stem contains the id, verified against their
+    /// parsed header. Returns (path, content, sha) or None.
+    async fn resolve_page(
+        &self,
+        repo: &str,
+        id: &str,
+    ) -> anyhow::Result<Option<(String, String, String)>> {
+        let (id_repo, id_path) = Self::normalize_id(id);
+        if let Some(r) = &id_repo {
+            if r != repo {
+                anyhow::bail!("doc id names repo {r}, write target is {repo}");
+            }
+        }
+        // (1) direct: slug or path form.
+        if id_path.ends_with(".md") {
+            if let Some((content, sha)) = self.get_file(repo, &id_path).await? {
+                return Ok(Some((id_path, content, sha)));
+            }
+        } else if id_re().is_match(&id_path) {
+            let path = self.path_for(&id_path)?;
+            if let Some((content, sha)) = self.get_file(repo, &path).await? {
+                return Ok(Some((path, content, sha)));
+            }
+        }
+        // (2) kb-id header via the search index (fast; covers kb-id != stem).
+        if let Some(store) = &self.store {
+            if let Some(doc_id) = store.find_doc_id_by_kbid(&id_path).await? {
+                if let Some(rest) = doc_id.strip_prefix("git:") {
+                    if let Some((r, path)) = rest.split_once(':') {
+                        if r == repo {
+                            if let Some((content, sha)) = self.get_file(repo, path).await? {
+                                return Ok(Some((path.to_string(), content, sha)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // (3) stem-substring candidates from the directory listing, header-verified.
+        if !id_path.contains('/') {
+            let prefix = self.cfg.git_prefix.trim_matches('/');
+            let url = format!(
+                "{}/api/v1/repos/{}/contents/{}?ref={}",
+                self.cfg.gitea_url, repo, prefix, self.cfg.git_ref
+            );
+            let token = self.token()?;
+            let resp = self.auth(self.http.get(&url), token).send().await?;
+            if resp.status().is_success() {
+                let v: Value = resp.json().await?;
+                if let Some(entries) = v.as_array() {
+                    for e in entries {
+                        let name = e["name"].as_str().unwrap_or("");
+                        let stem = name.strip_suffix(".md").unwrap_or("");
+                        if stem.is_empty() || stem == id_path || !stem.contains(&id_path) {
+                            continue;
+                        }
+                        let path = format!("{prefix}/{name}");
+                        if let Some((content, sha)) = self.get_file(repo, &path).await? {
+                            let fields = header_fields(&content);
+                            if fields.get("kb-id").map(|k| k == &id_path).unwrap_or(false) {
+                                return Ok(Some((path, content, sha)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn auth(&self, req: reqwest::RequestBuilder, token: &str) -> reqwest::RequestBuilder {
@@ -225,8 +312,8 @@ impl Writer {
     ) -> anyhow::Result<Value> {
         let repo = self.repo(repo)?.to_string();
         let path = self.path_for(id)?;
-        if self.get_file(&repo, &path).await?.is_some() {
-            anyhow::bail!("page {id} already exists - use kb_update");
+        if let Some((existing, _, _)) = self.resolve_page(&repo, id).await? {
+            anyhow::bail!("page {id} already exists at {existing} - use kb_update");
         }
         if body.trim().is_empty() {
             anyhow::bail!("empty body");
@@ -278,9 +365,8 @@ impl Writer {
         append: bool,
     ) -> anyhow::Result<Value> {
         let repo = self.repo(repo)?.to_string();
-        let path = self.path_for(id)?;
-        let (content, sha) = self
-            .get_file(&repo, &path)
+        let (path, content, sha) = self
+            .resolve_page(&repo, id)
             .await?
             .context(format!("no page {id:?}"))?;
         let mut head = header_fields(&content);
@@ -304,7 +390,7 @@ impl Writer {
         head.insert("updated".into(), now_iso());
         head.entry("kb-id".into()).or_insert_with(|| id.to_string());
 
-        let old_body = strip_front_matter(&content);
+        let old_body = strip_page_furniture(&content);
         let new_body = match body {
             Some(b) if !b.trim().is_empty() => {
                 if append {
@@ -349,9 +435,8 @@ impl Writer {
         superseded_by: Option<&str>,
     ) -> anyhow::Result<Value> {
         let repo = self.repo(repo)?.to_string();
-        let path = self.path_for(id)?;
-        let (content, sha) = self
-            .get_file(&repo, &path)
+        let (path, content, sha) = self
+            .resolve_page(&repo, id)
             .await?
             .context(format!("no page {id:?}"))?;
         let mut head = header_fields(&content);
@@ -385,7 +470,7 @@ impl Writer {
         } else {
             format!("ARCHIVE: {current_title}")
         };
-        let body = strip_front_matter(&content);
+        let body = strip_page_furniture(&content);
         let rendered = render_page(&title, &seen, &head, &body);
         self.gate(&rendered)?;
         let mut message = format!("kb: archive {id}");
@@ -478,10 +563,9 @@ mod tests {
         let fields = header_fields(&rendered);
         assert_eq!(fields["kb-id"], "test-page");
         assert_eq!(fields["importance"], "high");
-        // "origin" is the last free-text field before the body: dropped by the
-        // Python-parity lookahead quirk (see header.rs). kb-id/importance/tags/
-        // summary/updated sit before it and read back fine.
-        assert!(!fields.contains_key("origin"));
+        // "origin" is the last free-text field before the body: kept (the
+        // Python-parity drop was removed 2026-12-13, see header.rs).
+        assert_eq!(fields["origin"], "agent-run");
         assert_eq!(fields["updated"], "2026-12-07T23:00:00+01:00");
     }
 
@@ -494,10 +578,30 @@ mod tests {
         let w = Writer {
             http: reqwest::Client::new(),
             cfg,
+            store: None,
         };
         assert!(w.path_for("good-slug-1").is_ok());
         assert!(w.path_for("Bad_Slug").is_err());
         assert!(w.path_for("upper").is_ok()); // lowercase letters are a valid slug
         assert!(w.path_for("-lead").is_err());
+    }
+
+    #[test]
+    fn normalize_id_forms() {
+        assert_eq!(
+            Writer::normalize_id("access-map"),
+            (None, "access-map".to_string())
+        );
+        assert_eq!(
+            Writer::normalize_id("git:acme/kb-test:kb/foo-bar.md"),
+            (
+                Some("acme/kb-test".to_string()),
+                "kb/foo-bar.md".to_string()
+            )
+        );
+        assert_eq!(
+            Writer::normalize_id("git:bare"),
+            (None, "git:bare".to_string())
+        );
     }
 }

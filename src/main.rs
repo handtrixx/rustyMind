@@ -1014,7 +1014,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(indexer.clone().run());
 
     let writer = if cfg.write_gitea_token.is_some() {
-        Some(write::Writer::new((*cfg).clone()))
+        Some(write::Writer::new((*cfg).clone(), Some(store.clone())))
     } else {
         None
     };

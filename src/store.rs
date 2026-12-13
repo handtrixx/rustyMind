@@ -262,6 +262,21 @@ impl Store {
         self.set_header_meta(doc, coll).await
     }
 
+    /// The document id (`git:<repo>:<path>`) whose indexed header carries `kbid`.
+    /// Linear over the doc-meta keys (a few hundred HGETs, milliseconds); the write
+    /// path uses it to resolve pages whose kb-id differs from their file stem.
+    pub async fn find_doc_id_by_kbid(&self, kbid: &str) -> anyhow::Result<Option<String>> {
+        for key in self.scan_keys(&format!("{}*", DOC_META)).await? {
+            let res = self.exec(cmd!("HGET", &key, "kbid")).await?;
+            if let RValue::BulkString(b) = res {
+                if String::from_utf8_lossy(&b) == kbid {
+                    return Ok(Some(key.trim_start_matches(DOC_META).to_string()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Store the memory header (kb-id, importance, tags, summary, superseded-by, origin)
     /// next to the index state. Same parse as the kb CLI, so per-line and one-line
     /// headers both work.

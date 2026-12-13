@@ -9,8 +9,10 @@
 //! finds marker positions and cuts values between them, then trims the whitespace/bullet
 //! suffix the Python lookahead would have consumed. Behaviour difference (documented,
 //! deliberate superset): Python drops a free-text value whose next line is NOT a field
-//! marker; this port keeps it. For the header fields the kb CLI writes (all present,
-//! adjacent) both behave identically.
+//! marker; this port keeps it. The drop was re-introduced as a "parity quirk" (the last
+//! free-text field of a header was lost when body text followed) and removed again on
+//! 2026-12-13 because it silently ate the `summary` of every page whose header ended
+//! with it. Free-text values are kept up to the end of the line.
 
 use regex::Regex;
 use std::collections::HashMap;
@@ -32,23 +34,12 @@ fn strip_marker_suffix(v: &str) -> String {
     re.replace(v, "").to_string()
 }
 
-/// The Python lookahead the regex crate cannot express, applied at the position where
-/// a free-text value stopped: whitespace, an optional `-`/`*` bullet, then either the
-/// next field marker or the end of the window (`\z`; Python's `$` also allows one
-/// trailing newline, which `\s*` already covers).
-fn lookahead_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*(?:[-*]\s+)?(?:\*\*[\w-]+:\*\*|\z)").unwrap())
-}
-
 /// Parse every `**key:** value` field in the first WINDOW_CHARS of `text`.
 /// Returns the fields under their original key names (e.g. "kb-id", "superseded-by").
 ///
-/// STRICT PARITY with the Python `_FIELD` regex (sidecar + kb CLI), including its
-/// quirk: a free-text value must be followed (across whitespace and an optional bullet)
-/// by the next field marker or the end of the window - so the LAST free-text field of a
-/// header block is DROPPED when page body follows it. Verified against CPython's `re`
-/// as in the original line-based parser. Backtick-wrapped values need no lookahead and are always captured.
+/// Free-text values are captured up to the end of their line. The Python-parity
+/// "drop the last field" quirk was removed on 2026-12-13: it silently ate the summary
+/// of every page whose header ended with it. Backtick-wrapped values are always captured.
 pub fn header_fields(text: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let window: String = text.chars().take(WINDOW_CHARS).collect();
@@ -88,9 +79,7 @@ pub fn header_fields(text: &str) -> HashMap<String, String> {
                     captured = Some(strip_marker_suffix(region));
                 }
                 Some(p) => {
-                    if lookahead_re().is_match(&region[p..]) {
-                        captured = Some(region[..p].to_string());
-                    }
+                    captured = Some(region[..p].to_string());
                 }
             }
         }
@@ -129,13 +118,40 @@ pub fn to_index_fields(fields: &HashMap<String, String>) -> HashMap<String, Stri
 }
 
 /// `title:` from the `--- ... ---` front matter, else the first `# ` heading, else `fallback`.
+/// YAML block scalars (`>`, `>-`, `>+`, `|`, `|-`, `|+`) are folded: the indented
+/// continuation lines become the title (spaces for `>`, newlines for `|`). An empty
+/// block scalar falls through like a missing title.
 pub fn title_of(text: &str, fallback: &str) -> String {
     static FM: OnceLock<Regex> = OnceLock::new();
     let fm = FM.get_or_init(|| Regex::new(r"(?s)^---\s*\n(.*?)\n---").unwrap());
     if let Some(caps) = fm.captures(text) {
-        for line in caps[1].lines() {
+        let mut lines = caps[1].lines().peekable();
+        while let Some(line) = lines.next() {
             if let Some((key, value)) = line.split_once(':') {
-                if key.trim() == "title" && !value.trim().is_empty() {
+                if key.trim() != "title" {
+                    continue;
+                }
+                let value = value.trim();
+                if value.starts_with('>') || value.starts_with('|') {
+                    let mut parts: Vec<String> = Vec::new();
+                    while let Some(next) = lines.peek() {
+                        let trimmed = next.trim_start();
+                        if trimmed.is_empty() || next.starts_with(' ') || next.starts_with('\t') {
+                            if !trimmed.is_empty() {
+                                parts.push(trimmed.to_string());
+                            }
+                            lines.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if !parts.is_empty() {
+                        let sep = if value.starts_with('|') { "\n" } else { " " };
+                        return parts.join(sep).trim().to_string();
+                    }
+                    continue;
+                }
+                if !value.is_empty() {
                     return value
                         .trim()
                         .trim_matches('"')
@@ -153,16 +169,102 @@ pub fn title_of(text: &str, fallback: &str) -> String {
     fallback.to_string()
 }
 
-/// Body without the leading `--- ... ---` block, then without the header bullets.
-/// Port of the kb CLI `strip_front_matter`.
-pub fn strip_front_matter(text: &str) -> String {
-    static FM: OnceLock<Regex> = OnceLock::new();
-    let fm = FM.get_or_init(|| Regex::new(r"(?s)^---.*?\n---\s*").unwrap());
-    let after_fm = fm.replace(text, "").to_string();
-    static BULLETS: OnceLock<Regex> = OnceLock::new();
-    let bullets =
-        BULLETS.get_or_init(|| Regex::new(r"(?s)^\s*(?:\*\s+\*\*[\w-]+:\*\*[^\n]*\n)+").unwrap());
-    bullets.replace(&after_fm, "").to_string()
+/// Remove all *page furniture* from a page: the leading front-matter block, every
+/// header bullet group (both `*` and `-` styles) and front-matter-style leftover
+/// blocks (Wiki.js/Outline migration artefacts) sitting in the body - all outside
+/// code fences. Everything else stays byte-identical. Re-saving a messy legacy page
+/// through the write path therefore produces exactly one canonical header block.
+pub fn strip_page_furniture(text: &str) -> String {
+    static HEADER: OnceLock<Regex> = OnceLock::new();
+    let header = HEADER.get_or_init(|| Regex::new(r"^\s*[-*]\s+\*\*[\w-]+:\*\*").unwrap());
+    static FENCE: OnceLock<Regex> = OnceLock::new();
+    let fence = FENCE.get_or_init(|| Regex::new(r"^\s*(?:```|~~~)").unwrap());
+    static FMKEY: OnceLock<Regex> = OnceLock::new();
+    let fmkey = FMKEY.get_or_init(|| {
+        Regex::new(r"^(?:title|tags|published|date|editor|dateCreated|description|slug|draft)\s*:")
+            .unwrap()
+    });
+
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut infence = false;
+    let mut i = 0;
+
+    // Leading front matter: the file must open with ---, skip to its closing ---.
+    if lines.first().map(|l| l.trim()) == Some("---") {
+        let mut j = 1;
+        while j < lines.len() && lines[j].trim() != "---" {
+            j += 1;
+        }
+        i = if j < lines.len() { j + 1 } else { lines.len() };
+    }
+
+    while i < lines.len() {
+        let l = lines[i];
+        if fence.is_match(l) {
+            infence = !infence;
+            out.push(l.to_string());
+            i += 1;
+            continue;
+        }
+        if infence {
+            out.push(l.to_string());
+            i += 1;
+            continue;
+        }
+        if header.is_match(l) {
+            while i < lines.len() && header.is_match(lines[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        if l.trim() == "---" {
+            // Leftover front-matter block? The first non-blank line after the opener
+            // must be a front-matter key and a closing --- must follow within 30 lines;
+            // everything between must be a front-matter key, indented or blank.
+            let mut j = i + 1;
+            let mut saw_key = false;
+            let mut bad = false;
+            while j < lines.len() && j <= i + 30 {
+                let trimmed = lines[j].trim();
+                if trimmed == "---" {
+                    break;
+                }
+                if !saw_key {
+                    if trimmed.is_empty() {
+                        j += 1;
+                        continue;
+                    }
+                    if fmkey.is_match(trimmed) {
+                        saw_key = true;
+                    } else {
+                        bad = true;
+                        break;
+                    }
+                } else if !(trimmed.is_empty()
+                    || lines[j].starts_with(' ')
+                    || lines[j].starts_with('\t')
+                    || fmkey.is_match(trimmed))
+                {
+                    bad = true;
+                    break;
+                }
+                j += 1;
+            }
+            if saw_key && !bad && j < lines.len() && lines[j].trim() == "---" {
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(l.to_string());
+        i += 1;
+    }
+
+    let mut res = out.join("\n");
+    if text.ends_with('\n') && !res.is_empty() {
+        res.push('\n');
+    }
+    res
 }
 
 #[cfg(test)]
@@ -188,10 +290,9 @@ Body here.
         assert_eq!(f["importance"], "high");
         assert_eq!(f["tags"], "alpha, ai");
         assert_eq!(f["summary"], "Some page");
-        // Parity quirk (verified against CPython): the LAST free-text field of the
-        // block is dropped when body text follows - Python's lookahead cannot cross
-        // the newline. "origin" is absent here exactly as in the sidecar.
-        assert!(!f.contains_key("origin"));
+        // The last free-text field is kept (the Python-parity drop was removed
+        // 2026-12-13: it silently ate summaries).
+        assert_eq!(f["origin"], "agent-run");
     }
 
     #[test]
@@ -201,15 +302,42 @@ Body here.
         let f = header_fields(text);
         assert_eq!(f["kb-id"], "x");
         assert_eq!(f["importance"], "medium");
-        // Same quirk: "summary" is the last free-text field, body follows -> dropped
-        // (Python parity; the sidecar behaves identically today).
-        assert!(!f.contains_key("summary"));
+        // "summary" is the last field but is kept (the drop was removed 2026-12-13).
+        assert_eq!(f["summary"], "one-liner page");
     }
 
     #[test]
-    fn strip_front_matter_removes_block_and_bullets() {
-        let text = "---\ntitle: T\ntags:\n  - a\n---\n* **kb-id:** `t`\n* **origin:** agent-run\n\nReal body\n";
-        assert_eq!(strip_front_matter(text).trim(), "Real body");
+    fn furniture_removes_both_bullet_styles_and_leftovers() {
+        let text = "---\ntitle: T\ntags:\n  - a\n---\n* **kb-id:** `t`\n* **summary:** one\n\n- **kb-id:** `t`\n- **summary:** old\n\n---\ntitle: T\n---\n\nReal body\n";
+        assert_eq!(strip_page_furniture(text).trim(), "Real body");
+    }
+
+    #[test]
+    fn furniture_keeps_code_fences_and_horizontal_rules() {
+        let text = "* **kb-id:** `t`\n\n---\n\n```\n* **kb-id:** `in-fence`\n---\ntitle: x\n---\n```\n\nBody\n";
+        let out = strip_page_furniture(text);
+        assert!(out.contains("in-fence"));
+        assert!(out.contains("---"));
+        assert!(out.contains("Body"));
+        assert!(!out.contains("`t`"));
+    }
+
+    #[test]
+    fn title_folded_block_scalar() {
+        let text = "---\ntitle: >-\n  Archive: The Unified KB/OpenClaw/Zed\n  memory architecture\ndescription: >-\n  x\n---\n";
+        assert_eq!(
+            title_of(text, "fb"),
+            "Archive: The Unified KB/OpenClaw/Zed memory architecture"
+        );
+    }
+
+    #[test]
+    fn title_empty_block_scalar_falls_through() {
+        assert_eq!(
+            title_of("---\ntitle: >-\n---\n# Heading\n", "fb"),
+            "Heading"
+        );
+        assert_eq!(title_of("---\ntitle: >-\n---\n", "fb"), "fb");
     }
 
     #[test]
