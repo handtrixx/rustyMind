@@ -14,7 +14,8 @@ needs nothing but its token.
 
 - Nothing is synced. A change is visible to every agent within about half a minute.
 - Nothing is cloned. Hosts hold no copy and no git credential for the repository.
-- Each token sees only what it may: its own host's note, the skills meant for it.
+- Each token sees what it may: the skills meant for it, and its own host's note by default. Any
+  host's note is readable, and writing one is a convention, not an enforcement.
 
 This is the `agent-config` [module](modules.html). It is served only where `AGENT_CONFIG_REPO` is set.
 
@@ -53,10 +54,11 @@ This server is <host>.
 ```
 
 Which host? A user in the [registry](users.html) can be **bound to a host** (`"host": "laptop"`, or
-`rmctl users set <name> --host laptop`); that user's token gets that host's note. A token bound to a
-host cannot ask for another host's; an admin can; a token with no binding may name one (`host`). With
-no host at all, only the shared rules come back, and the text says so. `host_note_get` returns the note
-on its own.
+`rmctl users set <name> --host laptop`); that user's token gets that host's note by default. Any
+caller may name another host (`host`) - the binding picks the default, it does not restrict reads.
+With no host at all, only the shared rules come back, and the text says so. `host_note_get` returns
+the note on its own. The rule "write only the note of your own host" is a convention: the tools say
+it, the rules and skills carry it, the server does not enforce it.
 
 ### The stub
 
@@ -150,7 +152,7 @@ and the next read sees the change at once.
 | Tool | What it does | Who |
 |---|---|---|
 | `rules_set` | replaces `rules/agents.md` with a new complete text | admins |
-| `host_note_set` | replaces `hosts/<host>.md` (creates it for a new host) | admins, or the token bound to that host for its own note |
+| `host_note_set` | replaces `hosts/<host>.md` (creates it for a new host) | any token with the write module; by convention its own host's note |
 | `skill_put` | creates or replaces a skill's `SKILL.md` from `name`, `description`, `body` (and for admins `audience`, `hosts`, `origin`) | see below |
 | `skill_file_put` | creates or replaces one reference file of an existing skill (text, at most 200 KB, at most 40 files per skill) | as `skill_put` |
 | `skill_archive` | marks a skill archived with a reason: it stays in git with its history, is neither listed nor loadable; `skill_put` brings it back | as `skill_put` |

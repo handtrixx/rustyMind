@@ -46,7 +46,9 @@ pub struct UserEntry {
     #[serde(default)]
     pub operator: bool,
     /// The host this token belongs to (a name such as `laptop`): it picks the host note that
-    /// `rules_get` appends to the shared rules. Empty = not bound to a host.
+    /// `rules_get` appends to the shared rules and the default host of the host-note tools.
+    /// Empty = not bound to a host. The binding picks defaults only; it does not restrict which
+    /// host notes a token may read or write.
     #[serde(default)]
     pub host: String,
 }

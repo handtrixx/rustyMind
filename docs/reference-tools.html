@@ -119,7 +119,7 @@
 <p>Replace the shared agent rules (rules/agents.md) with a new complete text (admin only). Committed through the audited write point; refused if it holds a secret.</p>
 <div class="table-wrap"><table><thead><tr><th scope="col">Parameter</th><th scope="col">Type</th><th scope="col">Description</th></tr></thead><tbody><tr><td><code>text</code></td><td><code>String</code> (required)</td><td>The complete new text of the shared rules (rules/agents.md), with or without frontmatter.</td></tr><tr><td><code>message</code></td><td><code>String</code> (optional)</td><td>Commit message (default: "rules: update agents.md").</td></tr></tbody></table></div>
 <h3 id="host-note-set"><a class="anchor" href="#host-note-set" aria-label="Link to this section">#</a>host_note_set</h3>
-<p>Replace one host's note (hosts/&lt;host&gt;.md) with a new complete text. Admins, or the token bound to that host for its own note.</p>
+<p>Replace one host's note (hosts/&lt;host&gt;.md) with a new complete text. By convention write only the note of the host your token is bound to; the server does not enforce that.</p>
 <div class="table-wrap"><table><thead><tr><th scope="col">Parameter</th><th scope="col">Type</th><th scope="col">Description</th></tr></thead><tbody><tr><td><code>host</code></td><td><code>String</code> (required)</td><td>The host name (letters, digits, '.', '_', '-').</td></tr><tr><td><code>text</code></td><td><code>String</code> (required)</td><td>The complete new text of the host's note.</td></tr><tr><td><code>message</code></td><td><code>String</code> (optional)</td><td>Commit message (default: "host: update &lt;host&gt;").</td></tr></tbody></table></div>
 <h3 id="skill-put"><a class="anchor" href="#skill-put" aria-label="Link to this section">#</a>skill_put</h3>
 <p>Create or replace a skill's instructions (SKILL.md). The description must start with "Use when" because it is the trigger shown in the index. A skill you write is private to you; an admin can set the audience (empty = everyone) and publish shared skills. Reference files are added with skill_file_put.</p>
@@ -181,6 +181,6 @@
 <div class="table-wrap"><table><thead><tr><th scope="col">Parameter</th><th scope="col">Type</th><th scope="col">Description</th></tr></thead><tbody><tr><td><code>user</code></td><td><code>String</code> (required)</td><td>Registry user whose token is being rotated.</td></tr><tr><td><code>action</code></td><td><code>String</code> (required)</td><td>"stage" (wrap their keys for new_token), "commit" (promote after the users.json swap) or "abort" (drop the staged copies).</td></tr><tr><td><code>new_token</code></td><td><code>String</code> (optional)</td><td>The new token (stage only). Treat like any secret.</td></tr></tbody></table></div>
 </main>
 </div>
-<footer class="foot"><p>rustyMind 0.12.3. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
+<footer class="foot"><p>rustyMind 0.13.0. MIT licensed. <a href="changelog.html">Changelog</a>. This site is generated from the repository by <code>tools/build_site.py</code>.</p></footer>
 </body>
 </html>

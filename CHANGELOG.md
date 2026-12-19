@@ -3,6 +3,15 @@
 All notable changes to rustyMind are listed here, newest first. Versions follow Cargo
 (`0.x`: the interface may still change between minor versions).
 
+## 0.13.0
+
+- Change: the host binding no longer gates access to host notes. Any token may read any host's note
+  (`rules_get`/`host_note_get` with an explicit `host`), and any token with the `agent-config-write`
+  module may write any host's note. The binding still picks the defaults: the note `rules_get`
+  appends, and the host `host_note_get` returns when none is named. The rule "write only the note of
+  the host your token is bound to" is now a convention carried by the tool description, the rules and
+  the skills, not an enforcement. Decision 2026-12-19: one token per user, a simpler access model.
+
 ## 0.12.3
 
 - Fix: the write path kept a page's old header block in the body and prepended a freshly rendered one, so every

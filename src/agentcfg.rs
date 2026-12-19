@@ -434,26 +434,20 @@ impl RustyMind {
     }
 }
 
-/// Which host's notes does this caller get? A token bound to a host gets its own (an admin may
-/// ask for another); an unbound token may name one.
+/// Which host's notes does this caller get? The host asked for, if any - any caller may ask for
+/// any host; the binding only picks the default. An unbound token that names no host gets none.
 pub fn resolve_host(p: &Principal, asked: Option<&str>) -> Result<Option<String>, String> {
     let asked = asked.map(str::trim).filter(|h| !h.is_empty());
     if let Some(h) = asked {
         if !valid_host_name(h) {
             return Err(format!("{h:?} is not a host name"));
         }
+        return Ok(Some(h.to_string()));
     }
     if p.host.is_empty() {
-        return Ok(asked.map(str::to_string));
+        return Ok(None);
     }
-    match asked {
-        Some(h) if h != p.host && !p.admin => Err(format!(
-            "this token is bound to host {}; it cannot ask for {h}",
-            p.host
-        )),
-        Some(h) => Ok(Some(h.to_string())),
-        None => Ok(Some(p.host.clone())),
-    }
+    Ok(Some(p.host.clone()))
 }
 
 /// A page of `data` as text: `offset`/`limit` in bytes, moved to character boundaries.
@@ -950,9 +944,12 @@ mod tests {
                 .as_deref(),
             Some("laptop")
         );
-        assert!(
-            resolve_host(&who("a", false, "laptop"), Some("server")).is_err(),
-            "a bound token cannot read another host"
+        assert_eq!(
+            resolve_host(&who("a", false, "laptop"), Some("server"))
+                .unwrap()
+                .as_deref(),
+            Some("server"),
+            "the binding picks the default only; any caller may ask for any host"
         );
         assert_eq!(
             resolve_host(&who("a", false, "laptop"), Some("laptop"))

@@ -5,7 +5,9 @@
 //! secret-scanned and validated first. Who may write what:
 //!
 //! * `rules_set`: the shared rules; admins only.
-//! * `host_note_set`: a host's note; admins, or a token bound to that host (its own note).
+//! * `host_note_set`: a host's note; any token with this module. The rule "write only the note of
+//!   the host your token is bound to" is a convention the tool description states, not an
+//!   enforcement here.
 //! * `skill_put`, `skill_file_put`, `skill_archive`: a skill. A non-admin may only create and change
 //!   skills whose `audience` is exactly itself; a shared skill (`audience` empty or `*`) or one that
 //!   belongs to someone else needs an admin.
@@ -126,20 +128,6 @@ pub fn may_write_skill(
             "this skill is shared or belongs to someone else; only an admin may change it".into(),
         ),
         _ => Ok(()),
-    }
-}
-
-/// May `p` write the note of `host`? An admin, or the token bound to that host.
-pub fn may_write_host_note(p: &Principal, host: &str) -> Result<(), String> {
-    if p.admin || (!p.host.is_empty() && p.host == host) {
-        Ok(())
-    } else if p.host.is_empty() {
-        Err("only an admin, or a token bound to the host, may change a host note".into())
-    } else {
-        Err(format!(
-            "this token is bound to host {}; it may change only that host's note",
-            p.host
-        ))
     }
 }
 
@@ -329,7 +317,7 @@ impl RustyMind {
     }
 
     #[tool(
-        description = "Replace one host's note (hosts/<host>.md) with a new complete text. Admins, or the token bound to that host for its own note."
+        description = "Replace one host's note (hosts/<host>.md) with a new complete text. By convention write only the note of the host your token is bound to; the server does not enforce that."
     )]
     pub(crate) async fn host_note_set(
         &self,
@@ -343,9 +331,6 @@ impl RustyMind {
         let host = p.host.trim().to_string();
         if host.is_empty() || !valid_host_name(&host) {
             return error_json("host: use letters, digits, '.', '_' or '-'");
-        }
-        if let Err(e) = may_write_host_note(&principal, &host) {
-            return error_json(&e);
         }
         if p.text.trim().is_empty() || p.text.len() > MAX_NOTE_BYTES {
             return error_json(&format!(
@@ -720,16 +705,6 @@ mod tests {
             may_write_skill(&agent, Some(&["agent-a".into(), "agent-b".into()]), &own).is_err(),
             "a skill shared with others is not purely its own"
         );
-    }
-
-    #[test]
-    fn who_may_write_which_note() {
-        assert!(may_write_host_note(&who("root", true, ""), "laptop").is_ok());
-        assert!(may_write_host_note(&who("h", false, "laptop"), "laptop").is_ok());
-        assert!(may_write_host_note(&who("h", false, "laptop"), "server")
-            .unwrap_err()
-            .contains("bound to host laptop"));
-        assert!(may_write_host_note(&who("h", false, ""), "laptop").is_err());
     }
 
     #[test]
