@@ -63,6 +63,24 @@ fn env_list(key: &str, default: &str) -> Vec<String> {
         .collect()
 }
 
+/// Read a renamed setting, falling back to its legacy name only when the new name is absent.
+/// An explicitly empty value in the settings file still means deliberate empty.
+fn env_str_legacy(key: &str, legacy_key: &str, default: &str) -> String {
+    if crate::settings::overlay_get(key).is_some() || std::env::var(key).is_ok() {
+        env_str(key, default)
+    } else {
+        env_str(legacy_key, default)
+    }
+}
+
+fn env_list_legacy(key: &str, legacy_key: &str) -> Vec<String> {
+    env_str_legacy(key, legacy_key, "")
+        .split(',')
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
 fn env_u64(key: &str, default: u64) -> u64 {
     env_str(key, "").parse().unwrap_or(default)
 }
@@ -138,6 +156,11 @@ fn cidr_list(key: &str, default: &str) -> anyhow::Result<Vec<crate::cidr::Cidr>>
     crate::cidr::parse_list(&env_list(key, default)).map_err(|e| anyhow::anyhow!("{key}: {e}"))
 }
 
+fn cidr_list_legacy(key: &str, legacy_key: &str) -> anyhow::Result<Vec<crate::cidr::Cidr>> {
+    let values = env_list_legacy(key, legacy_key);
+    crate::cidr::parse_list(&values).map_err(|e| anyhow::anyhow!("{key}: {e}"))
+}
+
 /// The settings an operator changes while the service runs. They are read through [`Live`], so
 /// editing one (CLI, GUI, or the settings file) takes effect without a restart.
 #[derive(Debug, Clone, Default)]
@@ -145,19 +168,20 @@ pub struct LiveSettings {
     /// Repositories the write tools may commit to (`WRITE_REPOS`; the single-repo alias
     /// `WRITE_REPO` is still read). A user also needs the repository in their `write_repos`.
     pub write_repos: Vec<String>,
-    /// Hosts that may reach the vault (REST `/v1/vault/*` and the `vault_*` tools) and the
-    /// mirrors. Empty = every allowed host.
-    pub vault_hosts: Vec<String>,
-    /// Hosts that may reach the admin module. Empty = the vault hosts.
+    /// Hosts that may reach the kb git mirror. Empty = every allowed host.
+    /// `VAULT_HOSTS` is accepted as a legacy alias.
+    pub mirror_hosts: Vec<String>,
+    /// Hosts that may reach the admin module. Empty = the mirror hosts.
     pub admin_hosts: Vec<String>,
     /// OpenID Connect login for the web GUI (`OIDC_ISSUER` switches it on).
     pub oidc: Option<crate::oidc::OidcSettings>,
     /// Proxies whose `X-Forwarded-For` header is believed (the client address comes from it).
     pub trusted_proxies: Vec<crate::cidr::Cidr>,
-    /// When non-empty, the admin module / the vault and mirrors are served only to client
-    /// addresses in these ranges.
+    /// When non-empty, the admin module is served only to client addresses in these ranges.
     pub admin_cidrs: Vec<crate::cidr::Cidr>,
-    pub vault_cidrs: Vec<crate::cidr::Cidr>,
+    /// When non-empty, the kb git mirror is served only to these client addresses.
+    /// `VAULT_ALLOWED_CIDRS` is accepted as a legacy alias.
+    pub mirror_cidrs: Vec<crate::cidr::Cidr>,
     /// The admin module accepts only a signed-in session (OpenID Connect), not a token.
     pub admin_require_session: bool,
     /// Failed authentications per client address before it is blocked for the window.
@@ -189,11 +213,11 @@ impl LiveSettings {
         }
         Ok(LiveSettings {
             write_repos,
-            vault_hosts: env_list("VAULT_HOSTS", ""),
+            mirror_hosts: env_list_legacy("MIRROR_HOSTS", "VAULT_HOSTS"),
             admin_hosts: env_list("ADMIN_HOSTS", ""),
             trusted_proxies: cidr_list("TRUSTED_PROXIES", DEFAULT_TRUSTED_PROXIES)?,
             admin_cidrs: cidr_list("ADMIN_ALLOWED_CIDRS", "")?,
-            vault_cidrs: cidr_list("VAULT_ALLOWED_CIDRS", "")?,
+            mirror_cidrs: cidr_list_legacy("MIRROR_ALLOWED_CIDRS", "VAULT_ALLOWED_CIDRS")?,
             admin_require_session: env_bool("ADMIN_REQUIRE_SESSION", false),
             oidc: oidc_from_env()?,
             auth_fail_limit: env_usize("AUTH_FAIL_LIMIT", 20),
@@ -269,8 +293,9 @@ pub struct Config {
     pub mcp_path: String,
     /// Users registry (JSON: name/token/collections/write_repos/admin). A secret file.
     pub users_file: String,
-    /// SQLite file for the vault + audit tables.
-    pub vault_db: String,
+    /// SQLite file for audit history, client activity and administration grants.
+    /// `VAULT_DB` is accepted as a legacy alias for existing installations.
+    pub audit_db: String,
     /// The settings file the CLI and the GUI edit (see `settings.rs`).
     pub settings_file: String,
     pub allowed_hosts: Vec<String>,
@@ -287,25 +312,6 @@ pub struct Config {
     // --- Cleanup (deterministic staleness report) ---
     pub cleanup_stale_days: u64,
     pub cleanup_archive_days: u64,
-    // --- Vaultwarden mirror (one way: vault -> Vaultwarden) ---
-    /// Master switch. Off => no background runs, mirror tool answers "not configured".
-    pub mirror_enabled: bool,
-    pub vaultwarden_url: String,
-    /// Account email of the dedicated mirror user (must be able to manage the org
-    /// collections; 2FA must be OFF - password-grant login).
-    pub vaultwarden_account: String,
-    /// Master password of the mirror account (secret; env only, never logged).
-    pub vaultwarden_password: Option<String>,
-    pub vaultwarden_client_id: String,
-    /// Org name to mirror into (resolved via /api/sync unless org_id is set).
-    pub vaultwarden_org: String,
-    /// Org id override (skips name resolution).
-    pub vaultwarden_org_id: Option<String>,
-    /// Collection name prefix: one collection per namespace "<prefix>/<namespace>".
-    pub mirror_prefix: String,
-    pub mirror_interval_hours: u64,
-    /// Env-level dry run (the MCP tool can also dry-run per call).
-    pub mirror_dry_run: bool,
     // --- kb git mirror (off-host copy of the kb repos) ---
     pub kb_mirror_enabled: bool,
     /// Base URL of the external git host; per repo: <remote>/<repo>.git.
@@ -362,10 +368,14 @@ impl Config {
             max_chunk_chars: env_usize("MAX_CHUNK_CHARS", 1800),
             mcp_path: env_str("MCP_PATH", "/mcp"),
             users_file: env_str("USERS_FILE", "/run/users.json"),
-            vault_db: env_str("VAULT_DB", "/data/vault.sqlite3"),
+            audit_db: env_str_legacy("AUDIT_DB", "VAULT_DB", "/data/vault.sqlite3"),
             settings_file: env_str(
                 "SETTINGS_FILE",
-                &crate::settings::default_path(&env_str("VAULT_DB", "/data/vault.sqlite3")),
+                &crate::settings::default_path(&env_str_legacy(
+                    "AUDIT_DB",
+                    "VAULT_DB",
+                    "/data/vault.sqlite3",
+                )),
             ),
             allowed_hosts: env_list("ALLOWED_HOSTS", "localhost,127.0.0.1"),
             live: Live::new(LiveSettings::from_env()?),
@@ -380,42 +390,20 @@ impl Config {
             },
             modules: {
                 let names = env_list("MODULES", "");
-                if names.is_empty() {
+                let enabled = if names.is_empty() {
                     crate::modules::Module::all()
                 } else {
                     crate::modules::parse_list(&names)
                         .map_err(|e| anyhow::anyhow!("MODULES: {e}"))?
-                }
+                };
+                enabled
+                    .into_iter()
+                    .filter(|m| *m != crate::modules::Module::Vault)
+                    .collect()
             },
             port: env_u64("PORT", 8000) as u16,
             cleanup_stale_days: env_u64("CLEANUP_STALE_DAYS", 90),
             cleanup_archive_days: env_u64("CLEANUP_ARCHIVE_DAYS", 180),
-            mirror_enabled: env_bool("VAULTWARDEN_MIRROR_ENABLED", false),
-            vaultwarden_url: env_str("VAULTWARDEN_URL", "http://localhost:8080")
-                .trim_end_matches('/')
-                .to_string(),
-            vaultwarden_account: env_str("VAULTWARDEN_ACCOUNT", ""),
-            vaultwarden_password: {
-                let v = env_str("VAULTWARDEN_PASSWORD", "");
-                if v.is_empty() {
-                    None
-                } else {
-                    Some(v)
-                }
-            },
-            vaultwarden_client_id: env_str("VAULTWARDEN_CLIENT_ID", "rustymind"),
-            vaultwarden_org: env_str("VAULTWARDEN_ORG", "rustyMind"),
-            vaultwarden_org_id: {
-                let v = env_str("VAULTWARDEN_ORG_ID", "");
-                if v.is_empty() {
-                    None
-                } else {
-                    Some(v)
-                }
-            },
-            mirror_prefix: env_str("VAULTWARDEN_MIRROR_PREFIX", "RustyMind"),
-            mirror_interval_hours: env_u64("VAULTWARDEN_MIRROR_INTERVAL_HOURS", 24),
-            mirror_dry_run: env_bool("VAULTWARDEN_MIRROR_DRY_RUN", false),
             kb_mirror_enabled: env_bool("KB_MIRROR_ENABLED", false),
             kb_mirror_remote: {
                 let v = env_str("KB_MIRROR_REMOTE", "");
@@ -446,13 +434,6 @@ impl Config {
         }
         if cfg.git_repos.is_empty() {
             anyhow::bail!("GIT_REPOS is required (comma separated Gitea repos)");
-        }
-        if cfg.mirror_enabled
-            && (cfg.vaultwarden_account.is_empty() || cfg.vaultwarden_password.is_none())
-        {
-            anyhow::bail!(
-                "VAULTWARDEN_MIRROR_ENABLED=true requires VAULTWARDEN_ACCOUNT and VAULTWARDEN_PASSWORD"
-            );
         }
         if cfg.kb_mirror_enabled && cfg.kb_mirror_remote.is_none() {
             anyhow::bail!("KB_MIRROR_ENABLED=true requires KB_MIRROR_REMOTE");
@@ -489,7 +470,8 @@ impl Config {
         use crate::modules::Module;
         let l = self.live.get();
         match m {
-            Module::Vault | Module::Mirror => l.vault_cidrs.clone(),
+            Module::Vault => Vec::new(),
+            Module::Mirror => l.mirror_cidrs.clone(),
             Module::Admin => l.admin_cidrs.clone(),
             _ => Vec::new(),
         }
@@ -504,7 +486,7 @@ impl Config {
     }
 
     pub fn module_enabled(&self, m: crate::modules::Module) -> bool {
-        self.modules.contains(&m)
+        m != crate::modules::Module::Vault && self.modules.contains(&m)
     }
 
     /// The host allow-list that applies to a module (empty = no extra restriction).
@@ -512,10 +494,11 @@ impl Config {
         use crate::modules::Module;
         let l = self.live.get();
         match m {
-            Module::Vault | Module::Mirror => l.vault_hosts.clone(),
+            Module::Vault => Vec::new(),
+            Module::Mirror => l.mirror_hosts.clone(),
             Module::Admin => {
                 if l.admin_hosts.is_empty() {
-                    l.vault_hosts.clone()
+                    l.mirror_hosts.clone()
                 } else {
                     l.admin_hosts.clone()
                 }
@@ -573,13 +556,14 @@ impl Config {
             plain("MAX_CHUNK_CHARS", self.max_chunk_chars.to_string()),
             plain("MCP_PATH", self.mcp_path.clone()),
             plain("USERS_FILE", self.users_file.clone()),
-            plain("VAULT_DB", self.vault_db.clone()),
+            plain("AUDIT_DB", self.audit_db.clone()),
             plain("SETTINGS_FILE", self.settings_file.clone()),
             plain("ALLOWED_HOSTS", list(&self.allowed_hosts)),
             plain(
                 "MODULES",
                 self.modules
                     .iter()
+                    .filter(|m| **m != crate::modules::Module::Vault)
                     .map(|m| m.name())
                     .collect::<Vec<_>>()
                     .join(","),
@@ -587,7 +571,7 @@ impl Config {
             plain("ADMIN_HOSTS", list(&live.admin_hosts)),
             plain("TRUSTED_PROXIES", join_cidrs(&live.trusted_proxies)),
             plain("ADMIN_ALLOWED_CIDRS", join_cidrs(&live.admin_cidrs)),
-            plain("VAULT_ALLOWED_CIDRS", join_cidrs(&live.vault_cidrs)),
+            plain("MIRROR_ALLOWED_CIDRS", join_cidrs(&live.mirror_cidrs)),
             plain(
                 "ADMIN_REQUIRE_SESSION",
                 live.admin_require_session.to_string(),
@@ -702,34 +686,12 @@ impl Config {
                 "DIST_MAX_BUNDLE_BYTES",
                 live.dist_max_bundle_bytes.to_string(),
             ),
-            plain("VAULT_HOSTS", list(&live.vault_hosts)),
+            plain("MIRROR_HOSTS", list(&live.mirror_hosts)),
             plain("PORT", self.port.to_string()),
             plain("CLEANUP_STALE_DAYS", self.cleanup_stale_days.to_string()),
             plain(
                 "CLEANUP_ARCHIVE_DAYS",
                 self.cleanup_archive_days.to_string(),
-            ),
-            plain(
-                "VAULTWARDEN_MIRROR_ENABLED",
-                self.mirror_enabled.to_string(),
-            ),
-            plain("VAULTWARDEN_URL", self.vaultwarden_url.clone()),
-            plain("VAULTWARDEN_ACCOUNT", self.vaultwarden_account.clone()),
-            secret("VAULTWARDEN_PASSWORD", self.vaultwarden_password.is_some()),
-            plain("VAULTWARDEN_CLIENT_ID", self.vaultwarden_client_id.clone()),
-            plain("VAULTWARDEN_ORG", self.vaultwarden_org.clone()),
-            plain(
-                "VAULTWARDEN_ORG_ID",
-                self.vaultwarden_org_id.clone().unwrap_or_default(),
-            ),
-            plain("VAULTWARDEN_MIRROR_PREFIX", self.mirror_prefix.clone()),
-            plain(
-                "VAULTWARDEN_MIRROR_INTERVAL_HOURS",
-                self.mirror_interval_hours.to_string(),
-            ),
-            plain(
-                "VAULTWARDEN_MIRROR_DRY_RUN",
-                self.mirror_dry_run.to_string(),
             ),
             plain("KB_MIRROR_ENABLED", self.kb_mirror_enabled.to_string()),
             plain(
@@ -782,7 +744,8 @@ mod tests {
                 (name
                     .chars()
                     .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-                    && !name.starts_with("RM_TEST_"))
+                    && !name.starts_with("RM_TEST_")
+                    && !matches!(name, "VAULT_DB" | "VAULT_HOSTS" | "VAULT_ALLOWED_CIDRS"))
                 .then(|| name.to_string())
             })
             .collect();
@@ -790,7 +753,6 @@ mod tests {
             gitea_token: "super-secret-token-value".into(),
             write_gitea_token: Some("write-secret-value".into()),
             embed_api_key: Some("embed-secret-value".into()),
-            vaultwarden_password: Some("vw-secret-value".into()),
             kb_mirror_token: Some("mirror-secret-value".into()),
             ..Default::default()
         };
@@ -813,15 +775,16 @@ mod tests {
     }
 
     #[test]
-    fn hosts_for_falls_back_from_admin_to_vault() {
+    fn hosts_for_falls_back_from_admin_to_mirror() {
         use crate::modules::Module;
-        let c = Config::with_live(|l| l.vault_hosts = vec!["v.example.com".into()]);
+        let c = Config::with_live(|l| l.mirror_hosts = vec!["v.example.com".into()]);
         assert_eq!(c.hosts_for(Module::Admin), ["v.example.com".to_string()]);
         let mut l = (*c.live_settings()).clone();
         l.admin_hosts = vec!["a.example.com".into()];
         c.live.set(l);
         assert_eq!(c.hosts_for(Module::Admin), ["a.example.com".to_string()]);
-        assert_eq!(c.hosts_for(Module::Vault), ["v.example.com".to_string()]);
+        assert_eq!(c.hosts_for(Module::Mirror), ["v.example.com".to_string()]);
+        assert!(c.hosts_for(Module::Vault).is_empty());
         assert!(c.hosts_for(Module::KbRead).is_empty());
     }
 
@@ -834,7 +797,7 @@ mod tests {
             "port-less entry matches any port"
         );
         assert!(host_matches("127.0.0.1:9123", &allowed));
-        assert!(!host_matches("vault.example.com", &allowed));
+        assert!(!host_matches("other.example.com", &allowed));
         assert!(!host_matches("", &allowed));
     }
 

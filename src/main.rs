@@ -1,8 +1,8 @@
-//! rustyMind - Rust kb service: semantic search over the git kb + single write point
-//! + per-user encrypted vault.
+//! rustyMind - Rust kb service: semantic search over the git kb + single write point.
 //!
-//! Serving: MCP streamable HTTP + a small REST API for deploy-time vault bootstrap,
-//! Bearer auth against the users registry (per-user principals, fail closed).
+//! Serving: MCP streamable HTTP + a small REST API, Bearer auth against the users
+//! registry (per-user principals, fail closed). Audit history and elevations are
+//! kept separately from the knowledge-base index.
 //! The authenticated principal rides in the HTTP request extensions; rmcp injects
 //! the request Parts into MCP tool calls (Extension<Parts> extractor), REST handlers
 //! read the same extension directly. Task-locals do NOT cross rmcp's handler tasks.
@@ -10,6 +10,7 @@
 mod admin;
 mod agentcfg;
 mod agentcfg_write;
+mod audit;
 mod chunker;
 mod cidr;
 mod cleanup;
@@ -22,7 +23,6 @@ mod identity;
 mod indexer;
 mod kbmirror;
 mod mcp;
-mod mirror;
 mod modules;
 mod oidc;
 mod scan;
@@ -30,9 +30,9 @@ mod search;
 mod settings;
 mod store;
 mod ui;
-mod vault;
 mod write;
 
+use audit::Audit;
 use axum::extract::{Extension, Request, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -42,18 +42,15 @@ use axum::Router;
 use config::Config;
 use identity::{Principal, Registry};
 use kbmirror::{KbMirror, KbMirrorConfig};
-use mirror::{MirrorConfig, VaultwardenMirror};
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
-use serde::Deserialize;
 use std::sync::Arc;
-use vault::Vault;
 
 pub(crate) struct AppState {
     registry: Arc<Registry>,
     hosts: Vec<String>,
-    vault: Arc<Vault>,
+    audit: Arc<Audit>,
     /// OpenID Connect login for the GUI, when configured.
     oidc: Arc<oidc::Oidc>,
     /// The live settings (trusted proxies for the client address).
@@ -127,8 +124,8 @@ async fn auth_middleware(State(state): State<Arc<AppState>>, req: Request, next:
                 agent = %agent,
                 "request"
             );
-            state.vault.touch_client(&p.name, &ip, &agent);
-            let elevated = state.vault.elevation_until(&p.name).is_some();
+            state.audit.touch_client(&p.name, &ip, &agent);
+            let elevated = state.audit.elevation_until(&p.name).is_some();
             let mut req = req;
             req.extensions_mut().insert(Arc::new(p));
             let ctx = access_ctx(&req, false, addr, elevated);
@@ -227,7 +224,7 @@ async fn session_auth(
     }
     if oidc::needs_stepup(req.uri().path()) && !sess.stepup_ok(now, &oidc.settings) {
         state
-            .vault
+            .audit
             .audit_action(&sess.user, "stepup-required", req.uri().path());
         return Some(json_response(
             StatusCode::UNAUTHORIZED,
@@ -244,7 +241,7 @@ async fn session_auth(
         auth = "oidc-session",
         "request"
     );
-    state.vault.touch_client(&principal.name, ip, agent);
+    state.audit.touch_client(&principal.name, ip, agent);
     let mut req = req;
     req.extensions_mut().insert(Arc::new(principal));
     let ctx = access_ctx(&req, true, addr, false);
@@ -284,7 +281,7 @@ fn origin_matches_host(origin: &str, headers: &axum::http::HeaderMap) -> bool {
 
 /// The client address: the socket peer, or, when the peer is one of the trusted proxies, the
 /// first `X-Forwarded-For` hop. It feeds the access log, the failed-authentication throttle and
-/// the address rules of the vault and admin modules.
+/// the address rules of the mirror and admin modules.
 fn client_addr(req: &Request, trusted: &[cidr::Cidr]) -> Option<std::net::IpAddr> {
     let peer = req
         .extensions()
@@ -353,46 +350,6 @@ async fn healthz() -> impl IntoResponse {
     ([(axum::http::header::CONTENT_TYPE, "text/plain")], "ok")
 }
 
-// --- REST vault API (deploy-time bootstrap: fetch secrets into process env) ----
-
-#[derive(Deserialize)]
-struct VaultPutBody {
-    #[serde(default)]
-    namespace: Option<String>,
-    key: String,
-    value: String,
-    /// Keep this entry out of the Vaultwarden mirror (default false).
-    #[serde(default)]
-    no_mirror: bool,
-    /// Descriptors (kind/tags/status/consumers/note/file_name/file_mode); omitted =
-    /// keep the entry's existing metadata.
-    #[serde(default)]
-    meta: Option<vault::EntryMeta>,
-}
-
-#[derive(Deserialize)]
-struct VaultDeleteBody {
-    namespace: Option<String>,
-    key: String,
-}
-
-#[derive(Deserialize)]
-struct VaultRestoreBody {
-    namespace: Option<String>,
-    key: String,
-    version: i64,
-}
-
-#[derive(Deserialize)]
-struct VaultRewrapBody {
-    user: String,
-    /// "stage" | "commit" | "abort"
-    action: String,
-    /// Required for "stage" only.
-    #[serde(default)]
-    new_token: Option<String>,
-}
-
 fn json_response(status: StatusCode, v: serde_json::Value) -> Response {
     (
         status,
@@ -400,37 +357,6 @@ fn json_response(status: StatusCode, v: serde_json::Value) -> Response {
         serde_json::to_string(&v).unwrap_or_default(),
     )
         .into_response()
-}
-
-/// Error mapping: "no access" -> 403 so a misconfigured consumer fails loudly
-/// instead of starting without its secrets; everything else -> 400.
-fn vault_err(e: &anyhow::Error) -> Response {
-    let msg = format!("{e:#}");
-    let status = if msg.contains("no access to namespace") || msg.contains("requires admin") {
-        StatusCode::FORBIDDEN
-    } else {
-        StatusCode::BAD_REQUEST
-    };
-    json_response(status, serde_json::json!({"error": msg}))
-}
-
-/// The one decision for module-bound routes: the same `tool_allowed` rules MCP uses
-/// (module enabled, user may use it, request host allowed), so the transports cannot
-/// disagree. `tool` names any tool of the module the route belongs to.
-async fn gate(state: &AppState, tool: &str, req: Request, next: Next) -> Response {
-    let (parts, body) = req.into_parts();
-    if let Err(msg) = state.server.tool_allowed(&parts, tool) {
-        return json_response(StatusCode::FORBIDDEN, serde_json::json!({"error": msg}));
-    }
-    next.run(Request::from_parts(parts, body)).await
-}
-
-async fn vault_gate(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    gate(&state, "vault_get", req, next).await
-}
-
-async fn rewrap_gate(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    gate(&state, "vault_rewrap", req, next).await
 }
 
 // --- /auth: OpenID Connect login for the web GUI (no token needed, host rules apply) ----------
@@ -557,7 +483,7 @@ async fn auth_callback(
     let fail = |status: StatusCode, why: &str| {
         state.limiter.record(&ip);
         tracing::warn!(target: "access", ip = %ip, reason = %why, "oidc login refused");
-        state.vault.audit_action("-", "oidc-denied", why);
+        state.audit.audit_action("-", "oidc-denied", why);
         let mut r = html_page(status, "Sign-in refused", why);
         if let Ok(v) = HeaderValue::from_str(&oidc::clear_cookie(
             oidc::login_cookie_name(oidc.secure()),
@@ -599,7 +525,7 @@ async fn auth_callback(
         );
     }
     let sess = oidc::Session::new(&user, auth_time.min(now), now);
-    state.vault.audit_action(
+    state.audit.audit_action(
         &user,
         "oidc-login",
         &format!("amr={}", claims.amr.join("+")),
@@ -637,7 +563,7 @@ async fn auth_logout(State(state): State<Arc<AppState>>, req: Request) -> Respon
                 serde_json::json!({"error": "CSRF check failed"}),
             );
         }
-        state.vault.audit_action(&sess.user, "oidc-logout", "-");
+        state.audit.audit_action(&sess.user, "oidc-logout", "-");
     }
     let mut r = json_response(StatusCode::OK, serde_json::json!({"ok": true}));
     if let Ok(v) = HeaderValue::from_str(&oidc::clear_cookie(
@@ -775,164 +701,6 @@ async fn rest_tool(
     }
 }
 
-fn entry_json(e: &vault::EntryFull) -> serde_json::Value {
-    serde_json::json!({
-        "namespace": e.namespace, "key": e.key, "value": e.value, "no_mirror": e.no_mirror,
-        "version": e.version, "updated": e.updated, "updated_by": e.updated_by,
-        "meta": e.meta, "fp": e.fp
-    })
-}
-
-/// `?ns=a,b&tag=x&prefix=y&retired=1`
-async fn vault_entries(
-    State(state): State<Arc<AppState>>,
-    Extension(p): Extension<Arc<Principal>>,
-    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> Response {
-    let filter = vault::EntryFilter {
-        namespaces: q.get("ns").map(|v| {
-            v.split(',')
-                .map(|x| x.trim().to_string())
-                .filter(|x| !x.is_empty())
-                .collect()
-        }),
-        tag: q.get("tag").cloned().filter(|v| !v.is_empty()),
-        prefix: q.get("prefix").cloned().filter(|v| !v.is_empty()),
-        include_retired: q.get("retired").is_some_and(|v| v == "1" || v == "true"),
-    };
-    match state.vault.entries_filtered(&p, &filter).await {
-        Ok(entries) => json_response(
-            StatusCode::OK,
-            serde_json::json!({
-                "principal": p.name,
-                "entries": entries.iter().map(entry_json).collect::<Vec<_>>()
-            }),
-        ),
-        Err(e) => vault_err(&e),
-    }
-}
-
-async fn vault_put(
-    State(state): State<Arc<AppState>>,
-    Extension(p): Extension<Arc<Principal>>,
-    axum::Json(body): axum::Json<VaultPutBody>,
-) -> Response {
-    let namespace = body.namespace.unwrap_or_else(|| p.name.clone());
-    match state
-        .vault
-        .put_with_meta(
-            &p,
-            &namespace,
-            &body.key,
-            &body.value,
-            body.no_mirror,
-            body.meta,
-        )
-        .await
-    {
-        Ok(version) => json_response(
-            StatusCode::OK,
-            serde_json::json!({"ok": true, "version": version}),
-        ),
-        Err(e) => vault_err(&e),
-    }
-}
-
-async fn vault_delete(
-    State(state): State<Arc<AppState>>,
-    Extension(p): Extension<Arc<Principal>>,
-    axum::Json(body): axum::Json<VaultDeleteBody>,
-) -> Response {
-    let namespace = body.namespace.unwrap_or_else(|| p.name.clone());
-    match state.vault.delete(&p, &namespace, &body.key).await {
-        Ok(deleted) => json_response(
-            StatusCode::OK,
-            serde_json::json!({"ok": true, "deleted": deleted}),
-        ),
-        Err(e) => vault_err(&e),
-    }
-}
-
-/// `?ns=&key=` - versions of one entry, never values.
-async fn vault_history(
-    State(state): State<Arc<AppState>>,
-    Extension(p): Extension<Arc<Principal>>,
-    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> Response {
-    let Some(key) = q.get("key").filter(|k| !k.is_empty()) else {
-        return err_response("history needs ?key=");
-    };
-    let namespace = q.get("ns").cloned().unwrap_or_else(|| p.name.clone());
-    match state.vault.history(&p, &namespace, key).await {
-        Ok(items) => json_response(
-            StatusCode::OK,
-            serde_json::json!({
-                "namespace": namespace, "key": key,
-                "versions": items.iter().map(|h| serde_json::json!({
-                    "version": h.version, "saved": h.saved, "saved_by": h.saved_by,
-                    "state": h.state, "fp": h.fp, "meta": h.meta
-                })).collect::<Vec<_>>()
-            }),
-        ),
-        Err(e) => vault_err(&e),
-    }
-}
-
-async fn vault_restore(
-    State(state): State<Arc<AppState>>,
-    Extension(p): Extension<Arc<Principal>>,
-    axum::Json(body): axum::Json<VaultRestoreBody>,
-) -> Response {
-    let namespace = body.namespace.unwrap_or_else(|| p.name.clone());
-    match state
-        .vault
-        .restore(&p, &namespace, &body.key, body.version)
-        .await
-    {
-        Ok(version) => json_response(
-            StatusCode::OK,
-            serde_json::json!({"ok": true, "version": version}),
-        ),
-        Err(e) => vault_err(&e),
-    }
-}
-
-async fn vault_rewrap(
-    State(state): State<Arc<AppState>>,
-    Extension(p): Extension<Arc<Principal>>,
-    axum::Json(body): axum::Json<VaultRewrapBody>,
-) -> Response {
-    let out = match body.action.as_str() {
-        "stage" => match body.new_token.as_deref() {
-            Some(t) => state
-                .vault
-                .rewrap_stage(&p, &body.user, t)
-                .await
-                .map(report_json),
-            None => return err_response("stage needs new_token"),
-        },
-        "commit" => state
-            .vault
-            .rewrap_commit(&p, &body.user)
-            .await
-            .map(report_json),
-        "abort" => state
-            .vault
-            .rewrap_abort(&p, &body.user)
-            .await
-            .map(|n| serde_json::json!({"dropped": n})),
-        other => return err_response(&format!("unknown action {other:?} (stage|commit|abort)")),
-    };
-    match out {
-        Ok(v) => json_response(StatusCode::OK, v),
-        Err(e) => vault_err(&e),
-    }
-}
-
-fn report_json(r: vault::RewrapReport) -> serde_json::Value {
-    serde_json::json!({"namespaces": r.namespaces, "failed": r.failed})
-}
-
 fn err_response(msg: &str) -> Response {
     (
         StatusCode::BAD_REQUEST,
@@ -969,7 +737,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     tracing::info!(
-        "rustymind starting: repos={} embed={} redis={} writes={} vault={} mirror={} kb_mirror={}",
+        "rustymind starting: repos={} embed={} redis={} writes={} audit={} kb_mirror={}",
         cfg.git_repos.join(","),
         cfg.embed_model,
         cfg.redis_url,
@@ -978,15 +746,7 @@ async fn main() -> anyhow::Result<()> {
         } else {
             "off".to_string()
         },
-        cfg.vault_db,
-        if cfg.mirror_enabled {
-            format!(
-                "vaultwarden on ({} every {}h)",
-                cfg.vaultwarden_org, cfg.mirror_interval_hours
-            )
-        } else {
-            "off".to_string()
-        },
+        cfg.audit_db,
         if cfg.kb_mirror_enabled {
             format!(
                 "on ({} every {}h)",
@@ -999,7 +759,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let registry = Arc::new(Registry::new(&cfg.users_file));
-    let vault = Arc::new(Vault::open(&cfg.vault_db, registry.clone())?);
+    let audit = Arc::new(Audit::open(&cfg.audit_db, registry.clone())?);
 
     let store = store::Store::connect(&cfg).await?;
     let git = git::Git::new((*cfg).clone());
@@ -1019,21 +779,7 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    // Optional mirrors (both off by default; configured through the environment).
-    let mirror = Arc::new(VaultwardenMirror::new(
-        vault.clone(),
-        MirrorConfig {
-            enabled: cfg.mirror_enabled,
-            url: cfg.vaultwarden_url.clone(),
-            account: cfg.vaultwarden_account.clone(),
-            password: cfg.vaultwarden_password.clone(),
-            client_id: cfg.vaultwarden_client_id.clone(),
-            org_name: cfg.vaultwarden_org.clone(),
-            org_id: cfg.vaultwarden_org_id.clone(),
-            collection_prefix: cfg.mirror_prefix.clone(),
-            dry_run: cfg.mirror_dry_run,
-        },
-    ));
+    // Optional kb git mirror (off by default; configured through the environment).
     let kbmirror = Arc::new(KbMirror::new(
         KbMirrorConfig {
             enabled: cfg.kb_mirror_enabled,
@@ -1047,24 +793,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.git_repos.clone(),
     ));
 
-    // Interval tasks: first run 60 s after boot (a restart storm must not hit the
-    // Vaultwarden login rate limit), then every interval. Both log outcomes and
-    // keep running on errors.
-    if cfg.mirror_enabled {
-        let m = mirror.clone();
-        let hours = cfg.mirror_interval_hours.max(1);
-        let dry = cfg.mirror_dry_run;
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            loop {
-                match m.run(dry).await {
-                    Ok(s) => tracing::info!("vaultwarden mirror: {}", s.summary_line()),
-                    Err(e) => tracing::warn!("vaultwarden mirror failed: {e:#}"),
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(hours * 3600)).await;
-            }
-        });
-    }
+    // Interval task for the kb git mirror. Errors are logged and the task keeps running.
     if cfg.kb_mirror_enabled {
         let m = kbmirror.clone();
         let hours = cfg.kb_mirror_interval_hours.max(1);
@@ -1097,8 +826,7 @@ async fn main() -> anyhow::Result<()> {
         searcher,
         indexer,
         writer,
-        vault: vault.clone(),
-        mirror: mirror.clone(),
+        audit: audit.clone(),
         kbmirror: kbmirror.clone(),
         registry: registry.clone(),
         agentcfg: Arc::new(agentcfg::AgentConfigCache::default()),
@@ -1119,7 +847,7 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         registry,
         hosts: cfg.allowed_hosts.clone(),
-        vault,
+        audit,
         oidc: Arc::new(oidc::Oidc::new(
             cfg.live.clone(),
             cfg.session_secret.clone(),
@@ -1146,18 +874,6 @@ async fn main() -> anyhow::Result<()> {
             .with_allowed_hosts(cfg.allowed_hosts.clone()),
     );
 
-    // Vault REST routes sit behind the shared module gate (enabled, allowed for this
-    // user, allowed host); the layers run outermost-last, so auth still happens first.
-    let vault_routes = Router::new()
-        .route("/v1/vault/entries", get(vault_entries))
-        .route("/v1/vault/entry", post(vault_put).delete(vault_delete))
-        .route("/v1/vault/history", get(vault_history))
-        .route("/v1/vault/restore", post(vault_restore))
-        .route_layer(middleware::from_fn_with_state(state.clone(), vault_gate));
-    let rewrap_routes = Router::new()
-        .route("/v1/vault/rewrap", post(vault_rewrap))
-        .route_layer(middleware::from_fn_with_state(state.clone(), rewrap_gate));
-
     // The REST tool door: every tool, gated per tool inside `dispatch`.
     let tool_routes = Router::new()
         .route("/v1/me", get(rest_me))
@@ -1167,13 +883,16 @@ async fn main() -> anyhow::Result<()> {
 
     let mut protected = Router::new()
         .route_service(cfg.mcp_path.as_str(), mcp_service)
-        .merge(vault_routes)
-        .merge(rewrap_routes)
         .merge(tool_routes);
     // One scoped MCP endpoint per enabled module: `/mcp/<module>` serves only that
     // module's tools, so a gateway can federate a small surface (and its model pays for
     // only that surface).
-    for m in cfg.modules.iter().copied() {
+    for m in cfg
+        .modules
+        .iter()
+        .copied()
+        .filter(|m| *m != modules::Module::Vault)
+    {
         let scoped = {
             let mut s = server.clone();
             s.scope = Some(m);
@@ -1216,11 +935,11 @@ async fn main() -> anyhow::Result<()> {
 
     let addr = format!("0.0.0.0:{}", cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!("rustymind listening on {addr}{} + /v1/vault", cfg.mcp_path);
+    tracing::info!("rustymind listening on {addr}{}", cfg.mcp_path);
     tracing::info!("running as {}", config::runtime_info());
     // Graceful shutdown: docker stop sends SIGTERM - stop accepting, let
     // in-flight requests finish within the grace period, then exit. Background
-    // tasks (indexer, mirrors) are idempotent and resume on the next start.
+    // tasks (indexer, kb mirror) are idempotent and resume on the next start.
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),

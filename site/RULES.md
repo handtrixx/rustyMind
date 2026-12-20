@@ -64,16 +64,16 @@ has to name what it protects:
 ## Content (C)
 
 - **C1 Docs cannot drift from the code.** Reference pages are generated: the MCP tool and
-  module list from `src/mcp.rs`, `src/admin.rs`, `src/dist.rs`, `src/agentcfg.rs`, `src/agentcfg_write.rs` and `src/modules.rs`, the CLI usage from `src/bin/rmvault.rs` and `src/bin/rmctl.rs`, the
+  module list from `src/mcp.rs`, `src/admin.rs`, `src/dist.rs`, `src/agentcfg.rs`, `src/agentcfg_write.rs` and `src/modules.rs`, the CLI usage from `src/bin/rmctl.rs`, the
   configuration table from `.env.example`. `./run site` regenerates `docs/`; the checker
   fails when the committed `docs/` differs from a fresh build.
-- **C2 Everything is documented.** Every MCP tool, every `rmvault` and `rmctl` command and
+- **C2 Everything is documented.** Every MCP tool, every `rmctl` command and
   every environment variable read in `src/config.rs` and every run-time setting (the `KEYS` table in
   `src/settings.rs`) appears in the reference pages.
 - **C3 One version.** The version on the site, in `CHANGELOG.md` and in `Cargo.toml` is
   the same, and the changelog has an entry for it.
 - **C4 Claims are checkable.** Statements about security or behaviour say what the
-  guarantee is and what it is not. The trust caveat of token-derived vault keys is stated
+  guarantee is and what it is not. The trust caveat of the users registry is stated
   on the security page. No unmeasured numbers, no superlatives.
 - **C5 Commands are runnable.** Shell blocks use placeholders in `<angle brackets>` or
   `example.com` hosts, never real credentials, never a path that exists only on one
@@ -87,9 +87,8 @@ has to name what it protects:
   the web interface (the `PAGES` table in `src/ui/app.js`) is described on the GUI page; the
   pages for modules, connecting clients, CI use, users, the GUI, OpenID Connect sign-in, run-time settings and administration exist; the variables that
   select features (`MODULES`, `ADMIN_HOSTS`, `UI_ENABLED`) are explained. Every `rmctl` and
-  `rmvault` command is covered by C2.
-- **C7 One term per thing.** namespace, entry, version, token, user registry, knowledge
-  base, vault. Do not alternate synonyms.
+  `rmctl` command is covered by C2.
+- **C7 One term per thing.** user, token, module, knowledge base, audit, credential manager. Do not alternate synonyms.
 
 ## Voice
 

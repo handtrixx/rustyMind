@@ -9,7 +9,7 @@ pages are GENERATED from the code (site/RULES.md, rule C1):
 
   reference-tools.html    <- #[tool(...)] blocks + their parameter structs in src/mcp.rs,
                              src/admin.rs, src/dist.rs, src/agentcfg.rs and src/agentcfg_write.rs, grouped by the module tables in src/modules.rs
-  reference-cli.html      <- the //! headers of src/bin/rmvault.rs and src/bin/rmctl.rs
+  reference-cli.html      <- the //! header of src/bin/rmctl.rs
   reference-settings.html <- the KEYS table in src/settings.rs
   reference-config.html   <- .env.example (variables, defaults, the comments above them)
 
@@ -272,9 +272,9 @@ def reference_tools():
         out.append(f"| `{name}` | `/mcp/{name}` | {'yes' if admin else 'no'} | {len(names)} | {desc.replace('|', '/')} |")
     out += ["", "The endpoint `/mcp` serves every module that is enabled and that the caller may use. "
             "Modules marked \"admin only\" additionally require a user with `admin` set. "
-            "Host restrictions: `vault` and `mirror` follow `VAULT_HOSTS`, `admin` follows "
-            "`ADMIN_HOSTS` (and `VAULT_HOSTS` when that is empty); an empty list means every "
-            "allowed host.", ""]
+            "Host restrictions: `mirror` follows `MIRROR_HOSTS`, `admin` follows "
+            "`ADMIN_HOSTS` (and `MIRROR_HOSTS` when that is empty); an empty list means every "
+            "allowed host. `VAULT_HOSTS` is a legacy alias.", ""]
     for var, name, desc, admin in modules:
         out += [f"## Module {name}", "", desc, ""]
         for t, v in tool_modules:
@@ -324,12 +324,10 @@ def cli_header(path):
 
 def reference_cli():
     out = ["# CLI reference", "",
-           "Generated from the header comments of `src/bin/rmvault.rs` and `src/bin/rmctl.rs`. "
-           "Both read `RUSTYMIND_URL` and `RUSTYMIND_TOKEN`; values and tokens are never taken "
+           "Generated from the header comment of `src/bin/rmctl.rs`. It reads "
+           "`RUSTYMIND_URL` and `RUSTYMIND_TOKEN`; values and tokens are never taken "
            "from the command line, only from stdin or a token file.", "",
-           "## rmvault", "", "The vault client: store, read, version and deliver secrets.", "",
-           "```text", cli_header("src/bin/rmvault.rs"), "```", "",
-           "## rmctl", "", "The manual client for every MCP tool: knowledge-base search and writes, vault, mirrors.", "",
+           "## rmctl", "", "The manual client for every MCP tool: knowledge-base search and writes, the kb git mirror, and administration.", "",
            "```text", cli_header("src/bin/rmctl.rs"), "```"]
     return "\n".join(out)
 
@@ -383,7 +381,7 @@ def page_html(meta, body_html, pages, current):
     ver = version()
     title = meta["title"]
     full_title = "rustyMind" if current == "index.html" else f"{title} - rustyMind"
-    desc = meta.get("description", "rustyMind: one memory and one secret store for your agents and servers.")
+    desc = meta.get("description", "rustyMind: one knowledge base for your agents and servers.")
     nav = []
     for gtitle, gkey in NAV_GROUPS:
         items = sorted([p for p in pages if p["meta"].get("nav") == gkey], key=lambda p: int(p["meta"].get("order", "50")))
@@ -446,7 +444,7 @@ def build():
     ref_cfg, _ = reference_config()
     generated = [
         ({"title": "MCP tools and modules", "nav": "reference", "order": "10", "description": "Every module and MCP tool rustyMind exposes, generated from the source."}, ref_tools, "reference-tools.html"),
-        ({"title": "CLI", "nav": "reference", "order": "20", "description": "rmvault and rmctl command reference, generated from the source."}, reference_cli(), "reference-cli.html"),
+        ({"title": "CLI", "nav": "reference", "order": "20", "description": "rmctl command reference, generated from the source."}, reference_cli(), "reference-cli.html"),
         ({"title": "Settings", "nav": "reference", "order": "25", "description": "The settings that can be changed while rustyMind runs, generated from the source."}, reference_settings()[0], "reference-settings.html"),
         ({"title": "Configuration", "nav": "reference", "order": "30", "description": "Every environment variable rustyMind reads, generated from .env.example."}, ref_cfg, "reference-config.html"),
     ]

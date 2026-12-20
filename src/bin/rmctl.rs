@@ -12,8 +12,7 @@
 //! URL, e.g. https://kb.example.com), RUSTYMIND_TOKEN (required: a token from the users
 //! registry).
 //!
-//! Bodies for new/update/scan come from --body, --body-file, or stdin (piped);
-//! vault values ALWAYS come from stdin (never argv - argv leaks into ps/history).
+//! Bodies for new/update/scan come from --body, --body-file, or stdin (piped).
 //!
 //! Commands:
 //!   me | modules | tools [--module M]
@@ -36,10 +35,7 @@
 //!   elevate list | elevate <user> --minutes N [--note T] | elevate end [<user>]   (time-boxed change rights for an operator)
 //!   audit [--limit N] [--user U] [--action A] | config
 //!   config list | config get <KEY> | config set <KEY> <VALUE> | config unset <KEY>   (run-time settings, kept in the settings file)
-//!   vault history <ns> <key> | vault restore <ns> <key> <version> | vault rewrap stage|commit|abort <user>
-//!   vault list [ns] | vault get <ns> <key> | vault put <ns> <key> [--no-mirror] (stdin)
-//!   vault delete <ns> <key> | vault grant <ns> <user> | vault revoke <ns> <user>
-//!   mirror vault [--dry-run] | mirror kb [--dry-run] [--repo R]
+//!   mirror kb [--dry-run] [--repo R]
 //!   bundles [<bundle>]   (the file bundles you may sync; with a name: its manifest)
 //!   sync <bundle> --to DIR [--dry-run] [--delete]   (materialise a bundle: sha256-verified, atomic)
 
@@ -65,10 +61,7 @@ write:  new <id> --title T (--body B | --body-file F | stdin) [--importance I]
         | update <id> [same body flags] [--append] [--importance I] [--tags T]
         [--summary S] | archive <id> --superseded-by X | scan [--body T |
         --body-file F | stdin] | cleanup
-vault:  vault list [ns] | vault get <ns> <key> | vault put <ns> <key>
-        [--no-mirror] (value on stdin) | vault delete <ns> <key> | vault grant
-        <ns> <user> | vault revoke <ns> <user>
-mirror: mirror vault [--dry-run] | mirror kb [--dry-run] [--repo R]
+mirror: mirror kb [--dry-run] [--repo R]
 files:  bundles [<bundle>] | sync <bundle> --to DIR [--dry-run] [--delete]
 more:   me | modules | tools [--module M] | grep <pattern> [-i] [--collection C] [--max N]
         call <tool> [--json OBJ | --arg key=value ...] [--module M]  (any tool)
@@ -76,7 +69,6 @@ more:   me | modules | tools [--module M] | grep <pattern> [-i] [--collection C]
         [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y] | users rotate <name> | users delete <name> | audit [--limit N]
         [--user U] [--action A] | config | config list|get <KEY>|set <KEY> <VALUE>|unset <KEY>
         | elevate list | elevate <user> --minutes N [--note T] | elevate end [<user>]
-        | vault history <ns> <key> | vault restore <ns> <key> <version> | vault rewrap stage|commit|abort <user>
 
 env:    RUSTYMIND_URL (default http://127.0.0.1:8000), RUSTYMIND_TOKEN (required)
 "#
@@ -278,7 +270,7 @@ async fn rest_get(
 }
 
 /// A freshly issued token is printed ONCE, on its own line, to stdout; everything else
-/// goes to stderr, so `TOKEN=$(rmctl users set ci --modules vault)` captures only the token.
+/// goes to stderr, so `TOKEN=$(rmctl users set ci --modules kb-read)` captures only the token.
 fn print_issued_token(v: &Value) {
     if let Some(t) = v["token"].as_str() {
         eprintln!(
@@ -918,88 +910,11 @@ async fn run(
             }
             Ok(())
         }
-        "vault" => {
-            let sub = positional(&mut args)
-                .ok_or("usage: rmctl vault list|get|put|delete|grant|revoke ...")?;
-            match sub.as_str() {
-                "list" => {
-                    let ns = positional(&mut args);
-                    let a = json!({"namespace": ns});
-                    emit(&call!("vault_list", a).await?);
-                    Ok(())
-                }
-                "get" => {
-                    let (ns, key) = vault_pair(&mut args)?;
-                    emit(&call!("vault_get", json!({"namespace": ns, "key": key})).await?);
-                    Ok(())
-                }
-                "put" => {
-                    let (ns, key) = vault_pair(&mut args)?;
-                    let no_mirror = has_flag(&mut args, "--no-mirror");
-                    let mut value = String::new();
-                    std::io::stdin()
-                        .read_to_string(&mut value)
-                        .map_err(|e| format!("value on stdin: {e}"))?;
-                    if value.is_empty() {
-                        return Err("empty value on stdin - refuse (pipe the secret, e.g. printf '%s' \"$S\" | rmctl vault put ...)".into());
-                    }
-                    emit(&call!("vault_put", json!({"namespace": ns, "key": key, "value": value, "no_mirror": no_mirror})).await?);
-                    Ok(())
-                }
-                "delete" => {
-                    let (ns, key) = vault_pair(&mut args)?;
-                    emit(&call!("vault_delete", json!({"namespace": ns, "key": key})).await?);
-                    Ok(())
-                }
-                "grant" => {
-                    let (ns, user) = vault_pair(&mut args)?;
-                    emit(&call!("vault_grant", json!({"namespace": ns, "user": user})).await?);
-                    Ok(())
-                }
-                "revoke" => {
-                    let (ns, user) = vault_pair(&mut args)?;
-                    emit(&call!("vault_revoke", json!({"namespace": ns, "user": user})).await?);
-                    Ok(())
-                }
-                "history" => {
-                    let (ns, key) = vault_pair(&mut args)?;
-                    finish(&args)?;
-                    emit(&call!("vault_history", json!({"namespace": ns, "key": key})).await?);
-                    Ok(())
-                }
-                "restore" => {
-                    let (ns, key) = vault_pair(&mut args)?;
-                    let version = positional(&mut args).and_then(|v| v.trim_start_matches('v').parse::<i64>().ok()).ok_or("usage: rmctl vault restore <ns> <key> <version>")?;
-                    finish(&args)?;
-                    emit(&call!("vault_restore", json!({"namespace": ns, "key": key, "version": version})).await?);
-                    Ok(())
-                }
-                "rewrap" => {
-                    let action = positional(&mut args).ok_or("usage: rmctl vault rewrap stage|commit|abort <user>")?;
-                    let user = positional(&mut args).ok_or("usage: rmctl vault rewrap stage|commit|abort <user>")?;
-                    let new_token = if action == "stage" {
-                        let mut t = String::new();
-                        std::io::stdin().read_to_string(&mut t).map_err(|e| format!("stdin: {e}"))?;
-                        Some(t.trim().to_string()).filter(|t| !t.is_empty())
-                    } else { None };
-                    finish(&args)?;
-                    emit(&call!("vault_rewrap", json!({"user": user, "action": action, "new_token": new_token})).await?);
-                    Ok(())
-                }
-                other => Err(format!(
-                    "unknown vault subcommand {other:?} (list|get|put|delete|grant|revoke|history|restore|rewrap)"
-                )),
-            }
-        }
         "mirror" => {
-            let sub = positional(&mut args)
-                .ok_or("usage: rmctl mirror vault|kb [--dry-run] [--repo R]")?;
+            let sub =
+                positional(&mut args).ok_or("usage: rmctl mirror kb [--dry-run] [--repo R]")?;
             let dry = has_flag(&mut args, "--dry-run");
             match sub.as_str() {
-                "vault" => {
-                    emit(&call!("vault_mirror", json!({"dry_run": dry})).await?);
-                    Ok(())
-                }
                 "kb" => {
                     emit(
                         &call!(
@@ -1010,7 +925,7 @@ async fn run(
                     );
                     Ok(())
                 }
-                other => Err(format!("unknown mirror target {other:?} (vault|kb)")),
+                other => Err(format!("unknown mirror target {other:?} (kb)")),
             }
         }
         "bundles" => {
@@ -1337,14 +1252,6 @@ impl SyncState {
     }
 }
 
-fn vault_pair(args: &mut Vec<String>) -> Result<(String, String), String> {
-    let (a, b) = (positional(args), positional(args));
-    match (a, b) {
-        (Some(a), Some(b)) => Ok((a, b)),
-        _ => Err("usage: rmctl vault <subcommand> <namespace> <second>".into()),
-    }
-}
-
 /// Leftover args after a command consumed its flags = usage error.
 /// First line of every stub, so a later `rmctl stub --out` knows the file is its own.
 const STUB_MARK: &str = "# Agent rules";
@@ -1572,16 +1479,5 @@ mod tests {
         let mut a = vec!["--json".into(), "the query".into(), "tail".into()];
         assert_eq!(positional(&mut a).as_deref(), Some("the query"));
         assert_eq!(a, vec!["--json", "tail"]);
-    }
-
-    #[test]
-    fn vault_pair_needs_two() {
-        let mut a = vec!["alice".into(), "gitea/token".into()];
-        assert_eq!(
-            vault_pair(&mut a).unwrap(),
-            ("alice".into(), "gitea/token".into())
-        );
-        let mut b = vec!["only".into()];
-        assert!(vault_pair(&mut b).is_err());
     }
 }

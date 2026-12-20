@@ -3,7 +3,7 @@
 #
 #   ./run lint         cargo fmt --check + clippy (warnings are errors)
 #   ./run test         unit tests
-#   ./run build        release build of rustymind, rmvault and rmctl
+#   ./run build        release build of rustymind and rmctl
 #   ./run site         regenerate docs/ from site/ and the code
 #   ./run site-check   enforce the site rules (see site/RULES.md)
 #   ./run ci           lint + test + site-check
@@ -22,7 +22,7 @@ rust_run() {
   if command -v cargo >/dev/null 2>&1; then
     "$@"
   elif command -v docker >/dev/null 2>&1; then
-    docker run --rm -v "$PWD:/build" -v rm-cargo-home:/usr/local/cargo \
+    docker run --rm -e CARGO_HOME=/tmp/cargo-home -v "$PWD:/build" -v rm-cargo-home:/tmp/cargo-home \
       -v rm-target:/build/target -v rm-rustup-home:/usr/local/rustup \
       -w /build "$RUST_IMG" "$@"
   else

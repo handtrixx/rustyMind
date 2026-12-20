@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CLI - rustyMind</title>
-<meta name="description" content="rmvault and rmctl command reference, generated from the source.">
+<meta name="description" content="rmctl command reference, generated from the source.">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/site.css">
@@ -17,58 +17,13 @@
 </header>
 <div class="layout">
 <nav class="side" aria-label="Documentation">
-<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="clients.html">Connect a client</a></li><li><a href="modules.html">Modules</a></li><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="vault.html">Vault</a></li><li><a href="ci.html">Use it from CI and scripts</a></li><li><a href="dist.html">Sync files to hosts</a></li><li><a href="gui.html">Web GUI</a></li><li><a href="oidc.html">Sign in with OpenID Connect</a></li><li><a href="settings.html">Change settings at run time</a></li><li><a href="skills.html">Rules, host notes and skills</a></li><li><a href="users.html">Users and tokens</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html">Security model</a></li><li><a href="admin.html">Administering rustyMind</a></li><li><a href="operations.html">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools and modules</a></li><li><a href="reference-cli.html" aria-current="page">CLI</a></li><li><a href="reference-settings.html">Settings</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
+<div class="nav-group"><p class="nav-title">Start</p><ul><li><a href="index.html">rustyMind</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="concepts.html">Concepts</a></li></ul></div><div class="nav-group"><p class="nav-title">Use</p><ul><li><a href="clients.html">Connect a client</a></li><li><a href="modules.html">Modules</a></li><li><a href="knowledge-base.html">Knowledge base</a></li><li><a href="ci.html">Use it from CI and scripts</a></li><li><a href="dist.html">Sync files to hosts</a></li><li><a href="gui.html">Web GUI</a></li><li><a href="oidc.html">Sign in with OpenID Connect</a></li><li><a href="settings.html">Change settings at run time</a></li><li><a href="skills.html">Rules, host notes and skills</a></li><li><a href="users.html">Users and tokens</a></li></ul></div><div class="nav-group"><p class="nav-title">Operate</p><ul><li><a href="security.html">Security model</a></li><li><a href="admin.html">Administering rustyMind</a></li><li><a href="operations.html">Operations</a></li></ul></div><div class="nav-group"><p class="nav-title">Reference</p><ul><li><a href="reference-tools.html">MCP tools and modules</a></li><li><a href="reference-cli.html" aria-current="page">CLI</a></li><li><a href="reference-settings.html">Settings</a></li><li><a href="reference-config.html">Configuration</a></li><li><a href="changelog.html">Changelog</a></li></ul></div>
 </nav>
 <main id="main">
 <h1 id="cli-reference">CLI reference</h1>
-<p>Generated from the header comments of <code>src/bin/rmvault.rs</code> and <code>src/bin/rmctl.rs</code>. Both read <code>RUSTYMIND_URL</code> and <code>RUSTYMIND_TOKEN</code>; values and tokens are never taken from the command line, only from stdin or a token file.</p>
-<h2 id="rmvault"><a class="anchor" href="#rmvault" aria-label="Link to this section">#</a>rmvault</h2>
-<p>The vault client: store, read, version and deliver secrets.</p>
-<pre class="lang-text"><code>rmvault - CLI client for the rustyMind vault REST API.
-
-Usage: rmvault [--url URL] [--token TOKEN | --token-file PATH] &lt;command&gt; ...
-
-  list [ns]                         entries (ns/key, version, tags)
-  get &lt;ns&gt; &lt;key&gt;                    the value (file entries: the decoded bytes)
-  put &lt;ns&gt; &lt;key&gt; [options]          value on stdin or --from-file PATH
-      --no-mirror                   keep it out of the Vaultwarden mirror
-      --tag T (repeatable)  --status active|retired  --consumer C (repeatable)
-      --note TEXT           --trim  (strip ONE trailing newline from stdin)
-      --file NAME [--mode 0600]     store as a FILE entry (value = base64 of the
-                                    content, materialised as NAME by `fetch`)
-  delete &lt;ns&gt; &lt;key&gt;
-  history &lt;ns&gt; &lt;key&gt;                versions (state, fingerprint, who/when)
-  restore &lt;ns&gt; &lt;key&gt; &lt;version&gt;      make an older version current (as a new one)
-  fp &lt;ns&gt; &lt;key&gt;                     12-hex fingerprint of the current value
-  fetch --ns a,b [--tag T] [--prefix P] [--retired]
-        [--env-out PATH] [--files-dir DIR] [--skip-files]
-                                    write the namespaces' text entries as a
-                                    docker-compose-safe env file and file entries
-                                    as files (mode 0600 from creation, atomic)
-  import --ns NS --env-file PATH [--tag T]... [--consumer C]... [--status S] [--only K,K]
-         [--dry-run]            create/update one entry per KEY=value of a dotenv file;
-                                empty values are refused, every entry is verified by
-                                fingerprint after writing, --dry-run shows the plan
-                                (key names only) and writes nothing
-  diff-env --ns a,b --env-file PATH [--tag T] [--prefix P]
-                                    compare a project .env with the vault BY KEY NAME
-                                    (same / differs / missing / only-in-file; never
-                                    values; exit 3 on any difference) - the check
-                                    before and after migrating a project
-  exec  --ns a,b [--tag T] [--prefix P] [--files-dir DIR] [--skip-files] -- CMD ARGS...
-                                    run CMD with the entries in its environment
-  render --template FILE --out FILE [--mode 0600]
-                                    fill {{vault:NS/KEY}} (or {{vault:NS/KEY|json}}
-                                    for JSON-string escaping) into a copy of FILE
-  rewrap stage &lt;user&gt;               new token on stdin; wraps the user's keys for it
-  rewrap commit &lt;user&gt; | rewrap abort &lt;user&gt;
-
-Env: RUSTYMIND_URL (default http://127.0.0.1:8000), RUSTYMIND_TOKEN or
-RUSTYMIND_TOKEN_FILE. Values and tokens never go on argv. `fetch` and `exec` are
-STRICT: a namespace you cannot read, or an entry that does not decrypt, is an
-error and nothing is written - a deploy must not start with half its secrets.</code></pre>
+<p>Generated from the header comment of <code>src/bin/rmctl.rs</code>. It reads <code>RUSTYMIND_URL</code> and <code>RUSTYMIND_TOKEN</code>; values and tokens are never taken from the command line, only from stdin or a token file.</p>
 <h2 id="rmctl"><a class="anchor" href="#rmctl" aria-label="Link to this section">#</a>rmctl</h2>
-<p>The manual client for every MCP tool: knowledge-base search and writes, vault, mirrors.</p>
+<p>The manual client for every MCP tool: knowledge-base search and writes, the kb git mirror, and administration.</p>
 <pre class="lang-text"><code>rmctl - manual client for rustyMind: every operation, on demand, from a shell.
 
 Speaks the SAME MCP tool surface the agents use (tools/call over streamable
@@ -83,8 +38,7 @@ Env: RUSTYMIND_URL (default http://127.0.0.1:8000; behind a reverse proxy use it
 URL, e.g. https://kb.example.com), RUSTYMIND_TOKEN (required: a token from the users
 registry).
 
-Bodies for new/update/scan come from --body, --body-file, or stdin (piped);
-vault values ALWAYS come from stdin (never argv - argv leaks into ps/history).
+Bodies for new/update/scan come from --body, --body-file, or stdin (piped).
 
 Commands:
   me | modules | tools [--module M]
@@ -107,10 +61,7 @@ Commands:
   elevate list | elevate &lt;user&gt; --minutes N [--note T] | elevate end [&lt;user&gt;]   (time-boxed change rights for an operator)
   audit [--limit N] [--user U] [--action A] | config
   config list | config get &lt;KEY&gt; | config set &lt;KEY&gt; &lt;VALUE&gt; | config unset &lt;KEY&gt;   (run-time settings, kept in the settings file)
-  vault history &lt;ns&gt; &lt;key&gt; | vault restore &lt;ns&gt; &lt;key&gt; &lt;version&gt; | vault rewrap stage|commit|abort &lt;user&gt;
-  vault list [ns] | vault get &lt;ns&gt; &lt;key&gt; | vault put &lt;ns&gt; &lt;key&gt; [--no-mirror] (stdin)
-  vault delete &lt;ns&gt; &lt;key&gt; | vault grant &lt;ns&gt; &lt;user&gt; | vault revoke &lt;ns&gt; &lt;user&gt;
-  mirror vault [--dry-run] | mirror kb [--dry-run] [--repo R]
+  mirror kb [--dry-run] [--repo R]
   bundles [&lt;bundle&gt;]   (the file bundles you may sync; with a name: its manifest)
   sync &lt;bundle&gt; --to DIR [--dry-run] [--delete]   (materialise a bundle: sha256-verified, atomic)</code></pre>
 </main>

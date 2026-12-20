@@ -3,6 +3,16 @@
 All notable changes to rustyMind are listed here, newest first. Versions follow Cargo
 (`0.x`: the interface may still change between minor versions).
 
+## Unreleased
+
+- Change: removed the encrypted vault module, `rmvault`, the Vaultwarden mirror, vault REST/MCP
+  routes, web UI and documentation. Audit history, client activity and time-boxed elevations now
+  live in `src/audit.rs` and reuse the existing SQLite file (`AUDIT_DB`, with `VAULT_DB` as a
+  legacy alias).
+- Change: the remaining git mirror settings are `MIRROR_HOSTS` and `MIRROR_ALLOWED_CIDRS`;
+  `VAULT_HOSTS` and `VAULT_ALLOWED_CIDRS` remain compatibility aliases. Legacy `vault` entries in
+  a user's module list are disabled and fail closed rather than granting every other module.
+
 ## 0.13.0
 
 - Change: the host binding no longer gates access to host notes. Any token may read any host's note

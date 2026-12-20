@@ -8,7 +8,7 @@ description: Let people sign in to the rustyMind web GUI with your identity prov
 
 People can sign in to the [web GUI](gui.html) with your identity provider (Keycloak, Authentik, Entra
 ID, Google Workspace, any OpenID Connect provider) instead of pasting a token. That is what makes
-it reasonable to serve the vault and the GUI on a public name: the provider handles passwords and
+it reasonable to serve the GUI and admin tools on a public name: the provider handles passwords and
 multi-factor authentication, and rustyMind decides what the person may do.
 
 Machines keep using tokens. OpenID Connect is for people, and a session works on the REST door and
@@ -23,7 +23,7 @@ the GUI only, never on the MCP endpoints.
 4. rustyMind exchanges the code, verifies the ID token, and looks the identity up in the user
    registry. **Nothing is created from a login**: an identity that no registry user lists is refused.
 5. The browser receives a signed session cookie that scripts cannot read. From then on the session
-   acts as that registry user, with that user's modules, scopes and vault access.
+   acts as that registry user, with that user's modules and scopes.
 
 ## Configure the provider
 
@@ -80,8 +80,8 @@ one identity cannot map to two users.
 - The cookie is HttpOnly and SameSite=Lax, and behind HTTPS it is `Secure` and carries the `__Host-`
   prefix. A state-changing request must also carry the session's CSRF value in `X-RM-CSRF`, and when
   the browser sends an `Origin` header it must be the host that was addressed. The GUI does both.
-- **Step-up.** Showing a secret, changing a vault entry or who can read it, rotating a token, managing
-  users and running the mirrors are allowed only `OIDC_STEPUP_SECONDS` (default 10 minutes) after the
+- **Step-up.** Changing access, rotating a token, managing users, changing security settings and
+  running the mirrors are allowed only `OIDC_STEPUP_SECONDS` (default 10 minutes) after the
   person last authenticated at the provider. Later the GUI sends them back to the provider with
   `prompt=login`. Set it to `0` to turn step-up off. Listing and reading the knowledge base do not
   need it.
@@ -141,5 +141,5 @@ They follow `ALLOWED_HOSTS` like everything else and need no token.
   the provider's session may let the next sign-in happen without a prompt.
 - It does not read groups or roles from the token. Who may do what is decided by the user registry.
 - It supports one provider.
-- It does not change how the vault is encrypted: the server still holds every token (see the
+- It does not change the registry trust model: the server still holds every token (see the
   [security model](security.html)), and a session acts through the registry user's token.

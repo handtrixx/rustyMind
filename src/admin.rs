@@ -19,7 +19,7 @@ use serde_json::json;
 pub struct UserSetParams {
     /// User name: 1-64 characters of letters, digits, '.', '_' or '-'.
     pub name: String,
-    /// Make the user an admin (full read scope, vault grants, admin tools).
+    /// Make the user an admin (full read scope and admin tools).
     #[serde(default)]
     pub admin: Option<bool>,
     /// Read scope: repositories the user may search and read. Empty list = all.
@@ -28,7 +28,7 @@ pub struct UserSetParams {
     /// Write scope for the knowledge-base write tools. Empty list = none.
     #[serde(default)]
     pub write_repos: Option<Vec<String>>,
-    /// Modules the user may use (kb-read, kb-write, vault, mirror, admin). Empty list = all enabled.
+    /// Modules the user may use (kb-read, kb-write, dist, agent-config, agent-config-write, mirror, admin). Empty list = all enabled.
     #[serde(default)]
     pub modules: Option<Vec<String>>,
     /// File bundles of the dist module the user may sync. Empty list = all configured bundles.
@@ -137,7 +137,7 @@ impl Requester {
 fn lockout_check(who: Requester) -> impl Fn(&crate::config::LiveSettings) -> Result<(), String> {
     move |l| {
         let hosts = if l.admin_hosts.is_empty() {
-            &l.vault_hosts
+            &l.mirror_hosts
         } else {
             &l.admin_hosts
         };
@@ -318,14 +318,14 @@ impl RustyMind {
         };
         match self.registry.set_user(spec).await {
             Ok(Some(token)) => {
-                self.vault
+                self.audit
                     .audit_action(&principal.name, "user-create", &name);
                 json!({"created": true, "name": name, "token": token,
                        "note": "store this token now; it cannot be shown again"})
                 .to_string()
             }
             Ok(None) => {
-                self.vault
+                self.audit
                     .audit_action(&principal.name, "user-update", &name);
                 json!({"created": false, "name": name}).to_string()
             }
@@ -334,7 +334,7 @@ impl RustyMind {
     }
 
     #[tool(
-        description = "Rotate a user's token (admin only): re-wraps every vault namespace key the user holds, swaps the token in the registry, verifies, and returns the new token ONCE. Nothing is orphaned and there is no lock-out window."
+        description = "Rotate a user's token (admin only): replace the token in the users registry and return the new token ONCE. The old token stops working immediately."
     )]
     pub(crate) async fn admin_user_rotate(
         &self,
@@ -352,51 +352,18 @@ impl RustyMind {
             return error_json("the users registry is read-only; use tools/ops/rotate-token.py on the host or mount the file read-write");
         }
         let new_token = generate_token();
-        let staged = match self
-            .vault
-            .rewrap_stage(&principal, &p.name, &new_token)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return error_json(&format!("{e:#}")),
-        };
-        if !staged.failed.is_empty() {
-            let _ = self.vault.rewrap_abort(&principal, &p.name).await;
-            return error_json(&format!(
-                "cannot unwrap namespaces {:?} with the current token; nothing changed",
-                staged.failed
-            ));
-        }
         if let Err(e) = self.registry.replace_token(&p.name, &new_token).await {
-            let _ = self.vault.rewrap_abort(&principal, &p.name).await;
             return error_json(&e);
         }
-        // A user without any vault namespace has nothing staged and nothing to promote;
-        // that is a successful rotation, not an error.
-        let committed = if staged.namespaces.is_empty() {
-            Ok(crate::vault::RewrapReport::default())
-        } else {
-            self.vault.rewrap_commit(&principal, &p.name).await
-        };
-        self.vault
+        self.audit
             .audit_action(&principal.name, "user-rotate", &p.name);
-        match committed {
-            Ok(r) if r.failed.is_empty() => json!({"name": p.name, "token": new_token,
-                "namespaces_rewrapped": r.namespaces,
-                "note": "store this token now; the old one no longer works"})
-            .to_string(),
-            Ok(r) => json!({"name": p.name, "token": new_token,
-                "namespaces_rewrapped": r.namespaces, "pending": r.failed,
-                "warning": "some namespace keys are still staged; they stay readable with the new token and are promoted on the next rotate or commit"})
-            .to_string(),
-            Err(e) => error_json(&format!(
-                "token replaced but the commit step failed: {e:#}; the new token is {new_token}"
-            )),
-        }
+        json!({"name": p.name, "token": new_token,
+               "note": "store this token now; the old one no longer works"})
+        .to_string()
     }
 
     #[tool(
-        description = "Remove a user (admin only). The acting admin first takes over every vault namespace the user held, so no secret is orphaned. Refuses to remove yourself or the last admin."
+        description = "Remove a user (admin only). Refuses to remove yourself or the last admin."
     )]
     pub(crate) async fn admin_user_delete(
         &self,
@@ -413,19 +380,12 @@ impl RustyMind {
         if p.name == principal.name {
             return error_json("refusing to remove the user you are authenticated as");
         }
-        let taken = match self.vault.adopt_namespaces(&principal, &p.name).await {
-            Ok(t) => t,
-            Err(e) => return error_json(&format!("{e:#}")),
-        };
         match self.registry.delete_user(&p.name).await {
             Ok(true) => {
-                let dropped = self.vault.drop_user_keys(&principal.name, &p.name);
-                self.vault.end_elevation(&p.name);
-                self.vault
+                self.audit.end_elevation(&p.name);
+                self.audit
                     .audit_action(&principal.name, "user-delete", &p.name);
-                json!({"deleted": true, "name": p.name, "namespaces_taken_over": taken,
-                       "keys_dropped": dropped})
-                .to_string()
+                json!({"deleted": true, "name": p.name}).to_string()
             }
             Ok(false) => json!({"deleted": false, "note": "no such user"}).to_string(),
             Err(e) => error_json(&e),
@@ -433,7 +393,7 @@ impl RustyMind {
     }
 
     #[tool(
-        description = "Read the audit log (admin only): vault and knowledge-base actions with user, action and names, never values. Filter by user or action."
+        description = "Read the audit log (admin only): administrative and knowledge-base actions with user, action and names, never values. Filter by user or action."
     )]
     pub(crate) async fn admin_audit(
         &self,
@@ -449,7 +409,7 @@ impl RustyMind {
         }
         let limit = p.limit.unwrap_or(50).clamp(1, 500);
         let rows = self
-            .vault
+            .audit
             .audit_query(limit, p.principal.as_deref(), p.action.as_deref());
         json!({"rows": rows.iter().map(|(kind, ts, who, action, ns, target)| json!({
             "kind": kind, "ts": ts, "principal": who, "action": action,
@@ -503,7 +463,7 @@ impl RustyMind {
             &lockout_check(Requester::of(&parts, power)),
         ) {
             Ok(c) => {
-                self.vault
+                self.audit
                     .audit_action(&principal.name, "setting-set", &p.key);
                 json!({"ok": true, "key": c.key, "restart_required": c.restart_required})
                     .to_string()
@@ -536,7 +496,7 @@ impl RustyMind {
             .unset(&p.key, &lockout_check(Requester::of(&parts, power)))
         {
             Ok(c) => {
-                self.vault
+                self.audit
                     .audit_action(&principal.name, "setting-unset", &p.key);
                 json!({"ok": true, "key": c.key, "restart_required": c.restart_required})
                     .to_string()
@@ -604,9 +564,9 @@ impl RustyMind {
             .take(200)
             .collect();
         let until = self
-            .vault
+            .audit
             .elevate(&target.name, p.minutes, &principal.name, &note);
-        self.vault.audit_action(
+        self.audit.audit_action(
             &principal.name,
             "elevate",
             &format!(
@@ -645,9 +605,9 @@ impl RustyMind {
                 return error_json(&format!("ending someone else's elevation: {e}"));
             }
         }
-        let ended = self.vault.end_elevation(&who);
+        let ended = self.audit.end_elevation(&who);
         if ended {
-            self.vault
+            self.audit
                 .audit_action(&principal.name, "elevate-end", &who);
         }
         json!({"ended": ended, "user": who}).to_string()
@@ -667,7 +627,7 @@ impl RustyMind {
         if let Err(e) = may_read(&principal) {
             return error_json(&e);
         }
-        json!({"elevations": self.vault.elevations().into_iter().map(|(user, until, by, note, created)| json!({
+        json!({"elevations": self.audit.elevations().into_iter().map(|(user, until, by, note, created)| json!({
             "user": user, "until": until, "until_iso": iso(until), "granted_by": by,
             "note": note, "granted_at": created})).collect::<Vec<_>>()})
         .to_string()

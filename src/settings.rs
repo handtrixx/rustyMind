@@ -61,14 +61,16 @@ const fn key(
 /// Every setting that can be edited at run time. Secrets are not here: they stay in the
 /// environment (or a secrets file) and are never shown or stored by this mechanism.
 pub const KEYS: &[KeyDef] = &[
-    key("MODULES", Kind::List, true, "", "Modules this instance serves (kb-read, kb-write, vault, dist, agent-config, agent-config-write, mirror, admin). Empty = all."),
+    key("MODULES", Kind::List, true, "", "Modules this instance serves (kb-read, kb-write, dist, agent-config, agent-config-write, mirror, admin). Empty = all. The removed vault name is disabled."),
     key("UI_ENABLED", Kind::Bool, true, "true", "Serve the web GUI at /ui."),
     key("WRITE_REPOS", Kind::List, false, "", "Repositories the knowledge-base write tools may commit to. A user also needs the repository in their own write_repos."),
-    key("VAULT_HOSTS", Kind::List, false, "", "Hosts that may reach the vault and the mirrors. Empty = every allowed host."),
-    key("ADMIN_HOSTS", Kind::List, false, "", "Hosts that may reach the admin module. Empty = the vault hosts."),
+    key("MIRROR_HOSTS", Kind::List, false, "", "Hosts that may reach the kb git mirror. Empty = every allowed host."),
+    key("VAULT_HOSTS", Kind::List, false, "", "Legacy alias for MIRROR_HOSTS; used only when MIRROR_HOSTS is absent."),
+    key("ADMIN_HOSTS", Kind::List, false, "", "Hosts that may reach the admin module. Empty = the mirror hosts."),
     key("TRUSTED_PROXIES", Kind::List, false, "loopback,private", "Proxies (address ranges, or the keywords loopback and private) whose X-Forwarded-For header is believed; a request from anywhere else is attributed to the address it came from."),
     key("ADMIN_ALLOWED_CIDRS", Kind::List, false, "", "When set, the admin module is served only to client addresses in these ranges (203.0.113.0/24, 2001:db8::/32 or a single address). Empty = no address rule."),
-    key("VAULT_ALLOWED_CIDRS", Kind::List, false, "", "When set, the vault and the mirrors are served only to client addresses in these ranges. Empty = no address rule."),
+    key("MIRROR_ALLOWED_CIDRS", Kind::List, false, "", "When set, the kb git mirror is served only to client addresses in these ranges. Empty = no address rule."),
+    key("VAULT_ALLOWED_CIDRS", Kind::List, false, "", "Legacy alias for MIRROR_ALLOWED_CIDRS; used only when the new name is absent."),
     key("ADMIN_REQUIRE_SESSION", Kind::Bool, false, "false", "The admin module accepts only a signed-in OpenID Connect session (with its step-up), not a token. Needs sign-in to be configured."),
     key("AGENT_CONFIG_REPO", Kind::Str, false, "", "Repository (owner/repo) with rules/agents.md, hosts/<host>.md and skills/<name>/ that the agent-config module serves. Empty = the module is not served."),
     key("DIST_BUNDLES", Kind::List, false, "", "File bundles the dist module serves, as name=owner/repo[:path]."),
@@ -84,7 +86,7 @@ pub const KEYS: &[KeyDef] = &[
     key("OIDC_REQUIRE_ACR", Kind::List, false, "", "Accept a login only when the ID token's acr is one of these."),
     key("OIDC_SESSION_SECONDS", Kind::Int, false, "28800", "Session lifetime in seconds."),
     key("OIDC_IDLE_SECONDS", Kind::Int, false, "1800", "Idle timeout in seconds."),
-    key("OIDC_STEPUP_SECONDS", Kind::Int, false, "600", "A session may show secrets or manage access only this long after it authenticated (0 = off)."),
+    key("OIDC_STEPUP_SECONDS", Kind::Int, false, "600", "A session may change access or mint access only this long after it authenticated (0 = off)."),
     key("OIDC_FORCE_LOGIN", Kind::Bool, false, "false", "Authenticate afresh at the provider on every sign-in."),
     key("OIDC_ALLOW_INSECURE_ISSUER", Kind::Bool, false, "false", "Allow an http:// issuer that is not localhost (test providers only)."),
 ];
@@ -97,9 +99,11 @@ pub fn session_only(name: &str) -> bool {
         || matches!(
             name,
             "MODULES"
+                | "MIRROR_HOSTS"
                 | "VAULT_HOSTS"
                 | "ADMIN_HOSTS"
                 | "ADMIN_ALLOWED_CIDRS"
+                | "MIRROR_ALLOWED_CIDRS"
                 | "VAULT_ALLOWED_CIDRS"
                 | "TRUSTED_PROXIES"
                 | "ADMIN_REQUIRE_SESSION"
@@ -200,8 +204,8 @@ pub fn coerce(d: &KeyDef, v: &Value) -> Result<Value, String> {
 
 // --- the file --------------------------------------------------------------------------------
 
-pub fn default_path(vault_db: &str) -> String {
-    let dir = Path::new(vault_db)
+pub fn default_path(audit_db: &str) -> String {
+    let dir = Path::new(audit_db)
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
@@ -218,7 +222,12 @@ pub fn path_from_env() -> String {
     if !explicit.trim().is_empty() {
         return explicit.trim().to_string();
     }
-    let db = std::env::var("VAULT_DB").unwrap_or_default();
+    let db = std::env::var("AUDIT_DB").unwrap_or_default();
+    let db = if db.trim().is_empty() {
+        std::env::var("VAULT_DB").unwrap_or_default()
+    } else {
+        db
+    };
     let db = if db.trim().is_empty() {
         "/data/vault.sqlite3"
     } else {
@@ -619,9 +628,10 @@ mod tests {
     }
 
     #[test]
-    fn the_default_path_sits_next_to_the_vault_database() {
+    fn the_default_path_sits_next_to_the_audit_database() {
+        assert_eq!(default_path("/data/audit.sqlite3"), "/data/settings.json");
+        assert_eq!(default_path("audit.sqlite3"), "settings.json");
         assert_eq!(default_path("/data/vault.sqlite3"), "/data/settings.json");
-        assert_eq!(default_path("vault.sqlite3"), "settings.json");
     }
 
     #[test]
@@ -752,7 +762,10 @@ mod tests {
             "OIDC_CLIENT_ID",
             "AUTH_FAIL_LIMIT",
             "ADMIN_HOSTS",
+            "MIRROR_HOSTS",
             "VAULT_HOSTS",
+            "MIRROR_ALLOWED_CIDRS",
+            "VAULT_ALLOWED_CIDRS",
             "ADMIN_REQUIRE_SESSION",
             "TRUSTED_PROXIES",
             "MODULES",
@@ -763,9 +776,11 @@ mod tests {
         // every name the rule mentions is a real key, so a rename cannot silently drop it
         for k in [
             "MODULES",
+            "MIRROR_HOSTS",
             "VAULT_HOSTS",
             "ADMIN_HOSTS",
             "ADMIN_ALLOWED_CIDRS",
+            "MIRROR_ALLOWED_CIDRS",
             "VAULT_ALLOWED_CIDRS",
             "TRUSTED_PROXIES",
             "ADMIN_REQUIRE_SESSION",

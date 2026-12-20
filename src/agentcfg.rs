@@ -544,7 +544,7 @@ impl RustyMind {
         if cfg.rules.is_empty() {
             return error_json("the repository has no rules/agents.md");
         }
-        self.vault
+        self.audit
             .audit_action(&principal.name, "rules-get", host.as_deref().unwrap_or("-"));
         if p.json.unwrap_or(false) {
             // The editable sources go only to an admin; anyone else gets the render, and the note
@@ -669,7 +669,7 @@ impl RustyMind {
                 known.join(", ")
             ));
         };
-        self.vault
+        self.audit
             .audit_action(&principal.name, "skill-get", &skill.name);
         if as_json {
             return serde_json::json!({
@@ -743,7 +743,7 @@ impl RustyMind {
             p.limit.unwrap_or(PAGE_DEFAULT),
         ) {
             Ok(t) => {
-                self.vault.audit_action(
+                self.audit.audit_action(
                     &principal.name,
                     "skill-file",
                     &format!("{}/{}", skill.name, file.path),

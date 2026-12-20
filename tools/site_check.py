@@ -426,8 +426,9 @@ def check_content(root, rep):
             if re.search(r"\b" + re.escape(word) + r"\b", plain, re.I):
                 rep.add("C4", f"docs/{fn}", f"unverifiable claim {word!r}")
     # C7: one term per thing (synonym watchlist; the first is the allowed term)
-    for bad, good in (("secret store", "vault"), ("kv store", "vault"), ("password store", "vault"),
-                      ("user database", "user registry"), ("users file", "user registry")):
+    for bad, good in (("secret store", "credential manager"), ("kv store", "credential manager"),
+                      ("password store", "credential manager"), ("user database", "user registry"),
+                      ("users file", "user registry")):
         for fn, t in pages.items():
             if fn.startswith("reference-"):
                 continue

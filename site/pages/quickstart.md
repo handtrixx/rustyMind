@@ -2,121 +2,90 @@
 title: Quickstart
 nav: start
 order: 10
-description: Run rustyMind with Docker, create a user, store a first secret and search a first page.
+description: Run rustyMind with Docker, create a user and search a first knowledge-base page.
 ---
 # Quickstart
 
-This page takes you from nothing to a running service with a user, a stored secret and a
-searchable knowledge base. It uses the `compose.yml` in the repository: rustyMind plus its
-own Redis 8, listening on `127.0.0.1:8000`.
+This page takes you from nothing to a running service with a user and a searchable knowledge
+base. It uses the `compose.yml` in the repository: rustyMind plus its own Redis 8, listening on
+`127.0.0.1:8000`.
 
-## What you need
+## Before you start
+
+You need:
 
 - Docker with the Compose plugin.
-- A Gitea instance and a repository of Markdown pages (the knowledge base), plus a token
-  that can read it.
+- A Gitea repository containing Markdown pages. Set `GITEA_URL`, `GITEA_TOKEN` and `GIT_REPOS`.
 - An embeddings endpoint that speaks the OpenAI `/v1/embeddings` API and serves a
   768-dimension embeddinggemma-300m model (llama.cpp, vLLM and Ollama all work).
 
-The vault works without any of the last two. If you only want the vault, set dummy values
-for `GITEA_TOKEN` and `GIT_REPOS`; the indexer will log that it cannot reach them.
+The indexer logs connection errors if either service is not reachable yet; the HTTP service and
+its authentication still start.
 
 ## 1. Get the code and configure it
 
 ```bash
-git clone https://github.com/handtrixx/rustyMind.git
-cd rustyMind
-cp .env.example .env
-chmod 600 .env
+git clone https://github.com/handtrixx/rustyMind.git && cd rustyMind
+cp .env.example .env && chmod 600 .env
 ```
 
-Edit `.env`: set `GITEA_URL`, `GITEA_TOKEN` (read access), `GIT_REPOS` (for example
-`acme/kb-main`) and `EMBED_URL`. The [configuration reference](reference-config.html) lists
-every variable.
+Edit `.env` and set at least:
 
-## 2. Create the users registry
+```bash
+GITEA_URL=https://gitea.example.com
+GITEA_TOKEN=<read token on the kb repositories>
+GIT_REPOS=acme/kb-main
+EMBED_URL=http://llama-embed:8080/v1/embeddings
+```
 
-Every client gets its own token. The registry is a JSON file that contains those tokens, so
-it is a secret: create it on the host and never commit it.
+## 2. Create the first user
 
 ```bash
 python3 - <<'PY'
 import json, secrets
-users = {"users": [{"name": "admin", "token": secrets.token_hex(32), "admin": True}]}
-json.dump(users, open("users.json", "w"))
+json.dump({"users": [{"name": "admin", "token": secrets.token_hex(32), "admin": True}]},
+          open("users.json", "w"))
 PY
-chmod 600 users.json
-mkdir -p data
+chmod 600 users.json && mkdir -p data
 ```
 
-The container starts as root only to hand `data/` to the service, then runs it as `PUID:PGID` (default
-1000:1000). If your user is not 1000, put `PUID=$(id -u)`, `PGID=$(id -g)` and your `TZ` (for example
-`Europe/Berlin`) in `.env`; see [Operations](operations.html#user-file-ownership-and-time-zone). It reads
-`users.json` through a read-only mount, so that file must belong to that user. To create
-users and rotate tokens later from the web GUI or `rmctl`, mount it read-write instead (see
-[Users and tokens](users.html)).
+`users.json` contains the bearer token and is a secret file. If you are not uid 1000, also set
+`PUID`, `PGID` and `TZ` in `.env`.
 
-## 3. Start
+## 3. Start the service
 
 ```bash
 docker compose up -d --build
-curl -s http://127.0.0.1:8000/healthz
+curl -s http://127.0.0.1:8000/healthz        # ok
 ```
 
-The second command prints `ok`. The first sync of your repository starts at once; follow it
-with `docker compose logs -f rustymind`.
+The web interface is at `http://127.0.0.1:8000/ui/`. Sign in with the admin token, or use it as
+a bearer token for the REST and CLI doors.
 
-## 4. Store and read a secret
+## 4. Search from the shell
 
-Install the clients from a release build or build them (`./run build`), then:
+Build or copy `rmctl` into the image, then use the token from the registry without printing it:
 
 ```bash
+docker cp "$(docker compose ps -q rustymind)":/usr/local/bin/rmctl ./rmctl
+chmod +x ./rmctl
 export RUSTYMIND_URL=http://127.0.0.1:8000
 export RUSTYMIND_TOKEN="$(python3 -c 'import json; print(json.load(open("users.json"))["users"][0]["token"])')"
-
-printf '%s' 'correct horse battery staple' | rmvault put app DB_PASSWORD --tag db
-rmvault get app DB_PASSWORD
-rmvault history app DB_PASSWORD
+./rmctl status
+./rmctl search "release checklist" --collection acme/kb-main --limit 5
 ```
 
-`put` reads the value from standard input, never from the command line, so it does not end
-up in shell history or the process list.
+`status` reports the last index sync and any sync error. Search results include the document id,
+score and a snippet; archived pages are hidden unless you pass `--include-archived`.
 
-## 5. Search the knowledge base
+## 5. Try the web interface
 
-```bash
-rmctl status
-rmctl search "how do we rotate the database password"
-```
-
-`status` shows how many pages are indexed. `search` returns the best matching pages with a
-snippet, ranked by meaning and keywords together.
-
-## 6. Deliver a secret to a deployment
-
-```bash
-rmvault fetch --ns app --env-out ./app.env
-docker compose --env-file ./app.env up -d
-```
-
-`fetch` writes an environment file that Docker Compose reads back exactly, mode `0600`, and
-writes nothing at all when a namespace cannot be read.
-
-## 7. Look around in the browser
-
-Open `http://127.0.0.1:8000/ui/` and sign in with the admin token. The Dashboard shows which
-[modules](modules.html) the server offers, the Knowledge base page searches, and the Tools page
-runs any tool from a form. See [Web GUI](gui.html).
-
-## 8. Connect an agent
-
-Point your MCP client at `http://127.0.0.1:8000/mcp` with the header
-`Authorization: Bearer <token>`. [Connect a client](clients.html) has the exact settings for
-Claude Code and Zed, and [Use it from CI](ci.html) covers scripts and pipelines.
+Open `http://127.0.0.1:8000/ui/`, paste the admin token, and search the knowledge base. The GUI
+uses the same REST tools and the same scopes as `rmctl` and MCP.
 
 ## Next
 
-- [Concepts](concepts.html) explains users, scopes, modules and namespaces.
+- [Concepts](concepts.html) explains users, scopes and modules.
 - [Users and tokens](users.html) adds clients with their own limits.
-- [Vault](vault.html) covers versions, files, rotation and delivery.
-- [Operations](operations.html) covers reverse proxies, backups and upgrades.
+- [Connect a client](clients.html) configures Claude Code or Zed.
+- [Operations](operations.html) covers reverse proxies, audit backups and upgrades.

@@ -37,7 +37,6 @@ a section whose module is off on the server is not shown at all.
 |---|---|---|
 | Dashboard | any | see index counters, the last sync, which modules are available to you, and which clients called recently |
 | Knowledge base | `kb-read` | search by meaning or by exact pattern, open a page; with `kb-write` also create, edit and archive pages |
-| Vault | `vault` | list namespaces and entries, show or copy a value, add or change an entry, see the version history and restore one, delete, grant or revoke a user's access to a namespace |
 | Files | `dist` | see the file bundles you may sync, with revision, size and the manifest of each file |
 | Rules | `agent-config` | the rules an agent receives for a host (rendered, with its size against the 12k advice); admins also edit the shared rules and the host notes, and preview the render per host |
 | Skills | `agent-config` | the skills you may use with their trigger and audience; show one with its files; with `agent-config-write` create, edit, add reference files and archive (a non-admin's skills are private to them; admins set the audience) |
@@ -62,9 +61,9 @@ command line. It also offers "Copy as curl", which gives the equivalent REST req
   data, so a value cannot inject script.
 - A pasted token never goes into a URL, a cookie or local storage. An OpenID Connect session lives in a
   signed HttpOnly cookie that scripts cannot read.
-- A vault value is displayed only after you press Show, and is wiped when the box closes, which it does by itself after 30 seconds.
-- Put the GUI on the same hosts as the rest of the service. To keep the vault and the user
-  management off a public route, set `VAULT_HOSTS` and `ADMIN_HOSTS`; the GUI's calls are
+- A newly issued token is displayed only once, and the GUI asks you to store it before closing the dialog.
+- Put the GUI on the same hosts as the rest of the service. To keep the kb mirror and the user
+  management off a public route, set `MIRROR_HOSTS` and `ADMIN_HOSTS`; the GUI's calls are
   refused there like any other.
 
 Set `UI_ENABLED=false` to remove the GUI entirely; `/ui` then returns 404 and nothing else
