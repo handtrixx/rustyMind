@@ -30,8 +30,8 @@
 //!   archive <id> --superseded-by X [--repo R]
 //!   scan [--body T | --body-file F | stdin]
 //!   cleanup | grep <pattern> [--collection C] [-i] [--max N] [--include-archived]
-//!   users | users set <name> [--admin|--no-admin] [--operator|--no-operator] [--host H] [--collections a,b] [--write-repos a,b] [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y]
-//!   users rotate <name> | users delete <name>
+//!   users | users set <name> [--admin|--no-admin] [--operator|--no-operator] [--host H] [--collections a,b] [--write-repos a,b] [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y] [--root-url PATH] [--add-keys N]
+//!   users rotate <name> (legacy token only) | users delete <name>
 //!   elevate list | elevate <user> --minutes N [--note T] | elevate end [<user>]   (time-boxed change rights for an operator)
 //!   audit [--limit N] [--user U] [--action A] | config
 //!   config list | config get <KEY> | config set <KEY> <VALUE> | config unset <KEY>   (run-time settings, kept in the settings file)
@@ -66,7 +66,8 @@ files:  bundles [<bundle>] | sync <bundle> --to DIR [--dry-run] [--delete]
 more:   me | modules | tools [--module M] | grep <pattern> [-i] [--collection C] [--max N]
         call <tool> [--json OBJ | --arg key=value ...] [--module M]  (any tool)
         users | users set <name> [--admin|--no-admin] [--operator|--no-operator] [--host H] [--collections a,b] [--write-repos a,b]
-        [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y] | users rotate <name> | users delete <name> | audit [--limit N]
+        [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y] [--root-url PATH] [--add-keys N]
+        | users rotate <name> (legacy token only) | users delete <name> | audit [--limit N]
         [--user U] [--action A] | config | config list|get <KEY>|set <KEY> <VALUE>|unset <KEY>
         | elevate list | elevate <user> --minutes N [--note T] | elevate end [<user>]
 

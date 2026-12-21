@@ -245,7 +245,7 @@ impl RustyMind {
 #[tool_router(router = admin_tool_router, vis = "pub(crate)")]
 impl RustyMind {
     #[tool(
-        description = "List users with their scopes, modules and a token fingerprint (never the token), and whether the registry file is writable (admin only)."
+        description = "List users with their scopes, modules and fingerprints of every accepted key (never a key), and whether the registry file is writable (admin only)."
     )]
     pub(crate) async fn admin_users(&self, McpExtension(parts): McpExtension<Parts>) -> String {
         let principal = match principal_of(&parts) {
@@ -263,7 +263,7 @@ impl RustyMind {
     }
 
     #[tool(
-        description = "Create a user or change an existing one's scopes (admin only). A new user's token is returned ONCE in this response and is not shown again. Refuses to leave the registry without an admin."
+        description = "Create a user or change an existing one's scopes and optional HTTP/MCP root (admin only). A new user's token and any requested additional keys are returned ONCE and are not shown again. Refuses duplicate roots/keys and leaving the registry without an admin."
     )]
     pub(crate) async fn admin_user_set(
         &self,
@@ -369,7 +369,7 @@ impl RustyMind {
     }
 
     #[tool(
-        description = "Rotate a user's token (admin only): replace the token in the users registry and return the new token ONCE. The old token stops working immediately."
+        description = "Rotate a user's legacy token (admin only): replace the token in the users registry and return the new token ONCE. The old legacy token stops working immediately; additional keys are not revoked."
     )]
     pub(crate) async fn admin_user_rotate(
         &self,
@@ -393,7 +393,7 @@ impl RustyMind {
         self.audit
             .audit_action(&principal.name, "user-rotate", &p.name);
         json!({"name": p.name, "token": new_token,
-               "note": "store this token now; the old one no longer works"})
+               "note": "store this legacy token now; the old legacy token no longer works; additional keys are unchanged"})
         .to_string()
     }
 
