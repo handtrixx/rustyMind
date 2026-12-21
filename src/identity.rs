@@ -21,7 +21,15 @@ use tokio::sync::Mutex;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserEntry {
     pub name: String,
+    /// Legacy single key. New entries may use `keys` instead.
+    #[serde(default)]
     pub token: String,
+    /// Additional keys belonging to the same user. Every key resolves to this entry.
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// Optional HTTP/MCP root path, for example `/mcp/niklas`. Empty keeps legacy routing.
+    #[serde(default)]
+    pub root_url: String,
     /// Read scope: collection (repo) names. Empty = every configured repo.
     #[serde(default)]
     pub collections: Vec<String>,
@@ -65,6 +73,8 @@ pub struct Principal {
     pub bundles: Vec<String>,
     pub operator: bool,
     pub host: String,
+    /// Optional HTTP/MCP root path assigned to this user.
+    pub root_url: String,
 }
 
 impl Principal {
@@ -112,6 +122,7 @@ fn principal_of_entry(entry: &UserEntry) -> Principal {
         bundles: entry.bundles.clone(),
         operator: entry.operator,
         host: entry.host.clone(),
+        root_url: entry.root_url.clone(),
     }
 }
 
@@ -128,7 +139,10 @@ pub struct UserView {
     pub oidc: Vec<String>,
     pub operator: bool,
     pub host: String,
+    pub root_url: String,
     pub token_fp: String,
+    /// Fingerprints of every accepted key, never the keys themselves.
+    pub key_fps: Vec<String>,
 }
 
 /// Fields to create or change. `None` leaves an existing value alone (a new user gets
@@ -152,6 +166,9 @@ pub struct UserSpec {
     pub operator: Option<bool>,
     #[serde(default)]
     pub host: Option<String>,
+    /// Optional HTTP/MCP root path. Empty clears a previously assigned root.
+    #[serde(default)]
+    pub root_url: Option<String>,
 }
 
 /// A host name: letters, digits, `.`, `_`, `-` (it names a file under `hosts/`), at most 64.
@@ -187,6 +204,35 @@ pub fn valid_user_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+/// Root URLs are absolute, simple HTTP paths without query/fragment or traversal.
+/// Empty is reserved for legacy users and is handled separately.
+pub fn valid_root_url(root: &str) -> bool {
+    !root.is_empty()
+        && root.len() <= 256
+        && root.starts_with('/')
+        && root[1..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+}
+
+impl UserEntry {
+    /// All accepted keys: the legacy token first, then any additional keys.
+    fn accepted_keys(&self) -> Vec<&str> {
+        let legacy = (!self.token.is_empty()).then_some(self.token.as_str());
+        legacy
+            .into_iter()
+            .chain(self.keys.iter().map(String::as_str))
+            .collect()
+    }
+
+    fn primary_key(&self) -> &str {
+        self.keys
+            .first()
+            .map(String::as_str)
+            .unwrap_or(self.token.as_str())
+    }
+}
+
 /// The registry file: {"users": [ {name, token, collections, write_repos, admin}, ... ]}
 #[derive(Debug, Deserialize)]
 struct RegistryFile {
@@ -217,19 +263,34 @@ impl Registry {
             match std::fs::read_to_string(&self.path) {
                 Ok(content) => match serde_json::from_str::<RegistryFile>(&content) {
                     Ok(file) => {
-                        // Reject duplicate names and duplicate tokens (fail closed).
+                        // Reject duplicate names, keys and root URLs (fail closed).
                         let mut names: Vec<&str> = Vec::new();
-                        let mut tokens: Vec<&str> = Vec::new();
+                        let mut keys: Vec<&str> = Vec::new();
+                        let mut roots: Vec<&str> = Vec::new();
                         let mut ok = true;
                         for u in &file.users {
                             if names.contains(&u.name.as_str())
-                                || tokens.contains(&u.token.as_str())
+                                || (!u.root_url.is_empty()
+                                    && (!valid_root_url(&u.root_url)
+                                        || roots.contains(&u.root_url.as_str())))
                             {
                                 ok = false;
                                 break;
                             }
-                            names.push(&u.name);
-                            tokens.push(&u.token);
+                            for key in u.accepted_keys() {
+                                if keys.contains(&key) {
+                                    ok = false;
+                                    break;
+                                }
+                                keys.push(key);
+                            }
+                            if !ok {
+                                break;
+                            }
+                            names.push(u.name.as_str());
+                            if !u.root_url.is_empty() {
+                                roots.push(u.root_url.as_str());
+                            }
                         }
                         for u in &file.users {
                             if let Err(e) = modules::parse_list(&u.modules) {
@@ -245,7 +306,7 @@ impl Registry {
                             state.1 = file.users;
                         } else {
                             tracing::error!(
-                                "users file {}: duplicate name/token - keeping previous state",
+                                "users file {}: duplicate name/key/root or invalid root - keeping previous state",
                                 self.path
                             );
                         }
@@ -283,17 +344,27 @@ impl Registry {
         self.entries()
             .await
             .into_iter()
-            .map(|u| UserView {
-                token_fp: token_fingerprint(&u.token),
-                name: u.name,
-                admin: u.admin,
-                collections: u.collections,
-                write_repos: u.write_repos,
-                modules: u.modules,
-                bundles: u.bundles,
-                oidc: u.oidc,
-                operator: u.operator,
-                host: u.host,
+            .map(|u| {
+                let key_fps = u
+                    .accepted_keys()
+                    .into_iter()
+                    .map(token_fingerprint)
+                    .collect();
+                let token_fp = token_fingerprint(u.primary_key());
+                UserView {
+                    token_fp,
+                    key_fps,
+                    name: u.name,
+                    admin: u.admin,
+                    collections: u.collections,
+                    write_repos: u.write_repos,
+                    modules: u.modules,
+                    bundles: u.bundles,
+                    oidc: u.oidc,
+                    operator: u.operator,
+                    host: u.host,
+                    root_url: u.root_url,
+                }
             })
             .collect()
     }
@@ -337,6 +408,13 @@ impl Registry {
             if !valid_host_name(h) {
                 return Err(format!(
                     "host {h:?}: use letters, digits, '.', '_' or '-' (at most 64)"
+                ));
+            }
+        }
+        if let Some(root) = &spec.root_url {
+            if !root.is_empty() && !valid_root_url(root) {
+                return Err(format!(
+                    "root URL {root:?} is not a simple absolute HTTP path"
                 ));
             }
         }
@@ -386,6 +464,9 @@ impl Registry {
                 if let Some(h) = spec.host {
                     u.host = h;
                 }
+                if let Some(root) = spec.root_url {
+                    u.root_url = root;
+                }
             }
             None => {
                 created = true;
@@ -402,6 +483,8 @@ impl Registry {
                     oidc: spec.oidc.unwrap_or_default(),
                     operator: spec.operator.unwrap_or(false),
                     host: spec.host.unwrap_or_default(),
+                    keys: vec![],
+                    root_url: spec.root_url.unwrap_or_default(),
                 });
             }
         }
@@ -430,6 +513,40 @@ impl Registry {
         Ok(true)
     }
 
+    /// Issue additional keys for an existing user. The keys are returned once and are never logged.
+    pub async fn add_keys(&self, name: &str, count: usize) -> Result<Vec<String>, String> {
+        if count == 0 || count > 16 {
+            return Err("add_keys must be between 1 and 16".into());
+        }
+        self.entries().await;
+        let mut state = self.state.lock().await;
+        let mut users = state.1.clone();
+        let index = users
+            .iter()
+            .position(|u| u.name == name)
+            .ok_or_else(|| format!("no such user {name:?}"))?;
+        let existing: Vec<String> = users
+            .iter()
+            .flat_map(|u| {
+                u.accepted_keys()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut added = Vec::new();
+        for _ in 0..count {
+            let key = generate_token();
+            if existing.contains(&key) || added.contains(&key) {
+                return Err("generated a duplicate key; nothing changed".into());
+            }
+            added.push(key);
+        }
+        users[index].keys.extend(added.iter().cloned());
+        self.persist(&mut state, users)?;
+        Ok(added)
+    }
+
     /// Swap a user's token. The old token stops working as soon as the registry is persisted.
     pub async fn replace_token(&self, name: &str, new_token: &str) -> Result<(), String> {
         self.entries().await;
@@ -450,7 +567,10 @@ impl Registry {
         }
         let presented_bytes = presented.as_bytes();
         for entry in self.entries().await {
-            let matched = bool::from(entry.token.as_bytes().ct_eq(presented_bytes));
+            let matched = entry
+                .accepted_keys()
+                .into_iter()
+                .any(|key| bool::from(key.as_bytes().ct_eq(presented_bytes)));
             if matched {
                 return Some(principal_of_entry(&entry));
             }
@@ -542,6 +662,7 @@ mod tests {
             bundles: vec![],
             operator: false,
             host: String::new(),
+            root_url: String::new(),
         }
     }
 
@@ -636,6 +757,63 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[tokio::test]
+    async fn registry_supports_multiple_keys_and_root_isolation() {
+        let dir = std::env::temp_dir().join(format!("rm-identity-roots-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("users.json");
+        let original = r#"{"users":[
+            {"name":"niklas","token":"niklas-old","keys":["niklas-agent"],"root_url":"/mcp/niklas","admin":true},
+            {"name":"tutku","keys":["tutku-key"],"root_url":"/mcp/tutku"}
+        ]}"#;
+        std::fs::write(&path, original).unwrap();
+        let reg = Registry::new(path.to_str().unwrap());
+        for key in ["niklas-old", "niklas-agent"] {
+            let p = reg.resolve(key).await.expect("either key resolves");
+            assert_eq!(p.name, "niklas");
+            assert_eq!(p.root_url, "/mcp/niklas");
+        }
+        let p = reg.resolve("tutku-key").await.expect("tutku key resolves");
+        assert_eq!(p.name, "tutku");
+        assert_eq!(p.root_url, "/mcp/tutku");
+        assert!(reg.resolve("wrong").await.is_none());
+        let listing = serde_json::to_string(&reg.list_users().await).unwrap();
+        assert!(listing.contains("/mcp/niklas"));
+        assert!(listing.contains("key_fps"));
+        assert!(!listing.contains("niklas-agent"));
+
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::write(
+            &path,
+            r#"{"users":[
+                {"name":"niklas","token":"niklas-old","keys":["niklas-agent"],"root_url":"/mcp/niklas","admin":true},
+                {"name":"tutku","keys":["tutku-key"],"root_url":"/mcp/tutku"},
+                {"name":"mallory","keys":["niklas-agent"]}
+            ]}"#,
+        )
+        .unwrap();
+        filetime_bump(&path, base + std::time::Duration::from_secs(5));
+        assert!(
+            reg.resolve("niklas-old").await.is_some(),
+            "duplicate key keeps previous state"
+        );
+
+        std::fs::write(
+            &path,
+            r#"{"users":[
+                {"name":"niklas","token":"niklas-old","keys":["niklas-agent"],"root_url":"/mcp/niklas","admin":true},
+                {"name":"tutku","keys":["tutku-key"],"root_url":"relative"}
+            ]}"#,
+        )
+        .unwrap();
+        filetime_bump(&path, base + std::time::Duration::from_secs(10));
+        assert!(
+            reg.resolve("tutku-key").await.is_some(),
+            "invalid root keeps previous state"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     fn filetime_bump(path: &std::path::Path, t: std::time::SystemTime) {
         // `touch -d @<epoch>` - File::set_modified is not stable on this toolchain.
         let secs = t.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
@@ -713,6 +891,40 @@ mod admin_tests {
         // the file is valid JSON a restart would read back
         let reread = Registry::new(dir.join("users.json").to_str().unwrap());
         assert_eq!(reread.resolve(&token).await.unwrap().name, "ci");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn add_keys_issues_multiple_keys_and_validates_roots() {
+        let (reg, dir) = temp_registry("add-keys", ONE_ADMIN);
+        let keys = reg.add_keys("root", 2).await.unwrap();
+        assert_eq!(keys.len(), 2);
+        for key in &keys {
+            assert_eq!(key.len(), 64);
+            let p = reg.resolve(key).await.unwrap();
+            assert_eq!(p.name, "root");
+        }
+        let listing = serde_json::to_string(&reg.list_users().await).unwrap();
+        assert!(!listing.contains(&keys[0]) && !listing.contains(&keys[1]));
+        assert!(reg.add_keys("root", 0).await.is_err());
+        assert!(reg.add_keys("root", 17).await.is_err());
+        reg.set_user(UserSpec {
+            name: "root".into(),
+            root_url: Some("/mcp/root".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let p = reg.resolve("root-token-0123456789").await.unwrap();
+        assert_eq!(p.root_url, "/mcp/root");
+        assert!(reg
+            .set_user(UserSpec {
+                name: "root".into(),
+                root_url: Some("relative".into()),
+                ..Default::default()
+            })
+            .await
+            .is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 

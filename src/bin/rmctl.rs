@@ -272,13 +272,22 @@ async fn rest_get(
 /// A freshly issued token is printed ONCE, on its own line, to stdout; everything else
 /// goes to stderr, so `TOKEN=$(rmctl users set ci --modules kb-read)` captures only the token.
 fn print_issued_token(v: &Value) {
+    let mut issued = false;
     if let Some(t) = v["token"].as_str() {
         eprintln!(
             "user {}: token issued once, store it now",
             v["name"].as_str().unwrap_or("")
         );
         println!("{t}");
-    } else {
+        issued = true;
+    }
+    if let Some(keys) = v["added_keys"].as_array() {
+        for key in keys.iter().filter_map(|k| k.as_str()) {
+            println!("{key}");
+            issued = true;
+        }
+    }
+    if !issued {
         emit(v);
     }
 }
@@ -697,6 +706,15 @@ async fn run(
                     }
                     if let Some(h) = extract(&mut args, "--host") {
                         body["host"] = json!(h);
+                    }
+                    if let Some(root) = extract(&mut args, "--root-url") {
+                        body["root_url"] = json!(root);
+                    }
+                    if let Some(count) = extract(&mut args, "--add-keys") {
+                        let count = count
+                            .parse::<usize>()
+                            .map_err(|_| "usage: --add-keys requires a number")?;
+                        body["add_keys"] = json!(count);
                     }
                     for (flag, key) in [
                         ("--collections", "collections"),

@@ -599,6 +599,7 @@ mod tests {
             bundles: vec![],
             operator: false,
             host: host.into(),
+            root_url: String::new(),
         }
     }
 

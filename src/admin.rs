@@ -45,6 +45,12 @@ pub struct UserSetParams {
     /// that `rules_get` returns with the shared rules. Empty text removes the binding.
     #[serde(default)]
     pub host: Option<String>,
+    /// Optional HTTP/MCP root path assigned to this user.
+    #[serde(default)]
+    pub root_url: Option<String>,
+    /// Issue this many additional keys for the user. Keys are returned once.
+    #[serde(default)]
+    pub add_keys: Option<usize>,
 }
 
 #[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -273,7 +279,13 @@ impl RustyMind {
             Err(e) => return error_json(&e),
         };
         if power == Power::Limited {
-            if p.admin.is_some() || p.operator.is_some() || p.oidc.is_some() || p.host.is_some() {
+            if p.admin.is_some()
+                || p.operator.is_some()
+                || p.oidc.is_some()
+                || p.host.is_some()
+                || p.root_url.is_some()
+                || p.add_keys.is_some()
+            {
                 return error_json("an operator or an elevation cannot change the admin or operator flag, the host binding or the OIDC identities of a user; an administrator does that in a signed-in session");
             }
             let existing = self
@@ -304,6 +316,12 @@ impl RustyMind {
                 ));
             }
         }
+        let add_keys = p.add_keys;
+        if let Some(count) = add_keys {
+            if count == 0 || count > 16 {
+                return error_json("add_keys must be between 1 and 16");
+            }
+        }
         let name = p.name.clone();
         let spec = UserSpec {
             name: p.name,
@@ -315,22 +333,39 @@ impl RustyMind {
             oidc: p.oidc,
             operator: p.operator,
             host: p.host,
+            root_url: p.root_url,
         };
-        match self.registry.set_user(spec).await {
-            Ok(Some(token)) => {
-                self.audit
-                    .audit_action(&principal.name, "user-create", &name);
-                json!({"created": true, "name": name, "token": token,
-                       "note": "store this token now; it cannot be shown again"})
-                .to_string()
-            }
-            Ok(None) => {
-                self.audit
-                    .audit_action(&principal.name, "user-update", &name);
-                json!({"created": false, "name": name}).to_string()
-            }
-            Err(e) => error_json(&e),
+        let created = match self.registry.set_user(spec).await {
+            Ok(token) => token,
+            Err(e) => return error_json(&e),
+        };
+        let added = match add_keys {
+            Some(count) => match self.registry.add_keys(&name, count).await {
+                Ok(keys) => keys,
+                Err(e) => return error_json(&e),
+            },
+            None => Vec::new(),
+        };
+        self.audit.audit_action(
+            &principal.name,
+            if created.is_some() {
+                "user-create"
+            } else {
+                "user-update"
+            },
+            &name,
+        );
+        let mut response = json!({"created": created.is_some(), "name": name});
+        if let Some(token) = created {
+            response["token"] = json!(token);
         }
+        if !added.is_empty() {
+            response["added_keys"] = json!(added);
+        }
+        if response.get("token").is_some() || response.get("added_keys").is_some() {
+            response["note"] = json!("store issued keys now; they cannot be shown again");
+        }
+        response.to_string()
     }
 
     #[tool(

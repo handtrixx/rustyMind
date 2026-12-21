@@ -895,6 +895,8 @@ mod tests {
             oidc: oidc.iter().map(|s| s.to_string()).collect(),
             operator: false,
             host: String::new(),
+            keys: vec![],
+            root_url: String::new(),
         }
     }
 

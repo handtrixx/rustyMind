@@ -82,6 +82,18 @@ fn bearer(req: &Request) -> &str {
         .unwrap_or("")
 }
 
+/// Root-bound users may use only their assigned MCP root (or a subpath below it).
+/// Legacy users and non-MCP REST routes keep the existing behavior.
+fn root_path_allowed(root_url: &str, path: &str, mcp_path: &str) -> bool {
+    if root_url.is_empty() || !path.starts_with(mcp_path) {
+        return true;
+    }
+    path == root_url
+        || path
+            .strip_prefix(root_url)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Auth for everything except /healthz and /auth/*: host allowlist, the failed-auth limiter,
 /// then a bearer token from the users registry or - on `/v1/*` only - an OIDC session cookie.
 /// On success the principal goes into the request extensions (REST handlers and the MCP
@@ -112,6 +124,10 @@ async fn auth_middleware(State(state): State<Arc<AppState>>, req: Request, next:
     }
     match state.registry.resolve(&presented).await {
         Some(p) => {
+            if !root_path_allowed(&p.root_url, req.uri().path(), &state.server.cfg.mcp_path) {
+                state.limiter.record(&ip);
+                return unauthorized_response();
+            }
             // One access line per authenticated request (principal name, never the
             // token) + a persistent last-seen record, so "who still uses this token"
             // can be answered after the container log has rotated.
@@ -908,6 +924,62 @@ async fn main() -> anyhow::Result<()> {
         );
         protected = protected.route_service(&format!("{}/{}", cfg.mcp_path, m.name()), svc);
     }
+
+    // Root-bound users get their own MCP routes. Route changes require a restart;
+    // legacy users without root_url keep the routes above unchanged.
+    let root_urls = server
+        .registry
+        .snapshot()
+        .await
+        .into_iter()
+        .filter_map(|u| {
+            if u.root_url.is_empty() {
+                None
+            } else {
+                Some(u.root_url)
+            }
+        })
+        .collect::<Vec<_>>();
+    let mcp_prefix = format!("{}/", cfg.mcp_path);
+    let mut reserved = std::collections::HashSet::new();
+    reserved.insert(cfg.mcp_path.clone());
+    for m in cfg
+        .modules
+        .iter()
+        .copied()
+        .filter(|m| *m != modules::Module::Vault)
+    {
+        reserved.insert(format!("{}/{}", cfg.mcp_path, m.name()));
+    }
+    for root_url in root_urls {
+        if !root_url.starts_with(&mcp_prefix) {
+            return Err(anyhow::anyhow!(
+                "user root URL {root_url} is outside MCP path {}",
+                cfg.mcp_path
+            ));
+        }
+        if reserved.contains(&root_url) {
+            return Err(anyhow::anyhow!(
+                "user root URL {root_url} conflicts with an existing MCP route"
+            ));
+        }
+        let scoped = {
+            let mut s = server.clone();
+            s.scope = None;
+            s
+        };
+        let svc = StreamableHttpService::new(
+            move || Ok::<_, std::io::Error>(scoped.clone()),
+            LocalSessionManager::default().into(),
+            StreamableHttpServerConfig::default()
+                .with_legacy_session_mode(false)
+                .with_json_response(true)
+                .with_allowed_hosts(cfg.allowed_hosts.clone()),
+        );
+        protected = protected.route_service(&root_url, svc);
+        reserved.insert(root_url);
+    }
+
     let auth_routes = Router::new()
         .route("/auth/status", get(auth_status))
         .route("/auth/login", get(auth_login))
@@ -1002,5 +1074,19 @@ mod tests {
         assert_eq!(client_ip(&from("127.0.0.1", None), &trusted), "127.0.0.1");
         let bare = Request::builder().body(axum::body::Body::empty()).unwrap();
         assert_eq!(client_ip(&bare, &trusted), "-");
+    }
+
+    #[test]
+    fn root_paths_are_isolated_without_blocking_legacy_routes() {
+        assert!(root_path_allowed("/mcp/niklas", "/mcp/niklas", "/mcp"));
+        assert!(root_path_allowed(
+            "/mcp/niklas",
+            "/mcp/niklas/kb-read",
+            "/mcp"
+        ));
+        assert!(!root_path_allowed("/mcp/niklas", "/mcp/tutku", "/mcp"));
+        assert!(!root_path_allowed("/mcp/niklas", "/mcp", "/mcp"));
+        assert!(root_path_allowed("", "/mcp", "/mcp"));
+        assert!(root_path_allowed("/mcp/niklas", "/v1/me", "/mcp"));
     }
 }
