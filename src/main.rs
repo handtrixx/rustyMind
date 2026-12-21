@@ -85,8 +85,27 @@ fn bearer(req: &Request) -> &str {
 /// Root-bound users may use only their assigned MCP root (or a subpath below it).
 /// Legacy users and non-MCP REST routes keep the existing behavior.
 fn root_path_allowed(root_url: &str, path: &str, mcp_path: &str) -> bool {
-    if root_url.is_empty() || !path.starts_with(mcp_path) {
+    if root_url.is_empty() {
         return true;
+    }
+    let in_mcp = path == mcp_path
+        || path
+            .strip_prefix(mcp_path)
+            .is_some_and(|rest| rest.starts_with('/'));
+    if !in_mcp {
+        return true;
+    }
+    // Root-bound MCP paths are canonical ASCII paths. Reject traversal,
+    // repeated separators, and encoded path tricks before routing.
+    if path.contains('%') {
+        return false;
+    }
+    let without_trailing_slash = path.strip_suffix('/').unwrap_or(path);
+    if without_trailing_slash[1..]
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return false;
     }
     path == root_url
         || path
@@ -1088,5 +1107,21 @@ mod tests {
         assert!(!root_path_allowed("/mcp/niklas", "/mcp", "/mcp"));
         assert!(root_path_allowed("", "/mcp", "/mcp"));
         assert!(root_path_allowed("/mcp/niklas", "/v1/me", "/mcp"));
+        assert!(root_path_allowed("/mcp/niklas", "/mcpfoo", "/mcp"));
+        assert!(!root_path_allowed(
+            "/mcp/niklas",
+            "/mcp/niklas/../tutku",
+            "/mcp"
+        ));
+        assert!(!root_path_allowed(
+            "/mcp/niklas",
+            "/mcp/niklas//kb-read",
+            "/mcp"
+        ));
+        assert!(!root_path_allowed(
+            "/mcp/niklas",
+            "/mcp/niklas/%2e%2e/tutku",
+            "/mcp"
+        ));
     }
 }

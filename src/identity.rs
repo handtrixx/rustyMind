@@ -207,12 +207,17 @@ pub fn valid_user_name(name: &str) -> bool {
 /// Root URLs are absolute, simple HTTP paths without query/fragment or traversal.
 /// Empty is reserved for legacy users and is handled separately.
 pub fn valid_root_url(root: &str) -> bool {
-    !root.is_empty()
-        && root.len() <= 256
-        && root.starts_with('/')
-        && root[1..]
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+    if root.is_empty() || root.len() > 256 || !root.starts_with('/') || root.ends_with('/') {
+        return false;
+    }
+    root[1..].split('/').all(|segment| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    })
 }
 
 impl UserEntry {
@@ -231,6 +236,45 @@ impl UserEntry {
             .map(String::as_str)
             .unwrap_or(self.token.as_str())
     }
+}
+
+/// Validate the complete registry before loading or persisting it. In particular,
+/// updates must not be able to create duplicate roots or keys that a reload would reject.
+fn validate_registry_entries(users: &[UserEntry]) -> Result<(), String> {
+    let mut names: Vec<&str> = Vec::new();
+    let mut keys: Vec<&str> = Vec::new();
+    let mut roots: Vec<&str> = Vec::new();
+    for user in users {
+        if !valid_user_name(&user.name) {
+            return Err(format!("invalid user name {:?}", user.name));
+        }
+        if names.contains(&user.name.as_str()) {
+            return Err(format!("duplicate user name {:?}", user.name));
+        }
+        if !user.root_url.is_empty() {
+            if !valid_root_url(&user.root_url) {
+                return Err(format!("invalid root URL {:?}", user.root_url));
+            }
+            if roots.contains(&user.root_url.as_str()) {
+                return Err(format!("duplicate root URL {:?}", user.root_url));
+            }
+            roots.push(user.root_url.as_str());
+        }
+        for key in user.accepted_keys() {
+            if key.is_empty() {
+                return Err(format!("user {:?} has an empty key", user.name));
+            }
+            if keys.contains(&key) {
+                return Err(format!("duplicate key for user {:?}", user.name));
+            }
+            keys.push(key);
+        }
+        names.push(user.name.as_str());
+    }
+    for user in users {
+        modules::parse_list(&user.modules)?;
+    }
+    Ok(())
 }
 
 /// The registry file: {"users": [ {name, token, collections, write_repos, admin}, ... ]}
@@ -262,55 +306,13 @@ impl Registry {
         if mtime != state.0 {
             match std::fs::read_to_string(&self.path) {
                 Ok(content) => match serde_json::from_str::<RegistryFile>(&content) {
-                    Ok(file) => {
-                        // Reject duplicate names, keys and root URLs (fail closed).
-                        let mut names: Vec<&str> = Vec::new();
-                        let mut keys: Vec<&str> = Vec::new();
-                        let mut roots: Vec<&str> = Vec::new();
-                        let mut ok = true;
-                        for u in &file.users {
-                            if names.contains(&u.name.as_str())
-                                || (!u.root_url.is_empty()
-                                    && (!valid_root_url(&u.root_url)
-                                        || roots.contains(&u.root_url.as_str())))
-                            {
-                                ok = false;
-                                break;
-                            }
-                            for key in u.accepted_keys() {
-                                if keys.contains(&key) {
-                                    ok = false;
-                                    break;
-                                }
-                                keys.push(key);
-                            }
-                            if !ok {
-                                break;
-                            }
-                            names.push(u.name.as_str());
-                            if !u.root_url.is_empty() {
-                                roots.push(u.root_url.as_str());
-                            }
-                        }
-                        for u in &file.users {
-                            if let Err(e) = modules::parse_list(&u.modules) {
-                                tracing::error!(
-                                    "users file {}: user {:?}: {e} - keeping previous state",
-                                    self.path,
-                                    u.name
-                                );
-                                ok = false;
-                            }
-                        }
-                        if ok {
-                            state.1 = file.users;
-                        } else {
-                            tracing::error!(
-                                "users file {}: duplicate name/key/root or invalid root - keeping previous state",
-                                self.path
-                            );
-                        }
-                    }
+                    Ok(file) => match validate_registry_entries(&file.users) {
+                        Ok(()) => state.1 = file.users,
+                        Err(e) => tracing::error!(
+                            "users file {}: {e} - keeping previous state",
+                            self.path
+                        ),
+                    },
                     Err(e) => {
                         tracing::error!(
                             "users file {} unparsable ({e}) - keeping previous state",
@@ -488,6 +490,7 @@ impl Registry {
                 });
             }
         }
+        validate_registry_entries(&users)?;
         if !users.iter().any(|u| u.admin) {
             return Err("refusing: the registry must keep at least one admin".into());
         }
@@ -543,12 +546,16 @@ impl Registry {
             added.push(key);
         }
         users[index].keys.extend(added.iter().cloned());
+        validate_registry_entries(&users)?;
         self.persist(&mut state, users)?;
         Ok(added)
     }
 
     /// Swap a user's token. The old token stops working as soon as the registry is persisted.
     pub async fn replace_token(&self, name: &str, new_token: &str) -> Result<(), String> {
+        if new_token.is_empty() {
+            return Err("token must not be empty".into());
+        }
         self.entries().await;
         let mut state = self.state.lock().await;
         let mut users = state.1.clone();
@@ -556,6 +563,7 @@ impl Registry {
             return Err(format!("no such user {name:?}"));
         };
         u.token = new_token.to_string();
+        validate_registry_entries(&users)?;
         self.persist(&mut state, users)
     }
 
@@ -713,6 +721,23 @@ mod tests {
         assert_eq!(doc_repo("git:acme/kb-main:kb/x.md"), Some("acme/kb-main"));
         assert_eq!(doc_repo("wiki:42"), None);
         assert_eq!(doc_repo("nonsense"), None);
+    }
+
+    #[test]
+    fn root_urls_reject_traversal_and_noncanonical_paths() {
+        for bad in [
+            "/mcp/niklas/../tutku",
+            "/mcp//niklas",
+            "/mcp/niklas/.",
+            "/mcp/niklas/",
+            "mcp/niklas",
+            "/mcp/niklas?x=1",
+        ] {
+            assert!(!valid_root_url(bad), "accepted {bad:?}");
+        }
+        for good in ["/mcp/niklas", "/mcp/niklas/kb-read", "/mcp/niklas.example"] {
+            assert!(valid_root_url(good), "rejected {good:?}");
+        }
     }
 
     #[tokio::test]
@@ -925,6 +950,49 @@ mod admin_tests {
             })
             .await
             .is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn writes_reject_duplicate_roots_and_keys() {
+        let (reg, dir) = temp_registry("root-writes", ONE_ADMIN);
+        reg.set_user(UserSpec {
+            name: "root".into(),
+            root_url: Some("/mcp/root".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let second_token = reg
+            .set_user(UserSpec {
+                name: "second".into(),
+                root_url: Some("/mcp/second".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reg
+            .set_user(UserSpec {
+                name: "second".into(),
+                root_url: Some("/mcp/root".into()),
+                ..Default::default()
+            })
+            .await
+            .is_err());
+        assert!(reg
+            .set_user(UserSpec {
+                name: "third".into(),
+                root_url: Some("/mcp/root".into()),
+                ..Default::default()
+            })
+            .await
+            .is_err());
+        assert!(reg
+            .replace_token("second", "root-token-0123456789")
+            .await
+            .is_err());
+        assert!(reg.resolve(&second_token).await.is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 
