@@ -40,6 +40,7 @@ has to name what it protects:
   and generic system paths are allowed.
 - **R4 No tracker or planning references.** No ticket ids, work-package or decision
   labels, "decided on <date>" narrative, or references to a private issue tracker.
+  The top-level `roadmap.md` is the sole exception for product roadmap planning.
   Releases are described in `CHANGELOG.md` by version.
 - **R5 Maintainer-specific names.** Names of the maintainer's own machines, internal tools,
   projects and people cannot be recognised by structure, so they are kept in a private

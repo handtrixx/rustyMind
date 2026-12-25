@@ -84,6 +84,8 @@ TRACKER_PATTERNS = [
     (r"\b(?:cutover|go-live)\b[^.\n]{0,40}\b20\d\d-\d\d-\d\d", "dated operations narrative"),
     (r"(?<![A-Za-z0-9#&])(?<!color: )(?<!background: )(?<!border: )#(?!(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b[;,)\s]*(?:$|[;}]))\d{2,4}\b(?=[ ,).:;]|$)", "issue number"),
 ]
+# R4 exemption approved for the public product roadmap only.
+R4_EXEMPT_FILES = {"roadmap.md"}
 # R7
 SECRET_PATTERNS = [
     (r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "private key block"),
@@ -222,7 +224,11 @@ def check_public_safety(root, files, rep, denylist):
             # R4 planning narrative
             for pat, label in TRACKER_PATTERNS:
                 if re.search(pat, line):
-                    if rel.startswith("site/RULES.md") or rel == "tools/site_check.py":
+                    if (
+                        rel.startswith("site/RULES.md")
+                        or rel == "tools/site_check.py"
+                        or rel in R4_EXEMPT_FILES
+                    ):
                         continue
                     rep.add("R4", where, label)
             # R5 private deny-list
@@ -581,6 +587,7 @@ def _bad_tree():
         "README.md": f"Contact {mail}. Token: {tok}. {decided}.\n",
         "compose.prod.yml": "services: {}\n",
         "notes.md": f"See host zephyr-host and the W3 plan. {pw}\n",
+        "roadmap.md": f"Roadmap with {tracker} and {decided}.\n",
         # consumer paths (C8) and the web interface (D6)
         "src/modules.rs": 'pub const MODULES: &[(Module, &str, &str, bool)] = &[\n    (Module::A, "undocumented-module", "x", false),\n];\n',
         "src/ui.rs": "// serves the web interface\n",
@@ -609,6 +616,9 @@ def self_test():
             print(f"  tripped {r}")
         if missing:
             print("SELF-TEST FAILED: rules that did not trip on the bad tree:", ", ".join(sorted(missing)))
+            return 1
+        if any(r == "R4" and where.startswith("roadmap.md:") for r, where, _ in rep.items):
+            print("SELF-TEST FAILED: roadmap.md must be exempt from R4")
             return 1
         # and the reverse: a clean allow-listed snippet must not trip R1-R7
         clean = {"README.md": "Run `docker compose up` and open https://github.com/example/x or http://localhost:8000. Mail: a@example.com. See /data/vault.sqlite3 and 10.0.0.5.\n"}
