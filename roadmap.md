@@ -29,3 +29,18 @@
 
 Evaluate OpenCode first, then compare Pi and fx. Implementation requires
 owner approval.
+
+## Future: browser-based Linux sandbox
+
+**Status:** Early evaluation; no implementation is approved yet.
+
+Evaluate a browser-based virtual Linux sandbox for the web UI. Candidate
+references:
+
+- **Unkernel** — a real Linux kernel compiled to WebAssembly, with browser
+  and Node/TypeScript support. https://github.com/pithings/unkernel
+- **linux-wasm** — WebAssembly architecture support for the Linux kernel.
+  https://github.com/joelseverin/linux-wasm
+
+Before implementation, evaluate guest isolation, filesystem/network access,
+resource limits, persistence, browser compatibility, and licensing.
