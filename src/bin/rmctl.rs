@@ -30,8 +30,8 @@
 //!   archive <id> --superseded-by X [--repo R]
 //!   scan [--body T | --body-file F | stdin]
 //!   cleanup | grep <pattern> [--collection C] [-i] [--max N] [--include-archived]
-//!   users | users set <name> [--admin|--no-admin] [--operator|--no-operator] [--host H] [--collections a,b] [--write-repos a,b] [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y]
-//!   users rotate <name> | users delete <name>
+//!   users | users set <name> [--admin|--no-admin] [--operator|--no-operator] [--host H] [--collections a,b] [--write-repos a,b] [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y] [--root-url PATH] [--add-keys N]
+//!   users rotate <name> (legacy token only) | users delete <name>
 //!   elevate list | elevate <user> --minutes N [--note T] | elevate end [<user>]   (time-boxed change rights for an operator)
 //!   audit [--limit N] [--user U] [--action A] | config
 //!   config list | config get <KEY> | config set <KEY> <VALUE> | config unset <KEY>   (run-time settings, kept in the settings file)
@@ -66,7 +66,8 @@ files:  bundles [<bundle>] | sync <bundle> --to DIR [--dry-run] [--delete]
 more:   me | modules | tools [--module M] | grep <pattern> [-i] [--collection C] [--max N]
         call <tool> [--json OBJ | --arg key=value ...] [--module M]  (any tool)
         users | users set <name> [--admin|--no-admin] [--operator|--no-operator] [--host H] [--collections a,b] [--write-repos a,b]
-        [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y] | users rotate <name> | users delete <name> | audit [--limit N]
+        [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y] [--root-url PATH] [--add-keys N]
+        | users rotate <name> (legacy token only) | users delete <name> | audit [--limit N]
         [--user U] [--action A] | config | config list|get <KEY>|set <KEY> <VALUE>|unset <KEY>
         | elevate list | elevate <user> --minutes N [--note T] | elevate end [<user>]
 
@@ -272,13 +273,22 @@ async fn rest_get(
 /// A freshly issued token is printed ONCE, on its own line, to stdout; everything else
 /// goes to stderr, so `TOKEN=$(rmctl users set ci --modules kb-read)` captures only the token.
 fn print_issued_token(v: &Value) {
+    let mut issued = false;
     if let Some(t) = v["token"].as_str() {
         eprintln!(
             "user {}: token issued once, store it now",
             v["name"].as_str().unwrap_or("")
         );
         println!("{t}");
-    } else {
+        issued = true;
+    }
+    if let Some(keys) = v["added_keys"].as_array() {
+        for key in keys.iter().filter_map(|k| k.as_str()) {
+            println!("{key}");
+            issued = true;
+        }
+    }
+    if !issued {
         emit(v);
     }
 }
@@ -668,7 +678,16 @@ async fn run(
                             } else {
                                 "-"
                             },
-                            u["token_fp"].as_str().unwrap_or(""),
+                            u["key_fps"]
+                                .as_array()
+                                .map(|keys| {
+                                    keys.iter()
+                                        .filter_map(|key| key.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                })
+                                .filter(|fps| !fps.is_empty())
+                                .unwrap_or_else(|| u["token_fp"].as_str().unwrap_or("").to_string()),
                             list("modules", "all"),
                             list("collections", "all"),
                             list("write_repos", "none"),
@@ -697,6 +716,15 @@ async fn run(
                     }
                     if let Some(h) = extract(&mut args, "--host") {
                         body["host"] = json!(h);
+                    }
+                    if let Some(root) = extract(&mut args, "--root-url") {
+                        body["root_url"] = json!(root);
+                    }
+                    if let Some(count) = extract(&mut args, "--add-keys") {
+                        let count = count
+                            .parse::<usize>()
+                            .map_err(|_| "usage: --add-keys requires a number")?;
+                        body["add_keys"] = json!(count);
                     }
                     for (flag, key) in [
                         ("--collections", "collections"),

@@ -550,7 +550,7 @@ async function usersView() {
         h("td", { class: "small", text: u.bundles.length ? u.bundles.join(", ") : "all" }),
         h("td", { class: "small", text: u.host || "-" }),
         h("td", { class: "small", text: u.oidc.length ? u.oidc.join(", ") : "token only" }),
-        h("td", {}, h("code", { text: u.token_fp })),
+        h("td", {}, h("code", { text: u.key_fps && u.key_fps.length ? u.key_fps.join(", ") : u.token_fp })),
         h("td", { class: "actions" }, h("button", { on: { click: () => userDialog(u) } }, "Edit"), " ",
           (u.admin || u.operator) ? h("button", { on: { click: () => elevateDialog(u) } }, "Elevate") : null, " ",
           h("button", { on: { click: () => rotate(u.name) } }, "Rotate token"), " ",

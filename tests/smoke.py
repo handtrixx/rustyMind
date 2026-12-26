@@ -251,6 +251,10 @@ def main():
     syncer = "syncer-" + hashlib.sha256(os.urandom(8)).hexdigest()
     scribe = "scribe-" + hashlib.sha256(os.urandom(8)).hexdigest()
     dual = "dual-" + hashlib.sha256(os.urandom(8)).hexdigest()
+    root_alice = "root-alice-" + hashlib.sha256(os.urandom(8)).hexdigest()
+    root_alice_agent = "root-alice-agent-" + hashlib.sha256(os.urandom(8)).hexdigest()
+    root_alice_second = "root-alice-second-" + hashlib.sha256(os.urandom(8)).hexdigest()
+    root_bob = "root-bob-" + hashlib.sha256(os.urandom(8)).hexdigest()
     try:
         os.makedirs(os.path.join(work, "data"), mode=0o777)
         os.chmod(os.path.join(work, "data"), 0o777)
@@ -262,6 +266,9 @@ def main():
             {"name": "syncer", "token": syncer, "modules": ["dist"], "bundles": ["skills"]},
             {"name": "scribe", "token": scribe, "write_repos": ["acme/kbw"]},
             {"name": "dual", "token": dual, "write_repos": ["acme/kbw", "acme/kbw2"]},
+            {"name": "root-alice", "token": root_alice, "keys": [root_alice_agent, root_alice_second],
+             "root_url": "/mcp/root-alice", "modules": ["kb-read"]},
+            {"name": "root-bob", "keys": [root_bob], "root_url": "/mcp/root-bob", "modules": ["kb-read"]},
         ]}, open(users, "w"))
         os.chmod(users, 0o666)
         sh("docker", "network", "create", net)
@@ -366,6 +373,15 @@ def main():
         ok(all(t in ("semantic_search", "list_memories", "kb_read_page", "kb_browse", "kb_grep", "semantic_status", "kb_cleanup_report") for t in tool_names("/mcp/kb-read", admin)),
            "/mcp/kb-read serves only kb-read tools")
         ok(mcp("/mcp/not-a-module", admin, "tools/list")[0] == 404, "an unknown module endpoint is a 404")
+        root_tools = tool_names("/mcp/root-alice", root_alice)
+        ok(root_tools == tool_names("/mcp/root-alice", root_alice_agent) == tool_names("/mcp/root-alice", root_alice_second),
+           "legacy and additional keys resolve to the same rooted principal")
+        ok(mcp("/mcp/root-bob", root_alice_agent, "tools/list")[0] == 401, "a root user cannot use another user's root")
+        ok(mcp("/mcp/root-alice", root_bob, "tools/list")[0] == 401, "cross-user root denial works in both directions")
+        ok(mcp("/mcp", root_alice_agent, "tools/list")[0] == 401, "a rooted user cannot use legacy /mcp")
+        ok(mcp("/mcp/root-alice/kb-read", root_alice_agent, "tools/list")[0] == 200,
+           "a root serves its MCP subpaths")
+        ok(bool(tool_names("/mcp", admin)), "legacy users retain /mcp")
 
         print("-- modules: enforced on the call, not only hidden")
         r1 = call("/mcp", reader, "kb_new", {"id": "x", "title": "x", "body": "x"})
@@ -396,8 +412,14 @@ def main():
 
         print("-- admin module: users and tokens without editing files")
         st, r = http("POST", "/v1/tools/admin_users", body={})
-        ok(st == 200 and r["writable"] is True and {u["name"] for u in r["users"]} == {"admin", "bob", "reader", "syncer", "scribe", "dual"}, "admin_users lists users, registry writable", (st, r))
+        ok(st == 200 and r["writable"] is True and {u["name"] for u in r["users"]} == {"admin", "bob", "reader", "syncer", "scribe", "dual", "root-alice", "root-bob"}, "admin_users lists users, registry writable", (st, r))
         ok("token" not in json.dumps(r["users"]) or all("token_fp" in u for u in r["users"]), "listing has fingerprints, no tokens")
+        st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "root-alice", "add_keys": 1})
+        added_root_key = (r.get("added_keys") or [""])[0]
+        ok(st == 200 and len(added_root_key) == 64 and tool_names("/mcp/root-alice", added_root_key) == root_tools,
+           "admin user update issues an additional key atomically", (st, {k: v for k, v in r.items() if k != "added_keys"}))
+        st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "nested-root", "root_url": "/mcp/root-alice/child"})
+        ok(st == 400 and "nested" in json.dumps(r), "nested user roots are refused", (st, r))
         st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "ci-bot", "modules": ["kb-read"], "collections": ["acme/kb-main"]})
         ci = r.get("token", "")
         ok(st == 200 and r.get("created") is True and len(ci) == 64, "create a user: token returned once", (st, {k: v for k, v in r.items() if k != "token"}))

@@ -901,6 +901,7 @@ mod module_tests {
             bundles: vec![],
             operator: false,
             host: String::new(),
+            root_url: String::new(),
         }
     }
 

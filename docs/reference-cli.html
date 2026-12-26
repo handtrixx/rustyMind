@@ -56,8 +56,8 @@ Commands:
   archive &lt;id&gt; --superseded-by X [--repo R]
   scan [--body T | --body-file F | stdin]
   cleanup | grep &lt;pattern&gt; [--collection C] [-i] [--max N] [--include-archived]
-  users | users set &lt;name&gt; [--admin|--no-admin] [--operator|--no-operator] [--host H] [--collections a,b] [--write-repos a,b] [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y]
-  users rotate &lt;name&gt; | users delete &lt;name&gt;
+  users | users set &lt;name&gt; [--admin|--no-admin] [--operator|--no-operator] [--host H] [--collections a,b] [--write-repos a,b] [--modules m,n] [--bundles b,c] [--oidc sub:X,email:Y] [--root-url PATH] [--add-keys N]
+  users rotate &lt;name&gt; (legacy token only) | users delete &lt;name&gt;
   elevate list | elevate &lt;user&gt; --minutes N [--note T] | elevate end [&lt;user&gt;]   (time-boxed change rights for an operator)
   audit [--limit N] [--user U] [--action A] | config
   config list | config get &lt;KEY&gt; | config set &lt;KEY&gt; &lt;VALUE&gt; | config unset &lt;KEY&gt;   (run-time settings, kept in the settings file)
