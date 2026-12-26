@@ -162,6 +162,32 @@ impl Git {
         Ok(docs)
     }
 
+    /// Full Markdown pages from one repo, for migration into another backend.
+    /// The tarball is read once and every page is returned with its repository-relative path.
+    pub(crate) async fn repo_markdown(&self, repo: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let Some(raw) = self.tarball(repo).await? else {
+            return Ok(vec![]);
+        };
+        let prefix = format!("{}/", self.cfg.git_prefix.trim_matches('/'));
+        let mut pages = Vec::new();
+        let mut archive = tar::Archive::new(GzDecoder::new(raw.as_slice()));
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            let path = entry.path()?.to_string_lossy().to_string();
+            let path = match path.split_once('/') {
+                Some((_, rest)) => rest.to_string(),
+                None => path,
+            };
+            if !path.ends_with(".md") || !path.starts_with(&prefix) {
+                continue;
+            }
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut text)?;
+            pages.push((path, String::from_utf8_lossy(text.as_bytes()).to_string()));
+        }
+        Ok(pages)
+    }
+
     /// Pages of every configured repo. Errors abort the whole pass (a transient 5xx
     /// must not drop a repo's page set from the index - the indexer deletes what is
     /// no longer listed).

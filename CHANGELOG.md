@@ -10,7 +10,9 @@ All notable changes to rustyMind are listed here, newest first. Versions follow 
   memory mode uses logical collection names and does not require a Gitea connection. The admin-only
   `kb_mirror` tool can optionally export plaintext, Obsidian-compatible Markdown to a dedicated Git
   worktree, with an optional remote push. Encrypted snapshots and plaintext exports are separate
-  persistence paths and need separate backup and access controls.
+  persistence paths and need separate backup and access controls. The same admin-only tool supports
+  an explicit, transactional Gitea import with `operation: "import"`; identical pages are skipped
+  and conflicts require `replace: true`.
 
 ## 0.13.0
 

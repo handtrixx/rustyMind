@@ -2,7 +2,7 @@
 title: Knowledge base
 nav: use
 order: 30
-description: How rustyMind indexes, searches and writes a git-backed Markdown knowledge base.
+description: How rustyMind indexes, searches and writes a Markdown knowledge base with Git or encrypted in-memory storage.
 ---
 # Knowledge base
 
@@ -89,6 +89,13 @@ a dedicated Git worktree under `KB_MIRROR_DIR`. `KB_MIRROR_REMOTE` is optional f
 and can be set to push the worktree. These exports are formatted for Obsidian-compatible tools and
 are **not encrypted**; they are a separate export path, not a substitute for the encrypted snapshot
 or its backup.
+
+For an explicit migration from existing Gitea content, call the same admin-only tool with
+`operation: "import"` (optionally with `repo` and `replace`). It reads full Markdown through the
+Gitea adapter and imports all pages in one encrypted transaction. Identical pages are skipped; a
+conflict fails without changes unless `replace: true` is explicitly set. No import runs at startup,
+and `dry_run` is rejected for import. Production cutover and backup verification are separate
+operator steps.
 
 ## Staleness report
 

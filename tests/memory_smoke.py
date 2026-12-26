@@ -5,11 +5,13 @@ Usage: python3 tests/memory_smoke.py --image rustymind:smoke
 The script creates only temporary containers, a network, and a temporary directory.
 """
 import argparse
+import io
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+import tarfile
 import time
 import urllib.error
 import urllib.request
@@ -60,6 +62,37 @@ def main():
     os.chmod(users, 0o600)
     port = free_port()
     base = f"http://127.0.0.1:{port}"
+    archive_buffer = io.BytesIO()
+    with tarfile.open(fileobj=archive_buffer, mode="w:gz") as archive:
+        content = b"---\ntitle: Imported\n---\nImported body"
+        entry = tarfile.TarInfo("repo-main/kb/imported.md")
+        entry.size = len(content)
+        archive.addfile(entry, io.BytesIO(content))
+    archive_bytes = archive_buffer.getvalue()
+    gitea = name + "-gitea"
+    gitea_archive = os.path.join(work, "gitea.tar.gz")
+    gitea_script = os.path.join(work, "fake_gitea.py")
+    with open(gitea_archive, "wb") as handle:
+        handle.write(archive_bytes)
+    with open(gitea_script, "w") as handle:
+        handle.write('''from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+archive = open("/tmp/gitea.tar.gz", "rb").read()
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/api/v1/repos/acme/kb/archive/"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/gzip")
+            self.send_header("Content-Length", str(len(archive)))
+            self.end_headers()
+            self.wfile.write(archive)
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def log_message(self, *args):
+        pass
+ThreadingHTTPServer(("0.0.0.0", 18000), Handler).serve_forever()
+''')
+
     env = {
         "KB_STORAGE_BACKEND": "memory",
         "KB_MEMORY_PATH": "/data/kb.snapshot",
@@ -67,8 +100,8 @@ def main():
         "GIT_REPOS": "acme/kb",
         "GIT_PREFIX": "kb",
         "GIT_REF": "main",
-        "GITEA_URL": "http://127.0.0.1:1",
-        "GITEA_TOKEN": "",
+        "GITEA_URL": "http://127.0.0.1:18000",
+        "GITEA_TOKEN": "test-token",
         "WRITE_REPOS": "acme/kb",
         "WRITE_GITEA_TOKEN": "",
         "REDIS_URL": f"redis://{redis}:6379/0",
@@ -128,6 +161,14 @@ def main():
                 break
             time.sleep(1)
         start_app(app)
+        run("docker", "run", "-d", "--name", gitea, "--network", f"container:{app}",
+            "-v", f"{gitea_archive}:/tmp/gitea.tar.gz:ro",
+            "-v", f"{gitea_script}:/tmp/server.py:ro",
+            "python:3.12-alpine", "python", "/tmp/server.py")
+        time.sleep(1)
+        gitea_status = run("docker", "ps", "--filter", f"name={gitea}", "--format", "{{.Status}}").stdout.strip()
+        if not gitea_status.startswith("Up"):
+            raise RuntimeError("fake Gitea is not running:\n" + run("docker", "logs", gitea, check=False).stderr)
         status, created = http("POST", "/v1/tools/kb_new", {"id": "hello", "title": "Hello", "body": "ordinary body"})
         ok(status == 200 and created.get("ok") is True, "memory kb_new succeeds", (status, created))
         snapshot = os.path.join(data, "kb.snapshot")
@@ -146,6 +187,16 @@ def main():
         export_file = os.path.join(data, "export", "acme_kb.git", "acme", "kb", "kb", "hello.md")
         export_text = open(export_file).read() if os.path.isfile(export_file) else ""
         ok(export_text.startswith("---\ntitle:") and "second" in export_text and "ARCHIVE:" in export_text, "Git export is plaintext Obsidian-compatible Markdown", (export_file, export_text[:500]))
+        status, refused = http("POST", "/v1/tools/kb_mirror", {"operation": "import", "repo": "acme/kb", "dry_run": True})
+        ok(status == 400 and "dry_run" in str(refused), "import dry_run is refused without a write", (status, refused))
+        status, imported = http("POST", "/v1/tools/kb_mirror", {"operation": "import", "repo": "acme/kb"})
+        ok(status == 200 and imported.get("imported") == 1, "Gitea Markdown import succeeds", (status, imported))
+        status, page = http("POST", "/v1/tools/kb_read_page", {"doc_id": "git:acme/kb:kb/imported.md"})
+        text = page.get("text", "") if isinstance(page, dict) else str(page)
+        ok(status == 200 and "Imported body" in text, "imported page is readable", (status, page))
+        status, again = http("POST", "/v1/tools/kb_mirror", {"operation": "import", "repo": "acme/kb"})
+        ok(status == 200 and again.get("skipped") == 1, "re-import is idempotent", (status, again))
+        run("docker", "rm", "-f", gitea)
         run("docker", "stop", app)
         run("docker", "rm", app)
         start_app(app)
@@ -155,7 +206,7 @@ def main():
         titles = [item.get("title", "") for item in browse.get("pages", [])] if isinstance(browse, dict) else []
         ok(status == 200 and browse_status == 200 and "second" in text and any("ARCHIVE:" in title for title in titles), "restart reloads the encrypted snapshot", (status, page, titles))
     finally:
-        for container in (app, redis):
+        for container in (app, redis, gitea):
             run("docker", "rm", "-f", container, check=False)
         run("docker", "network", "rm", network, check=False)
         shutil.rmtree(work, ignore_errors=True)

@@ -6,7 +6,7 @@
 //! is deliberately separate: it produces plaintext Markdown for Obsidian-compatible tools.
 
 use crate::config::Config;
-use crate::git::{section_text, strip_leading_front_matter, Doc};
+use crate::git::{section_text, strip_leading_front_matter, Doc, Git};
 use crate::header::{header_fields, strip_page_furniture, title_of};
 use crate::scan::scan_text;
 use crate::write::{now_iso, render_page, Writer};
@@ -45,6 +45,13 @@ pub struct MemoryPage {
 struct Snapshot {
     version: u32,
     pages: Vec<MemoryPage>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ImportReport {
+    pub imported: usize,
+    pub skipped: usize,
+    pub replaced: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -548,6 +555,100 @@ impl MemoryKb {
             })
             .collect()
     }
+
+    /// Import pages in one transaction. Identical pages are skipped; conflicting pages fail
+    /// unless `replace` is explicitly enabled. The encrypted snapshot is written once.
+    pub async fn import_pages(
+        &self,
+        pages: Vec<MemoryPage>,
+        replace: bool,
+    ) -> Result<ImportReport> {
+        let mut incoming = Pages::new();
+        for page in pages {
+            anyhow::ensure!(
+                self.collections()
+                    .iter()
+                    .any(|item| item == &page.collection),
+                "collection {:?} is not configured",
+                page.collection
+            );
+            Self::validate_location(&page.collection, &page.path)?;
+            Self::ensure_safe(&page.markdown)?;
+            let collection = incoming.entry(page.collection.clone()).or_default();
+            if collection.insert(page.path.clone(), page).is_some() {
+                anyhow::bail!("duplicate page in import input");
+            }
+        }
+        if incoming.is_empty() {
+            return Ok(ImportReport::default());
+        }
+        let mut report = ImportReport::default();
+        self.mutate(|state| {
+            for (collection, pages) in incoming {
+                let target = state.entry(collection.clone()).or_default();
+                for (path, page) in pages {
+                    match target.get(&path) {
+                        Some(existing) if existing.markdown == page.markdown => {
+                            report.skipped += 1;
+                        }
+                        Some(_) if !replace => {
+                            anyhow::bail!("conflicting page {collection}/{path}");
+                        }
+                        Some(_) => {
+                            target.insert(path, page);
+                            report.replaced += 1;
+                        }
+                        None => {
+                            target.insert(path, page);
+                            report.imported += 1;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(report)
+    }
+
+    /// Import full Markdown pages from the current Gitea adapter. No automatic import happens
+    /// at startup; this is an explicit admin migration operation.
+    pub async fn import_git(
+        &self,
+        git: &Git,
+        only: Option<&str>,
+        replace: bool,
+    ) -> Result<ImportReport> {
+        let collections = match only {
+            Some(collection) => {
+                anyhow::ensure!(
+                    self.collections().iter().any(|item| item == collection),
+                    "collection {collection:?} is not configured"
+                );
+                vec![collection.to_string()]
+            }
+            None => self.collections(),
+        };
+        let mut pages = Vec::new();
+        for collection in collections {
+            for (path, markdown) in git.repo_markdown(&collection).await? {
+                let title = title_of(&markdown, path.trim_end_matches(".md"));
+                let updated_at = header_fields(&markdown)
+                    .get("updated")
+                    .cloned()
+                    .unwrap_or_else(now_iso);
+                pages.push(MemoryPage {
+                    collection: collection.clone(),
+                    path,
+                    title,
+                    markdown,
+                    updated_at,
+                    updated_by: "git-import".to_string(),
+                });
+            }
+        }
+        self.import_pages(pages, replace).await
+    }
 }
 
 /// Backend-neutral KB writer used by the MCP layer. Git remains available for compatibility.
@@ -855,6 +956,43 @@ mod tests {
         let loaded = MemoryKb::open(config(), &path, "test-key").await.unwrap();
         assert!(loaded.get_page("acme/kb", "kb/a.md").await.is_some());
         assert!(loaded.get_page("acme/kb", "kb/b.md").await.is_some());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn import_is_idempotent_and_conflict_safe() {
+        let (kb, path) = store().await;
+        let page = MemoryPage {
+            collection: "acme/kb".into(),
+            path: "kb/hello.md".into(),
+            title: "Hello".into(),
+            markdown: "---\ntitle: Hello\n---\nordinary body".into(),
+            updated_at: now_iso(),
+            updated_by: "git-import".into(),
+        };
+        let first = kb.import_pages(vec![page.clone()], false).await.unwrap();
+        assert_eq!(first.imported, 1);
+        let second = kb.import_pages(vec![page.clone()], false).await.unwrap();
+        assert_eq!(second.skipped, 1);
+        let mut changed = page.clone();
+        changed.markdown = "---\ntitle: Hello\n---\nchanged body".into();
+        assert!(kb.import_pages(vec![changed.clone()], false).await.is_err());
+        assert_eq!(
+            kb.get_page("acme/kb", "kb/hello.md")
+                .await
+                .unwrap()
+                .markdown,
+            page.markdown
+        );
+        let replaced = kb.import_pages(vec![changed], true).await.unwrap();
+        assert_eq!(replaced.replaced, 1);
+        let loaded = MemoryKb::open(config(), &path, "test-key").await.unwrap();
+        assert!(loaded
+            .get_page("acme/kb", "kb/hello.md")
+            .await
+            .unwrap()
+            .markdown
+            .contains("changed body"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

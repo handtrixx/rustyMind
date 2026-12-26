@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Knowledge base - rustyMind</title>
-<meta name="description" content="How rustyMind indexes, searches and writes a git-backed Markdown knowledge base.">
+<meta name="description" content="How rustyMind indexes, searches and writes a Markdown knowledge base with Git or encrypted in-memory storage.">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/site.css">
@@ -48,6 +48,7 @@ tags:
 <h2 id="storage-backends"><a class="anchor" href="#storage-backends" aria-label="Link to this section">#</a>Storage backends</h2>
 <p><code>KB_STORAGE_BACKEND=git</code> selects the existing Gitea adapter. <code>KB_STORAGE_BACKEND=memory</code> selects the in-memory KB store. In memory mode, <code>GIT_REPOS</code> supplies logical collection names rather than a required Gitea connection. <code>KB_MEMORY_PATH</code> names the encrypted snapshot and <code>KB_ENCRYPTION_KEY</code> supplies its secret through the compose environment. Every accepted write is persisted to the encrypted snapshot before success is returned; startup fails closed on a missing key, wrong key, or damaged snapshot. Back up both the snapshot and its key.</p>
 <p>The admin-only <code>kb_mirror</code> tool can optionally export the in-memory KB as plaintext Markdown into a dedicated Git worktree under <code>KB_MIRROR_DIR</code>. <code>KB_MIRROR_REMOTE</code> is optional for a local export and can be set to push the worktree. These exports are formatted for Obsidian-compatible tools and are <strong>not encrypted</strong>; they are a separate export path, not a substitute for the encrypted snapshot or its backup.</p>
+<p>For an explicit migration from existing Gitea content, call the same admin-only tool with <code>operation: "import"</code> (optionally with <code>repo</code> and <code>replace</code>). It reads full Markdown through the Gitea adapter and imports all pages in one encrypted transaction. Identical pages are skipped; a conflict fails without changes unless <code>replace: true</code> is explicitly set. No import runs at startup, and <code>dry_run</code> is rejected for import. Production cutover and backup verification are separate operator steps.</p>
 <h2 id="staleness-report"><a class="anchor" href="#staleness-report" aria-label="Link to this section">#</a>Staleness report</h2>
 <p><code>kb_cleanup_report</code> lists pages whose <code>updated:</code> stamp is older than <code>CLEANUP_STALE_DAYS</code> (default 90) and archive candidates older than <code>CLEANUP_ARCHIVE_DAYS</code> (default 180). It only reports; it changes nothing.</p>
 <h2 id="keeping-an-off-site-copy"><a class="anchor" href="#keeping-an-off-site-copy" aria-label="Link to this section">#</a>Keeping an off-site copy</h2>

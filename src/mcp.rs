@@ -7,6 +7,7 @@
 
 use crate::cleanup::Cleanup;
 use crate::config::Config;
+use crate::git::Git;
 use crate::git_export::GitExport;
 use crate::identity::Registry;
 use crate::identity::{doc_repo, scoped_collection, scoped_repos, Principal};
@@ -318,6 +319,12 @@ pub struct KbMirrorParams {
     /// Mirror just this repo (e.g. "acme/kb-main"); default = all configured.
     #[serde(default)]
     pub repo: Option<String>,
+    /// Operation: export (default) or import (memory backend only).
+    #[serde(default)]
+    pub operation: Option<String>,
+    /// Replace conflicting pages during import (default false).
+    #[serde(default)]
+    pub replace: Option<bool>,
 }
 
 #[tool_router]
@@ -985,7 +992,7 @@ impl RustyMind {
     }
 
     #[tool(
-        description = "Run the kb git mirror now (admin only; Gitea -> external remote, push --mirror). dry_run=true pushes with --dry-run. The remote must be a dedicated mirror repo."
+        description = "Run the kb mirror/export/import now (admin only). Git backend mirrors Gitea to a dedicated remote with push --mirror. Memory backend exports plaintext Markdown or transactionally imports Gitea Markdown. dry_run=true is export-only; import replace=true overwrites conflicts."
     )]
     async fn kb_mirror(
         &self,
@@ -999,7 +1006,28 @@ impl RustyMind {
         if !principal.admin {
             return error_json("mirror runs require admin");
         }
+        let operation = p.operation.as_deref().unwrap_or("export");
         let dry_run = p.dry_run.unwrap_or(self.cfg.kb_mirror_dry_run);
+        if operation == "import" {
+            if dry_run {
+                return error_json("dry_run is not supported for import; leaving the KB unchanged");
+            }
+            let KbSource::Memory(memory) = &self.git else {
+                return error_json("kb import requires the memory backend");
+            };
+            let git = Git::new(self.cfg.clone());
+            return match memory
+                .import_git(&git, p.repo.as_deref(), p.replace.unwrap_or(false))
+                .await
+            {
+                Ok(report) => serde_json::to_string_pretty(&report)
+                    .unwrap_or_else(|_| error_json("serialize")),
+                Err(e) => error_json(&format!("{e:#}")),
+            };
+        }
+        if operation != "export" {
+            return error_json("operation must be export or import");
+        }
         if let KbSource::Memory(memory) = &self.git {
             let export = GitExport::new(KbMirrorConfig {
                 enabled: self.cfg.kb_mirror_enabled,

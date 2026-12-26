@@ -81,6 +81,10 @@ For the in-memory KB backend, back up both `KB_MEMORY_PATH` and the `KB_ENCRYPTI
 The encrypted snapshot cannot be recovered without its key. Optional Markdown Git exports are
 plaintext and need their own access controls; they are not a substitute for the encrypted backup.
 
+A memory-mode migration from Gitea is an explicit admin-only `kb_mirror` call with
+`operation: "import"`; it is not a startup side effect. Back up the current snapshot and key first,
+and treat production cutover as a separate approved change with its own verification and rollback.
+
 ## Restore drill
 
 A backup you have not restored is a hope. The drill boots a throwaway instance from a

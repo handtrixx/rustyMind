@@ -288,4 +288,67 @@ mod tests {
         assert!(String::from_utf8_lossy(&log.stdout).contains("export KB markdown"));
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[tokio::test]
+    async fn pushes_markdown_to_a_real_bare_remote() {
+        let dir = std::env::temp_dir().join(format!("rm-git-remote-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let remote = dir.join("remote.git");
+        let init = std::process::Command::new("git")
+            .args(["init", "--bare", remote.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            init.status.success(),
+            "{}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        let kb = MemoryKb::open(config(), dir.join("kb.snapshot"), "test-key")
+            .await
+            .unwrap();
+        kb.kb_new(
+            "alice",
+            "acme/kb",
+            "hello",
+            "Hello",
+            "ordinary body",
+            "medium",
+            "",
+            "",
+            "agent-run",
+        )
+        .await
+        .unwrap();
+        let cfg = KbMirrorConfig {
+            enabled: true,
+            remote: Some(remote.to_string_lossy().to_string()),
+            token: None,
+            dir: dir.join("export").to_string_lossy().to_string(),
+            dry_run: false,
+        };
+        let results = GitExport::new(cfg)
+            .run(&kb, Some("acme/kb"), false)
+            .await
+            .unwrap();
+        assert!(results[0].ok, "{:?}", results[0].error);
+        assert_eq!(results[0].pushed, "pushed");
+        let show = std::process::Command::new("git")
+            .args([
+                "--git-dir",
+                remote.to_str().unwrap(),
+                "show",
+                "HEAD:acme/kb/kb/hello.md",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            show.status.success(),
+            "{}",
+            String::from_utf8_lossy(&show.stderr)
+        );
+        let markdown = String::from_utf8_lossy(&show.stdout);
+        assert!(markdown.starts_with("---\ntitle:"));
+        assert!(markdown.contains("ordinary body"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
