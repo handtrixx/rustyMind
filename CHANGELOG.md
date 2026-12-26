@@ -5,6 +5,9 @@ All notable changes to rustyMind are listed here, newest first. Versions follow 
 
 ## Unreleased
 
+- New: user registry entries support multiple keys and optional non-overlapping HTTP/MCP roots.
+  Root subpaths and legacy `/mcp` compatibility are covered by smoke tests; user updates with
+  additional keys are atomic, and listings expose fingerprints for every key without exposing values.
 - Change: removed the encrypted vault module, `rmvault`, the Vaultwarden mirror, vault REST/MCP
   routes, web UI and documentation. Audit history, client activity and time-boxed elevations now
   live in `src/audit.rs` and reuse the existing SQLite file (`AUDIT_DB`, with `VAULT_DB` as a

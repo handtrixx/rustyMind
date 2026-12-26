@@ -40,7 +40,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use config::Config;
-use identity::{Principal, Registry};
+use identity::{root_urls_overlap, Principal, Registry};
 use kbmirror::{KbMirror, KbMirrorConfig};
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
@@ -961,7 +961,6 @@ async fn main() -> anyhow::Result<()> {
         .collect::<Vec<_>>();
     let mcp_prefix = format!("{}/", cfg.mcp_path);
     let mut reserved = std::collections::HashSet::new();
-    reserved.insert(cfg.mcp_path.clone());
     for m in cfg
         .modules
         .iter()
@@ -977,9 +976,12 @@ async fn main() -> anyhow::Result<()> {
                 cfg.mcp_path
             ));
         }
-        if reserved.contains(&root_url) {
+        if reserved
+            .iter()
+            .any(|existing| root_urls_overlap(&root_url, existing))
+        {
             return Err(anyhow::anyhow!(
-                "user root URL {root_url} conflicts with an existing MCP route"
+                "user root URL {root_url} overlaps an existing MCP route"
             ));
         }
         let scoped = {
@@ -995,7 +997,8 @@ async fn main() -> anyhow::Result<()> {
                 .with_json_response(true)
                 .with_allowed_hosts(cfg.allowed_hosts.clone()),
         );
-        protected = protected.route_service(&root_url, svc);
+        protected = protected.route_service(&root_url, svc.clone());
+        protected = protected.route_service(&format!("{root_url}/{{*path}}"), svc);
         reserved.insert(root_url);
     }
 

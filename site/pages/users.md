@@ -39,11 +39,14 @@ identity for each agent or device. All users live in the **user registry**, a JS
 | `oidc` | identities allowed to sign in as this user (`sub:<subject>` or `email:<address>`) |
 | `host` | optional host binding used for host-note defaults |
 
-All keys for a user have the same scopes and modules. Duplicate names, keys and root URLs are
-rejected, and roots must be canonical absolute paths without traversal, repeated separators or a
-trailing slash. Validation runs both when the registry is loaded and before writes are persisted.
-A root-bound user can use only its assigned root and subpaths; it cannot use legacy `/mcp`.
-Legacy users without a root retain the existing routes. Root route changes require a restart.
+All keys for a user have the same scopes and modules. Duplicate names and keys are rejected, and
+roots must be canonical absolute paths without traversal, repeated separators or a trailing slash.
+Duplicate, ancestor/descendant, and module-route-overlapping roots are refused so one user's root
+can never capture another user's routes. Validation runs both when the registry is loaded and
+before writes are persisted. A root-bound user can use only its assigned root and subpaths; it
+cannot use legacy `/mcp`. Legacy users without a root retain the existing routes. Root route
+changes require a restart. Creating or updating a user together with additional keys is one
+atomic registry write; a failure keeps neither the user change nor the new keys.
 
 The file is a secret: it holds every key. Keep it mode 600, back it up only to encrypted storage,
 and never commit it. The service reloads the file when it changes and fails closed on invalid
@@ -89,8 +92,9 @@ A new user's legacy token and any keys requested with `--add-keys` are printed *
 standard output only, so capture them with `$(...)` and store them in your CI credential manager
 or another approved secret location.
 
-`users` shows a short **fingerprint of every accepted key**, never a key value. Use fingerprints
-to identify consumers without exposing credentials.
+`users` shows a short **fingerprint of every accepted key**, never a key value. The legacy
+`token_fp` remains stable when additional keys are added; `key_fps` contains all accepted keys.
+Use fingerprints to identify consumers without exposing credentials.
 
 ## Rotate a legacy token
 

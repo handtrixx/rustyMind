@@ -220,6 +220,14 @@ pub fn valid_root_url(root: &str) -> bool {
     })
 }
 
+/// Two roots overlap when either is the other or a descendant of it. Such routes
+/// cannot provide independent user isolation: the parent root also matches the child.
+pub(crate) fn root_urls_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
 impl UserEntry {
     /// All accepted keys: the legacy token first, then any additional keys.
     fn accepted_keys(&self) -> Vec<&str> {
@@ -231,10 +239,11 @@ impl UserEntry {
     }
 
     fn primary_key(&self) -> &str {
-        self.keys
-            .first()
-            .map(String::as_str)
-            .unwrap_or(self.token.as_str())
+        if self.token.is_empty() {
+            self.keys.first().map(String::as_str).unwrap_or("")
+        } else {
+            self.token.as_str()
+        }
     }
 }
 
@@ -255,8 +264,11 @@ fn validate_registry_entries(users: &[UserEntry]) -> Result<(), String> {
             if !valid_root_url(&user.root_url) {
                 return Err(format!("invalid root URL {:?}", user.root_url));
             }
-            if roots.contains(&user.root_url.as_str()) {
-                return Err(format!("duplicate root URL {:?}", user.root_url));
+            if roots
+                .iter()
+                .any(|existing| root_urls_overlap(&user.root_url, existing))
+            {
+                return Err(format!("duplicate or nested root URL {:?}", user.root_url));
             }
             roots.push(user.root_url.as_str());
         }
@@ -406,6 +418,21 @@ impl Registry {
     /// scopes (returns None). Refuses anything that would leave the registry without
     /// an admin.
     pub async fn set_user(&self, spec: UserSpec) -> Result<Option<String>, String> {
+        self.set_user_with_keys(spec, 0)
+            .await
+            .map(|(token, _)| token)
+    }
+
+    /// Create or update a user and issue additional keys in one registry write. If any
+    /// validation or persistence step fails, neither the user change nor the keys are kept.
+    pub async fn set_user_with_keys(
+        &self,
+        spec: UserSpec,
+        add_keys: usize,
+    ) -> Result<(Option<String>, Vec<String>), String> {
+        if add_keys > 16 {
+            return Err("add_keys must be between 0 and 16".into());
+        }
         if let Some(h) = &spec.host {
             if !valid_host_name(h) {
                 return Err(format!(
@@ -490,13 +517,37 @@ impl Registry {
                 });
             }
         }
+        let mut added = Vec::new();
+        if add_keys > 0 {
+            let index = users
+                .iter()
+                .position(|u| u.name == spec.name)
+                .expect("the user was just created or updated");
+            let existing: Vec<String> = users
+                .iter()
+                .flat_map(|u| {
+                    u.accepted_keys()
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            for _ in 0..add_keys {
+                let key = generate_token();
+                if existing.contains(&key) || added.contains(&key) {
+                    return Err("generated a duplicate key; nothing changed".into());
+                }
+                added.push(key);
+            }
+            users[index].keys.extend(added.iter().cloned());
+        }
         validate_registry_entries(&users)?;
         if !users.iter().any(|u| u.admin) {
             return Err("refusing: the registry must keep at least one admin".into());
         }
         self.persist(&mut state, users)?;
         debug_assert_eq!(created, new_token.is_some());
-        Ok(new_token)
+        Ok((new_token, added))
     }
 
     /// Remove a user. Refuses to remove the last admin.
@@ -514,41 +565,6 @@ impl Registry {
         }
         self.persist(&mut state, users)?;
         Ok(true)
-    }
-
-    /// Issue additional keys for an existing user. The keys are returned once and are never logged.
-    pub async fn add_keys(&self, name: &str, count: usize) -> Result<Vec<String>, String> {
-        if count == 0 || count > 16 {
-            return Err("add_keys must be between 1 and 16".into());
-        }
-        self.entries().await;
-        let mut state = self.state.lock().await;
-        let mut users = state.1.clone();
-        let index = users
-            .iter()
-            .position(|u| u.name == name)
-            .ok_or_else(|| format!("no such user {name:?}"))?;
-        let existing: Vec<String> = users
-            .iter()
-            .flat_map(|u| {
-                u.accepted_keys()
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let mut added = Vec::new();
-        for _ in 0..count {
-            let key = generate_token();
-            if existing.contains(&key) || added.contains(&key) {
-                return Err("generated a duplicate key; nothing changed".into());
-            }
-            added.push(key);
-        }
-        users[index].keys.extend(added.iter().cloned());
-        validate_registry_entries(&users)?;
-        self.persist(&mut state, users)?;
-        Ok(added)
     }
 
     /// Swap a user's token. The old token stops working as soon as the registry is persisted.
@@ -738,6 +754,9 @@ mod tests {
         for good in ["/mcp/alice", "/mcp/alice/kb-read", "/mcp/alice.example"] {
             assert!(valid_root_url(good), "rejected {good:?}");
         }
+        assert!(root_urls_overlap("/mcp/alice", "/mcp/alice/bob"));
+        assert!(root_urls_overlap("/mcp/alice/bob", "/mcp/alice"));
+        assert!(!root_urls_overlap("/mcp/alice", "/mcp/alice2"));
     }
 
     #[tokio::test]
@@ -922,7 +941,17 @@ mod admin_tests {
     #[tokio::test]
     async fn add_keys_issues_multiple_keys_and_validates_roots() {
         let (reg, dir) = temp_registry("add-keys", ONE_ADMIN);
-        let keys = reg.add_keys("root", 2).await.unwrap();
+        let keys = reg
+            .set_user_with_keys(
+                UserSpec {
+                    name: "root".into(),
+                    ..Default::default()
+                },
+                2,
+            )
+            .await
+            .unwrap()
+            .1;
         assert_eq!(keys.len(), 2);
         for key in &keys {
             assert_eq!(key.len(), 64);
@@ -931,8 +960,27 @@ mod admin_tests {
         }
         let listing = serde_json::to_string(&reg.list_users().await).unwrap();
         assert!(!listing.contains(&keys[0]) && !listing.contains(&keys[1]));
-        assert!(reg.add_keys("root", 0).await.is_err());
-        assert!(reg.add_keys("root", 17).await.is_err());
+        let root = reg
+            .list_users()
+            .await
+            .into_iter()
+            .find(|user| user.name == "root")
+            .unwrap();
+        assert_eq!(root.token_fp, token_fingerprint("root-token-0123456789"));
+        assert_eq!(root.key_fps.len(), 3);
+        assert!(root
+            .key_fps
+            .contains(&token_fingerprint("root-token-0123456789")));
+        assert!(reg
+            .set_user_with_keys(
+                UserSpec {
+                    name: "root".into(),
+                    ..Default::default()
+                },
+                17,
+            )
+            .await
+            .is_err());
         reg.set_user(UserSpec {
             name: "root".into(),
             root_url: Some("/mcp/root".into()),
@@ -989,10 +1037,59 @@ mod admin_tests {
             .await
             .is_err());
         assert!(reg
+            .set_user(UserSpec {
+                name: "nested".into(),
+                root_url: Some("/mcp/second/child".into()),
+                ..Default::default()
+            })
+            .await
+            .is_err());
+        assert!(reg
             .replace_token("second", "root-token-0123456789")
             .await
             .is_err());
         assert!(reg.resolve(&second_token).await.is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn user_and_additional_keys_are_created_atomically() {
+        let (reg, dir) = temp_registry("atomic-keys", ONE_ADMIN);
+        let before = std::fs::read_to_string(dir.join("users.json")).unwrap();
+        assert!(reg
+            .set_user_with_keys(
+                UserSpec {
+                    name: "new-user".into(),
+                    ..Default::default()
+                },
+                17,
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("users.json")).unwrap(),
+            before
+        );
+        assert!(!reg
+            .list_users()
+            .await
+            .iter()
+            .any(|user| user.name == "new-user"));
+        let (token, keys) = reg
+            .set_user_with_keys(
+                UserSpec {
+                    name: "new-user".into(),
+                    ..Default::default()
+                },
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(token.as_ref().map(String::len), Some(64));
+        assert_eq!(keys.len(), 2);
+        for key in token.into_iter().chain(keys) {
+            assert_eq!(reg.resolve(&key).await.unwrap().name, "new-user");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

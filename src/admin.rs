@@ -335,16 +335,16 @@ impl RustyMind {
             host: p.host,
             root_url: p.root_url,
         };
-        let created = match self.registry.set_user(spec).await {
-            Ok(token) => token,
-            Err(e) => return error_json(&e),
-        };
-        let added = match add_keys {
-            Some(count) => match self.registry.add_keys(&name, count).await {
-                Ok(keys) => keys,
+        let (created, added) = if let Some(count) = add_keys {
+            match self.registry.set_user_with_keys(spec, count).await {
+                Ok(change) => change,
                 Err(e) => return error_json(&e),
-            },
-            None => Vec::new(),
+            }
+        } else {
+            match self.registry.set_user(spec).await {
+                Ok(token) => (token, Vec::new()),
+                Err(e) => return error_json(&e),
+            }
         };
         self.audit.audit_action(
             &principal.name,

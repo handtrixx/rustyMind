@@ -678,7 +678,16 @@ async fn run(
                             } else {
                                 "-"
                             },
-                            u["token_fp"].as_str().unwrap_or(""),
+                            u["key_fps"]
+                                .as_array()
+                                .map(|keys| {
+                                    keys.iter()
+                                        .filter_map(|key| key.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                })
+                                .filter(|fps| !fps.is_empty())
+                                .unwrap_or_else(|| u["token_fp"].as_str().unwrap_or("").to_string()),
                             list("modules", "all"),
                             list("collections", "all"),
                             list("write_repos", "none"),
