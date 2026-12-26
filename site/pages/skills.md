@@ -147,7 +147,9 @@ with the user and the name, never the text.
 Content changes through MCP too, never by editing a clone. The module `agent-config-write` has five
 tools, each one a commit by the shared writer identity with a `Written-by: <user>` trailer. The text is
 secret-scanned before it is committed (a finding refuses the write and names the line, not the text),
-and the next read sees the change at once.
+and the next read sees the change at once. Writes to the agent-config repository are serialized
+across the complete operation, including skill permission and content reads. Agents should still
+issue these writes sequentially and read back after each change.
 
 | Tool | What it does | Who |
 |---|---|---|

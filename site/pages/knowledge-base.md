@@ -67,6 +67,10 @@ Writes go through one endpoint so that they can be checked and audited:
   and reports line numbers and reasons, never the line itself. `kb_scan` runs the same check
   on arbitrary text.
 - Nothing is ever deleted: archiving marks a page, it does not remove it.
+- Writes to the same repository are serialized across the whole read-modify-write operation. A Gitea
+  ref conflict is retried once only when the file content is unchanged; a different concurrent edit
+  is not overwritten. Clients should still issue writes sequentially and read back after each write,
+  especially when using multiple service instances or external writers.
 
 Writes are **off** unless `WRITE_GITEA_TOKEN` and `WRITE_REPOS` (or its single-repo alias
 `WRITE_REPO`) are both set. A user can write only to repositories that are both in the server's

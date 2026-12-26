@@ -387,6 +387,7 @@ impl RustyMind {
             Ok(h) => h,
             Err(e) => return error_json(&e),
         };
+        let _guard = writer.lock_repo(&repo).await;
         let stored = match self.stored_skill(writer, &repo, &name).await {
             Ok(s) => s,
             Err(e) => return error_json(&e),
@@ -425,7 +426,7 @@ impl RustyMind {
         let path = format!("skills/{name}/SKILL.md");
         let verb = if stored.is_some() { "update" } else { "add" };
         match writer
-            .put_text_file(
+            .put_text_file_locked(
                 &principal.name,
                 &repo,
                 &path,
@@ -469,6 +470,7 @@ impl RustyMind {
                 "a reference file is text of at most {MAX_FILE_BYTES} bytes"
             ));
         }
+        let _guard = writer.lock_repo(&repo).await;
         let stored = match self.stored_skill(writer, &repo, &name).await {
             Ok(Some(s)) => s,
             Ok(None) => return error_json("no such skill: create it with skill_put first"),
@@ -486,7 +488,7 @@ impl RustyMind {
         }
         let path = format!("skills/{name}/{rel}");
         match writer
-            .put_text_file(
+            .put_text_file_locked(
                 &principal.name,
                 &repo,
                 &path,
@@ -528,6 +530,7 @@ impl RustyMind {
         if reason.is_empty() {
             return error_json("say why it is archived (reason)");
         }
+        let _guard = writer.lock_repo(&repo).await;
         let path = format!("skills/{name}/SKILL.md");
         let Some(current) = (match writer.read_text_file(&repo, &path).await {
             Ok(c) => c,
@@ -563,7 +566,7 @@ impl RustyMind {
             &body,
         );
         match writer
-            .put_text_file(
+            .put_text_file_locked(
                 &principal.name,
                 &repo,
                 &path,
