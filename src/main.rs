@@ -1097,30 +1097,30 @@ mod tests {
 
     #[test]
     fn root_paths_are_isolated_without_blocking_legacy_routes() {
-        assert!(root_path_allowed("/mcp/niklas", "/mcp/niklas", "/mcp"));
+        assert!(root_path_allowed("/mcp/alice", "/mcp/alice", "/mcp"));
         assert!(root_path_allowed(
-            "/mcp/niklas",
-            "/mcp/niklas/kb-read",
+            "/mcp/alice",
+            "/mcp/alice/kb-read",
             "/mcp"
         ));
-        assert!(!root_path_allowed("/mcp/niklas", "/mcp/tutku", "/mcp"));
-        assert!(!root_path_allowed("/mcp/niklas", "/mcp", "/mcp"));
+        assert!(!root_path_allowed("/mcp/alice", "/mcp/bob", "/mcp"));
+        assert!(!root_path_allowed("/mcp/alice", "/mcp", "/mcp"));
         assert!(root_path_allowed("", "/mcp", "/mcp"));
-        assert!(root_path_allowed("/mcp/niklas", "/v1/me", "/mcp"));
-        assert!(root_path_allowed("/mcp/niklas", "/mcpfoo", "/mcp"));
+        assert!(root_path_allowed("/mcp/alice", "/v1/me", "/mcp"));
+        assert!(root_path_allowed("/mcp/alice", "/mcpfoo", "/mcp"));
         assert!(!root_path_allowed(
-            "/mcp/niklas",
-            "/mcp/niklas/../tutku",
+            "/mcp/alice",
+            "/mcp/alice/../bob",
             "/mcp"
         ));
         assert!(!root_path_allowed(
-            "/mcp/niklas",
-            "/mcp/niklas//kb-read",
+            "/mcp/alice",
+            "/mcp/alice//kb-read",
             "/mcp"
         ));
         assert!(!root_path_allowed(
-            "/mcp/niklas",
-            "/mcp/niklas/%2e%2e/tutku",
+            "/mcp/alice",
+            "/mcp/alice/%2e%2e/bob",
             "/mcp"
         ));
     }

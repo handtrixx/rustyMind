@@ -27,7 +27,7 @@ pub struct UserEntry {
     /// Additional keys belonging to the same user. Every key resolves to this entry.
     #[serde(default)]
     pub keys: Vec<String>,
-    /// Optional HTTP/MCP root path, for example `/mcp/niklas`. Empty keeps legacy routing.
+    /// Optional HTTP/MCP root path, for example `/mcp/alice`. Empty keeps legacy routing.
     #[serde(default)]
     pub root_url: String,
     /// Read scope: collection (repo) names. Empty = every configured repo.
@@ -726,16 +726,16 @@ mod tests {
     #[test]
     fn root_urls_reject_traversal_and_noncanonical_paths() {
         for bad in [
-            "/mcp/niklas/../tutku",
-            "/mcp//niklas",
-            "/mcp/niklas/.",
-            "/mcp/niklas/",
-            "mcp/niklas",
-            "/mcp/niklas?x=1",
+            "/mcp/alice/../bob",
+            "/mcp//alice",
+            "/mcp/alice/.",
+            "/mcp/alice/",
+            "mcp/alice",
+            "/mcp/alice?x=1",
         ] {
             assert!(!valid_root_url(bad), "accepted {bad:?}");
         }
-        for good in ["/mcp/niklas", "/mcp/niklas/kb-read", "/mcp/niklas.example"] {
+        for good in ["/mcp/alice", "/mcp/alice/kb-read", "/mcp/alice.example"] {
             assert!(valid_root_url(good), "rejected {good:?}");
         }
     }
@@ -788,52 +788,52 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("users.json");
         let original = r#"{"users":[
-            {"name":"niklas","token":"niklas-old","keys":["niklas-agent"],"root_url":"/mcp/niklas","admin":true},
-            {"name":"tutku","keys":["tutku-key"],"root_url":"/mcp/tutku"}
+            {"name":"alice","token":"alice-old","keys":["alice-agent"],"root_url":"/mcp/alice","admin":true},
+            {"name":"bob","keys":["bob-key"],"root_url":"/mcp/bob"}
         ]}"#;
         std::fs::write(&path, original).unwrap();
         let reg = Registry::new(path.to_str().unwrap());
-        for key in ["niklas-old", "niklas-agent"] {
+        for key in ["alice-old", "alice-agent"] {
             let p = reg.resolve(key).await.expect("either key resolves");
-            assert_eq!(p.name, "niklas");
-            assert_eq!(p.root_url, "/mcp/niklas");
+            assert_eq!(p.name, "alice");
+            assert_eq!(p.root_url, "/mcp/alice");
         }
-        let p = reg.resolve("tutku-key").await.expect("tutku key resolves");
-        assert_eq!(p.name, "tutku");
-        assert_eq!(p.root_url, "/mcp/tutku");
+        let p = reg.resolve("bob-key").await.expect("bob key resolves");
+        assert_eq!(p.name, "bob");
+        assert_eq!(p.root_url, "/mcp/bob");
         assert!(reg.resolve("wrong").await.is_none());
         let listing = serde_json::to_string(&reg.list_users().await).unwrap();
-        assert!(listing.contains("/mcp/niklas"));
+        assert!(listing.contains("/mcp/alice"));
         assert!(listing.contains("key_fps"));
-        assert!(!listing.contains("niklas-agent"));
+        assert!(!listing.contains("alice-agent"));
 
         let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         std::fs::write(
             &path,
             r#"{"users":[
-                {"name":"niklas","token":"niklas-old","keys":["niklas-agent"],"root_url":"/mcp/niklas","admin":true},
-                {"name":"tutku","keys":["tutku-key"],"root_url":"/mcp/tutku"},
-                {"name":"mallory","keys":["niklas-agent"]}
+                {"name":"alice","token":"alice-old","keys":["alice-agent"],"root_url":"/mcp/alice","admin":true},
+                {"name":"bob","keys":["bob-key"],"root_url":"/mcp/bob"},
+                {"name":"mallory","keys":["alice-agent"]}
             ]}"#,
         )
         .unwrap();
         filetime_bump(&path, base + std::time::Duration::from_secs(5));
         assert!(
-            reg.resolve("niklas-old").await.is_some(),
+            reg.resolve("alice-old").await.is_some(),
             "duplicate key keeps previous state"
         );
 
         std::fs::write(
             &path,
             r#"{"users":[
-                {"name":"niklas","token":"niklas-old","keys":["niklas-agent"],"root_url":"/mcp/niklas","admin":true},
-                {"name":"tutku","keys":["tutku-key"],"root_url":"relative"}
+                {"name":"alice","token":"alice-old","keys":["alice-agent"],"root_url":"/mcp/alice","admin":true},
+                {"name":"bob","keys":["bob-key"],"root_url":"relative"}
             ]}"#,
         )
         .unwrap();
         filetime_bump(&path, base + std::time::Duration::from_secs(10));
         assert!(
-            reg.resolve("tutku-key").await.is_some(),
+            reg.resolve("bob-key").await.is_some(),
             "invalid root keeps previous state"
         );
         std::fs::remove_dir_all(&dir).ok();
