@@ -25,7 +25,7 @@ change from the CLI or the GUI overrides its environment variable from then on. 
 removes it from the file, and the environment value (or the default) applies again. The Settings page
 and `rmctl config list` show, for each setting, which of the three is in effect.
 
-The file is `settings.json` next to the vault database (`SETTINGS_FILE` changes the path). It is mode
+The file is `settings.json` next to the audit database (`SETTINGS_FILE` changes the path). It is mode
 600, written atomically, and contains no secrets. [Secrets](#what-stays-in-the-environment) are not
 settings. The list of settings is in the [settings reference](reference-settings.html).
 
@@ -95,5 +95,5 @@ every setting to its environment value or default.
 
 ## Back it up
 
-`tools/ops/vault-backup.py` copies the settings file next to the vault snapshot when there is one, so a
-restore brings the configuration back too.
+`tools/ops/vault-backup.py` (legacy filename) copies the settings file next to the audit snapshot
+when there is one, so a restore brings the configuration back too.

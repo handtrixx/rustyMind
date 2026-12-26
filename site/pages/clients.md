@@ -136,7 +136,7 @@ failure, so it can read the reason.
 | Symptom | Likely cause |
 |---|---|
 | 401 on every call | wrong token, or the client did not send the header (check variable expansion) |
-| 403 with a host message | the URL's host is not in `ALLOWED_HOSTS`, or the module is limited by `VAULT_HOSTS` or `ADMIN_HOSTS` |
+| 403 with a host message | the URL's host is not in `ALLOWED_HOSTS`, or the module is limited by `MIRROR_HOSTS` or `ADMIN_HOSTS` |
 | a tool is missing from the list | the module is off in `MODULES`, not in the user's `modules`, or not served on this endpoint |
 | client asks to log in with a browser | it found no `Authorization` header and fell back to OAuth |
-| `no access to namespace` | the user has no grant on that vault namespace |
+| `unknown tool` | the tool was removed or is not in this build |

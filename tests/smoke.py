@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end smoke test for rustyMind: boots a throwaway instance and exercises the
-vault, auth and CLI flows over real HTTP. No Gitea or embeddings server needed (the
-indexer just logs that it cannot reach them; the vault does not depend on it).
+kb, auth and CLI flows over real HTTP. No Gitea or embeddings server needed (the
+indexer just logs that it cannot reach them).
 
     python3 tests/smoke.py [--image IMAGE]      # default: build ./ as rustymind:smoke
 
@@ -40,10 +40,6 @@ def ok(cond, name, detail=""):
 
 def sh(*cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
-
-
-def fp(v):
-    return hashlib.sha256(v.encode()).hexdigest()[:12]
 
 
 def main():
@@ -282,7 +278,7 @@ def main():
                "-e", "AUTH_FAIL_LIMIT=40", "-e", "AUTH_FAIL_WINDOW_SECONDS=300",
                "-e", "GITEA_TOKEN=dummy", "-e", "GIT_REPOS=acme/none", "-e", "EMBED_URL=http://127.0.0.1:1/v1/embeddings",
                "-e", "REDIS_URL=redis://redis:6379/0", "-e", "USERS_FILE=/run/users.json",
-               "-e", "VAULT_DB=/data/vault.sqlite3", "-e", "ALLOWED_HOSTS=127.0.0.1,localhost",
+               "-e", "AUDIT_DB=/data/audit.sqlite3", "-e", "ALLOWED_HOSTS=127.0.0.1,localhost",
                "-e", "POLL_SECONDS=3600", "--user", f"{os.getuid()}:{os.getgid()}",
                "-v", f"{users}:/run/users.json", "-v", f"{work}/data:/data", image)
         if r.returncode != 0:
@@ -316,65 +312,9 @@ def main():
                     return e.code, {"raw": raw}
 
         print("-- auth")
-        ok(http("GET", "/v1/vault/entries", token=None)[0] == 401, "no token is rejected (401)")
-        ok(http("GET", "/v1/vault/entries", token="wrong")[0] == 401, "wrong token is rejected (401)")
-        ok(http("GET", "/v1/vault/entries")[0] == 200, "admin token is accepted")
-
-        print("-- vault: values, versions, restore")
-        st, r = http("POST", "/v1/vault/entry", body={"namespace": "app", "key": "DB_PASSWORD", "value": "one",
-                                                     "meta": {"tags": ["db"], "note": "rotate yearly"}})
-        ok(st == 200 and r.get("version") == 1, "put -> version 1", r)
-        ok(http("POST", "/v1/vault/entry", body={"namespace": "app", "key": "DB_PASSWORD", "value": "one"})[1].get("version") == 1,
-           "identical put is a no-op")
-        st, r = http("POST", "/v1/vault/entry", body={"namespace": "app", "key": "DB_PASSWORD", "value": "two"})
-        ok(r.get("version") == 2, "changed value -> version 2", r)
-        st, r = http("GET", "/v1/vault/entries?ns=app")
-        e = r["entries"][0]
-        ok(e["value"] == "two" and e["fp"] == fp("two") and e["meta"]["tags"] == ["db"], "fetch returns value, fingerprint and kept meta", e)
-        st, r = http("GET", "/v1/vault/history?ns=app&key=DB_PASSWORD")
-        ok([v["version"] for v in r["versions"]] == [2, 1] and "one" not in json.dumps(r), "history lists versions, never values")
-        st, r = http("POST", "/v1/vault/restore", body={"namespace": "app", "key": "DB_PASSWORD", "version": 1})
-        ok(st == 200 and r["version"] == 3, "restore makes version 1 current as version 3", r)
-        ok(http("GET", "/v1/vault/entries?ns=app")[1]["entries"][0]["value"] == "one", "restored value is live")
-
-        print("-- vault: isolation and strict fetch")
-        ok(http("GET", "/v1/vault/entries?ns=app", token=bob)[0] == 403, "another user cannot read the namespace")
-        ok(http("GET", "/v1/vault/entries?ns=does-not-exist")[0] == 403, "unknown namespace is a hard 403, not an empty list")
-        http("POST", "/mcp-none", body={})  # unrelated path must not crash the service
-        st, _ = http("POST", "/v1/vault/entry", body={"namespace": "app", "key": "X", "value": "v", "meta": {"kind": "weird"}})
-        ok(st == 400, "invalid metadata is rejected (400)")
-
-        print("-- rmvault: fetch -> compose env file, diff-env, files")
-        rmv_bin = os.path.join(work, "rmvault")
-        sh("docker", "cp", f"{name}:/usr/local/bin/rmvault", rmv_bin)
-        os.chmod(rmv_bin, 0o755)
-        env = dict(os.environ, RUSTYMIND_URL=base, RUSTYMIND_TOKEN=admin)
-
-        def rmv(*a, stdin=None):
-            r = subprocess.run([rmv_bin, *a], input=stdin, capture_output=True, env=env, timeout=60)
-            return r.returncode, r.stdout, r.stderr.decode(errors="replace")
-
-        nasty = {"PW_DOLLAR": "pa$$word$HOME", "PW_QUOTE": 'it\'s "q"', "PW_PEM": "-----BEGIN-----\nAAAA\n-----END-----\n"}
-        for k, v in nasty.items():
-            http("POST", "/v1/vault/entry", body={"namespace": "proj", "key": k, "value": v})
-        envfile = os.path.join(work, "proj.env")
-        code, out, err = rmv("fetch", "--ns", "proj", "--env-out", envfile)
-        ok(code == 0 and stat.S_IMODE(os.stat(envfile).st_mode) == 0o600, "fetch writes a 0600 env file", err)
-        code, out, _ = rmv("diff-env", "--ns", "proj", "--env-file", envfile)
-        ok(code == 0 and b"0 different" in out, "diff-env: the fetched file matches the vault")
-        text = open(envfile).read().replace("PW_DOLLAR=", "PW_DOLLAR=\"x\"#")
-        open(envfile, "w").write(text)
-        code, out, _ = rmv("diff-env", "--ns", "proj", "--env-file", envfile)
-        ok(code == 3 and b"DIFFERS" in out and b"pa$$word" not in out, "diff-env: a changed file exits 3 and names keys, not values")
-        pem = b"-----BEGIN KEY-----\nAAAA\n-----END KEY-----\n"
-        code, out, _ = rmv("put", "proj", "tls-key", "--file", "tls.key", "--mode", "0640", stdin=pem)
-        fdir = os.path.join(work, "files")
-        code, out, err = rmv("fetch", "--ns", "proj", "--prefix", "tls-", "--files-dir", fdir)
-        p = os.path.join(fdir, "tls.key")
-        ok(code == 0 and os.path.exists(p) and open(p, "rb").read() == pem and stat.S_IMODE(os.stat(p).st_mode) == 0o640,
-           "file entries are materialised byte-exact with their mode", (out, err))
-        code, out, _ = rmv("fetch", "--ns", "nope", "--env-out", os.path.join(work, "none.env"))
-        ok(code != 0 and not os.path.exists(os.path.join(work, "none.env")), "fetch of an unreadable namespace writes nothing")
+        ok(http("GET", "/v1/me", token=None)[0] == 401, "no token is rejected (401)")
+        ok(http("GET", "/v1/me", token="wrong")[0] == 401, "wrong token is rejected (401)")
+        ok(http("GET", "/v1/me")[0] == 200, "admin token is accepted")
 
         def mcp(path, token, method, params=None):
             body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
@@ -412,46 +352,43 @@ def main():
         print("-- modules: what each consumer sees")
         st, r = http("GET", "/v1/modules")
         mods = {m["name"]: m for m in r.get("modules", [])}
-        ok(sorted(mods) == ["admin", "agent-config", "agent-config-write", "dist", "kb-read", "kb-write", "mirror", "vault"] and all(m["enabled"] for m in mods.values()),
-           "eight modules, all enabled", sorted(mods))
+        ok(sorted(mods) == ["admin", "agent-config", "agent-config-write", "dist", "kb-read", "kb-write", "mirror"] and all(m["enabled"] for m in mods.values()),
+           "seven modules, all enabled", sorted(mods))
         all_admin = tool_names("/mcp", admin)
-        ok(len(all_admin) == 46, "admin sees all 46 tools on /mcp", len(all_admin))
+        ok(len(all_admin) == 36, "admin sees all 36 tools on /mcp", len(all_admin))
         bob_tools = tool_names("/mcp", bob)
-        ok("vault_get" in bob_tools and "semantic_search" in bob_tools and not any(t.startswith(("admin_", "kb_mirror", "vault_mirror", "vault_rewrap")) for t in bob_tools),
-           "a normal user sees kb + vault but no admin/mirror tools", bob_tools)
+        ok("semantic_search" in bob_tools and not any(t.startswith(("admin_", "kb_mirror", "vault_")) for t in bob_tools),
+           "a normal user sees kb but no admin/mirror/vault tools", bob_tools)
         reader_tools = tool_names("/mcp", reader)
         ok(reader_tools and all(t in ("semantic_search", "list_memories", "kb_read_page", "kb_browse", "kb_grep", "semantic_status", "kb_cleanup_report") for t in reader_tools),
            "a user limited to kb-read sees only kb-read tools", reader_tools)
-        ok(tool_names("/mcp/vault", admin) == sorted(["vault_put", "vault_get", "vault_list", "vault_delete", "vault_history", "vault_restore", "vault_grant", "vault_revoke"]),
-           "/mcp/vault serves only the vault module")
+        ok(mcp("/mcp/vault", admin, "tools/list")[0] == 404, "the removed vault endpoint is 404")
         ok(all(t in ("semantic_search", "list_memories", "kb_read_page", "kb_browse", "kb_grep", "semantic_status", "kb_cleanup_report") for t in tool_names("/mcp/kb-read", admin)),
            "/mcp/kb-read serves only kb-read tools")
         ok(mcp("/mcp/not-a-module", admin, "tools/list")[0] == 404, "an unknown module endpoint is a 404")
 
         print("-- modules: enforced on the call, not only hidden")
-        r1 = call("/mcp", reader, "vault_get", {"namespace": "app", "key": "DB_PASSWORD"})
-        ok("may not use the vault module" in json.dumps(r1), "kb-read user cannot call a vault tool over MCP", r1)
-        r2 = call("/mcp/kb-read", admin, "vault_get", {"namespace": "app", "key": "DB_PASSWORD"})
-        ok("not served on this endpoint" in json.dumps(r2), "a vault tool is refused on the kb-read endpoint", r2)
+        r1 = call("/mcp", reader, "kb_new", {"id": "x", "title": "x", "body": "x"})
+        ok("may not use the kb-write module" in json.dumps(r1), "kb-read user cannot call a kb-write tool over MCP", r1)
+        r2 = call("/mcp/kb-read", admin, "kb_new", {"id": "x", "title": "x", "body": "x"})
+        ok("not served on this endpoint" in json.dumps(r2), "a kb-write tool is refused on the kb-read endpoint", r2)
         r3 = call("/mcp", bob, "admin_users")
         ok("may not use the admin module" in json.dumps(r3), "non-admin cannot call admin tools", r3)
-        st, r = http("POST", "/v1/vault/entry", token=reader, body={"namespace": "reader", "key": "k", "value": "v"})
-        ok(st == 403, "the vault REST routes obey the same gate (403 for a kb-read user)", (st, r))
+        st, r = http("POST", "/v1/tools/kb_new", token=reader, body={"id": "x", "title": "x", "body": "x"})
+        ok(st == 403, "the REST door enforces the same scope", (st, r))
 
         print("-- REST door: same tools, same answers")
         st, r = http("GET", "/v1/tools")
-        ok(st == 200 and len(r["tools"]) == 46 and all("input_schema" in t or "inputSchema" in t for t in r["tools"]), "GET /v1/tools lists tools with schemas", st)
-        st, r = http("GET", "/v1/tools?module=vault", token=bob)
-        ok(st == 200 and all(t["module"] == "vault" for t in r["tools"]) and len(r["tools"]) == 8, "?module= filters, per user")
-        st, r = http("POST", "/v1/tools/vault_put", body={"namespace": "rest", "key": "K", "value": "rest-value"})
-        ok(st == 200 and r.get("ok") is True, "POST /v1/tools/vault_put", (st, r))
-        via_mcp = call("/mcp", admin, "vault_get", {"namespace": "rest", "key": "K"})
-        st, via_rest = http("POST", "/v1/tools/vault_get", body={"namespace": "rest", "key": "K"})
-        ok(st == 200 and via_rest == via_mcp and via_rest["value"] == "rest-value", "REST and MCP return the same answer")
+        ok(st == 200 and len(r["tools"]) == 36 and all("input_schema" in t or "inputSchema" in t for t in r["tools"]), "GET /v1/tools lists tools with schemas", st)
+        st, r = http("GET", "/v1/tools?module=kb-read", token=bob)
+        ok(st == 200 and all(t["module"] == "kb-read" for t in r["tools"]) and len(r["tools"]) == 7, "?module= filters, per user")
+        via_mcp = call("/mcp", admin, "kb_scan", {"text": "ordinary text"})
+        st, via_rest = http("POST", "/v1/tools/kb_scan", body={"text": "ordinary text"})
+        ok(st == 200 and via_rest == via_mcp and via_rest.get("findings") == 0, "REST and MCP return the same answer", (st, via_rest))
         ok(http("POST", "/v1/tools/does_not_exist", body={})[0] == 404, "unknown tool is 404")
-        ok(http("POST", "/v1/tools/vault_put", body={"namespace": "rest"})[0] == 400, "bad arguments are 400")
+        ok(http("POST", "/v1/tools/kb_scan", body={})[0] == 400, "bad arguments are 400")
         ok(http("POST", "/v1/tools/admin_users", token=bob, body={})[0] == 403, "a hidden tool is 403 over REST")
-        ok(http("POST", "/v1/tools/vault_get", token="wrong", body={})[0] == 401, "bad token is 401")
+        ok(http("POST", "/v1/tools/kb_scan", token="wrong", body={"text": "x"})[0] == 401, "bad token is 401")
         st, r = http("POST", "/v1/tools/kb_grep", body={"pattern": "anything"})
         ok(st == 200 and r.get("matches") == [] and r.get("pages_searched") == 0, "kb_grep works (empty index here)", (st, r))
         st, r = http("POST", "/v1/tools/kb_grep", body={"pattern": "(unclosed"})
@@ -461,44 +398,37 @@ def main():
         st, r = http("POST", "/v1/tools/admin_users", body={})
         ok(st == 200 and r["writable"] is True and {u["name"] for u in r["users"]} == {"admin", "bob", "reader", "syncer", "scribe", "dual"}, "admin_users lists users, registry writable", (st, r))
         ok("token" not in json.dumps(r["users"]) or all("token_fp" in u for u in r["users"]), "listing has fingerprints, no tokens")
-        st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "ci-bot", "modules": ["vault"], "collections": ["acme/kb-main"]})
+        st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "ci-bot", "modules": ["kb-read"], "collections": ["acme/kb-main"]})
         ci = r.get("token", "")
         ok(st == 200 and r.get("created") is True and len(ci) == 64, "create a user: token returned once", (st, {k: v for k, v in r.items() if k != "token"}))
-        ok(tool_names("/mcp", ci) == sorted(["vault_put", "vault_get", "vault_list", "vault_delete", "vault_history", "vault_restore", "vault_grant", "vault_revoke"]),
-           "the new user works at once, limited to the vault module")
-        st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "ci-bot", "modules": ["vault", "kb-read"]})
+        ok(tool_names("/mcp", ci) == sorted(["semantic_search", "list_memories", "kb_read_page", "kb_browse", "kb_grep", "semantic_status", "kb_cleanup_report"]),
+           "the new user works at once, limited to kb-read")
+        st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "ci-bot", "modules": ["kb-read", "kb-write"]})
         ok(st == 200 and r.get("created") is False and "token" not in r, "update scopes: no new token")
-        ok("semantic_search" in tool_names("/mcp", ci), "the scope change applies immediately")
+        ok("semantic_search" in tool_names("/mcp", ci) and "kb_new" in tool_names("/mcp", ci), "the scope change applies immediately")
         ok(http("POST", "/v1/tools/admin_user_set", body={"name": "ci-bot", "modules": ["valt"]})[0] == 400, "a module typo is rejected")
         ok(http("POST", "/v1/tools/admin_user_set", body={"name": "admin", "admin": False})[0] == 400, "the last admin cannot be demoted")
-        http("POST", "/v1/vault/entry", token=ci, body={"key": "mine", "value": "ci-secret"})
         st, r = http("POST", "/v1/tools/admin_user_rotate", body={"name": "ci-bot"})
         ci2 = r.get("token", "")
-        ok(st == 200 and ci2 and ci2 != ci and "ci-bot" in json.dumps(r["namespaces_rewrapped"]), "rotate: new token, namespaces rewrapped", (st, {k: v for k, v in r.items() if k != "token"}))
-        ok(http("GET", "/v1/vault/entries?ns=ci-bot", token=ci)[0] == 401, "the old token is rejected")
-        st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "empty-vault", "modules": ["kb-read"]})
+        ok(st == 200 and ci2 and ci2 != ci and "token" in r, "rotate: new token returned once", (st, {k: v for k, v in r.items() if k != "token"}))
+        ok(http("GET", "/v1/me", token=ci)[0] == 401, "the old token is rejected")
+        st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "empty-kb", "modules": ["kb-read"]})
         ev = r.get("token", "")
-        st, r = http("POST", "/v1/tools/admin_user_rotate", body={"name": "empty-vault"})
-        ok(st == 200 and r.get("token") and r["token"] != ev and r.get("namespaces_rewrapped") == [], "rotating a user with an empty vault works (nothing to re-wrap)", (st, {k: v for k, v in r.items() if k != "token"}))
-        ok(http("GET", "/v1/me", token=ev)[0] == 401 and http("GET", "/v1/me", token=r.get("token", ""))[0] == 200, "...and only the new token authenticates")
-        http("POST", "/v1/tools/admin_user_delete", body={"name": "empty-vault"})
-        st, r = http("GET", "/v1/vault/entries?ns=ci-bot", token=ci2)
-        ok(st == 200 and r["entries"][0]["value"] == "ci-secret", "the secret survived the rotation")
+        st, r = http("POST", "/v1/tools/admin_user_rotate", body={"name": "empty-kb"})
+        ok(st == 200 and r.get("token") and r["token"] != ev, "rotating a kb-read-only user works", (st, {k: v for k, v in r.items() if k != "token"}))
+        ok(http("GET", "/v1/me", token=ev)[0] == 401 and http("GET", "/v1/me", token=r.get("token", ""))[0] == 200, "only the new token authenticates")
+        http("POST", "/v1/tools/admin_user_delete", body={"name": "empty-kb"})
         st, r = http("POST", "/v1/tools/admin_user_delete", body={"name": "ci-bot"})
-        ok(st == 200 and r.get("deleted") is True and "ci-bot" in r.get("namespaces_taken_over", []), "delete: the admin takes over the namespace", (st, r))
-        st, r = http("GET", "/v1/vault/entries?ns=ci-bot")
-        ok(st == 200 and r["entries"][0]["value"] == "ci-secret", "the admin can still read the removed user's secret")
-        ok(http("GET", "/v1/vault/entries?ns=ci-bot", token=ci2)[0] == 401, "the removed user is locked out")
+        ok(st == 200 and r.get("deleted") is True, "delete: user removed", (st, r))
+        ok(http("GET", "/v1/me", token=ci2)[0] == 401, "the removed user is locked out")
         ok(http("POST", "/v1/tools/admin_user_delete", body={"name": "admin"})[0] == 400, "you cannot remove yourself")
         st, r = http("POST", "/v1/tools/admin_audit", body={"limit": 200})
         actions = {x["action"] for x in r.get("rows", [])}
         ok({"user-create", "user-update", "user-rotate", "user-delete"} <= actions, "the audit log recorded every user change", sorted(actions))
-        flat = json.dumps(r)
-        ok("secret" not in flat.lower().replace("secret-", "") or "ci-secret" not in flat, "the audit log never holds values")
         st, r = http("POST", "/v1/tools/admin_config", body={})
         cfgv = {v["name"]: v for v in r.get("variables", [])}
         ok(cfgv.get("GITEA_TOKEN", {}).get("secret") and cfgv["GITEA_TOKEN"]["value"] == "(set)" and "dummy" not in json.dumps(r), "admin_config masks secrets", cfgv.get("GITEA_TOKEN"))
-        ok(cfgv.get("MODULES", {}).get("value") == "kb-read,kb-write,vault,dist,agent-config,agent-config-write,mirror,admin", "admin_config shows the effective modules")
+        ok(cfgv.get("MODULES", {}).get("value") == "kb-read,kb-write,dist,agent-config,agent-config-write,mirror,admin", "admin_config shows the effective modules")
 
         print("-- CLI parity: every feature from a shell")
         ctl_bin = os.path.join(work, "rmctl")
@@ -512,31 +442,26 @@ def main():
         code, out, _ = ctl("me")
         ok(code == 0 and json.loads(out)["name"] == "admin" and json.loads(out)["admin"] is True, "rmctl me")
         code, out, _ = ctl("modules")
-        ok(code == 0 and all(m in out for m in ("kb-read", "kb-write", "vault", "dist", "mirror", "admin")), "rmctl modules lists the six modules", out)
-        code, out, _ = ctl("tools", "--module", "vault")
-        ok(code == 0 and sorted(out.split()) == sorted(["vault_put", "vault_get", "vault_list", "vault_delete", "vault_history", "vault_restore", "vault_grant", "vault_revoke"]), "rmctl tools --module vault")
-        code, out, _ = ctl("call", "vault_put", "--arg", "namespace=cli", "--arg", "key=K", "--arg", "value=cli-value")
-        ok(code == 0 and json.loads(out)["ok"] is True, "rmctl call: any tool, --arg key=value", out)
-        code, out, _ = ctl("call", "vault_get", "--json", '{"namespace": "cli", "key": "K"}', "--module", "vault")
-        ok(code == 0 and json.loads(out)["value"] == "cli-value", "rmctl call --json over a module endpoint", out)
-        code, out, _ = ctl("call", "vault_get", stdin=b'{"namespace": "cli", "key": "K"}')
-        ok(code == 0 and json.loads(out)["value"] == "cli-value", "rmctl call reads its arguments from stdin")
-        code, out, err = ctl("call", "vault_get", "--json", '{"namespace": "cli", "key": "K"}', "--module", "kb-read")
+        ok(code == 0 and all(m in out for m in ("kb-read", "kb-write", "dist", "mirror", "admin")), "rmctl modules lists the remaining modules", out)
+        code, out, _ = ctl("tools", "--module", "kb-read")
+        ok(code == 0 and sorted(out.split()) == sorted(["semantic_search", "list_memories", "kb_read_page", "kb_browse", "kb_grep", "semantic_status", "kb_cleanup_report"]), "rmctl tools --module kb-read")
+        code, out, _ = ctl("call", "kb_scan", "--arg", "text=ordinary text")
+        ok(code == 0 and json.loads(out).get("findings") == 0, "rmctl call: any tool, --arg key=value", out)
+        code, out, _ = ctl("call", "kb_scan", "--json", '{"text":"ordinary text"}', "--module", "kb-write")
+        ok(code == 0 and json.loads(out).get("findings") == 0, "rmctl call --json over a module endpoint", out)
+        code, out, _ = ctl("call", "kb_scan", stdin=b'{"text":"ordinary text"}')
+        ok(code == 0 and json.loads(out).get("findings") == 0, "rmctl call reads its arguments from stdin", out)
+        code, out, err = ctl("call", "kb_scan", "--json", '{"text":"ordinary text"}', "--module", "kb-read")
         ok(code != 0 and "not served on this endpoint" in out, "rmctl call: a tool outside the endpoint's module fails", out)
-        code, out, _ = ctl("vault", "history", "cli", "K")
-        ok(code == 0 and "current" in out, "rmctl vault history")
-        ctl("vault", "put", "cli", "K", stdin=b"second")
-        code, out, _ = ctl("vault", "restore", "cli", "K", "1")
-        ok(code == 0 and json.loads(out)["restored"] == 1, "rmctl vault restore")
         code, out, _ = ctl("grep", "anything")
         ok(code == 0, "rmctl grep")
-        code, out, err = ctl("users", "set", "cli-bot", "--modules", "vault,kb-read", "--collections", "acme/kb-main")
+        code, out, err = ctl("users", "set", "cli-bot", "--modules", "kb-read", "--collections", "acme/kb-main")
         tok = out.strip()
         ok(code == 0 and len(tok) == 64 and "token issued once" in err, "rmctl users set: the token goes to stdout only", (out[:8], err))
         code, out, _ = ctl("users")
         ok("cli-bot" in out and tok not in out, "rmctl users lists fingerprints, never tokens")
         code, out, _ = ctl("me", token=tok)
-        ok(code == 0 and sorted(json.loads(out)["modules"]) == ["kb-read", "vault"], "the new user's token works and carries its modules")
+        ok(code == 0 and sorted(json.loads(out)["modules"]) == ["kb-read"], "the new user's token works and carries its modules")
         code, out, err = ctl("users", "rotate", "cli-bot")
         tok2 = out.strip()
         ok(code == 0 and len(tok2) == 64 and tok2 != tok and ctl("me", token=tok)[0] != 0 and ctl("me", token=tok2)[0] == 0, "rmctl users rotate: new token works, old is rejected")
@@ -576,7 +501,7 @@ def main():
         ok(st == 403 and "no access to bundle" in json.dumps(r), "...and gets a 403 for a bundle that was not granted", (st, r))
         st, r = http("POST", "/v1/tools/dist_list", token=syncer, body={})
         ok([b["name"] for b in r.get("bundles", [])] == ["skills"], "dist_list only shows granted bundles", r)
-        ok(http("POST", "/v1/tools/vault_list", token=syncer, body={})[0] == 403, "a dist-only user cannot use the vault")
+        ok(http("POST", "/v1/tools/kb_mirror", token=syncer, body={})[0] == 403, "a dist-only user cannot use the kb mirror")
         # rmctl sync
         target = os.path.join(work, "synced")
         code, out, err = ctl("sync", "skills", "--to", target, "--dry-run")
@@ -845,10 +770,10 @@ def main():
         for who in ("host-alpha-host", "host-beta-host", "unbound"):
             http("POST", "/v1/tools/admin_user_delete", body={"name": who})
 
-        print("-- two tenants on one server: separate read scope, write scope, vault and no administration")
+        print("-- two tenants on one server: separate read/write scope and no administration")
         tokens = {}
         for who, repo in (("tenant-a", "acme/kbw"), ("tenant-b", "acme/kbw2")):
-            st, r = http("POST", "/v1/tools/admin_user_set", body={"name": who, "collections": [repo], "write_repos": [repo], "modules": ["kb-read", "kb-write", "vault"]})
+            st, r = http("POST", "/v1/tools/admin_user_set", body={"name": who, "collections": [repo], "write_repos": [repo], "modules": ["kb-read", "kb-write"]})
             ok(st == 200 and r.get("token"), "admin creates " + who + " with a scope of its own repository", (st, r))
             tokens[who] = r["token"]
         ta, tb = tokens["tenant-a"], tokens["tenant-b"]
@@ -873,64 +798,22 @@ def main():
         st, r = http("POST", "/v1/tools/kb_read_page", token=tb, body={"doc_id": "git:acme/kbw2:kb/tenant-b-note.md"})
         ok("read scope" not in json.dumps(r), "B's own page passes the read-scope check", (st, r))
         st, r = http("POST", "/v1/tools/kb_read_page", token=tb, body={"doc_id": "git:acme/kbw:kb/tenant-a-note.md"})
-        ok(st in (400, 403) and "read scope" in json.dumps(r), "...and B cannot read A's", (st, r))
-        # the vault: one namespace per user
-        ok(http("POST", "/v1/vault/entry", token=ta, body={"namespace": "tenant-a", "key": "db", "value": "a-secret"})[0] in (200, 201), "A stores a secret in its own namespace")
-        ok(http("POST", "/v1/vault/entry", token=tb, body={"namespace": "tenant-b", "key": "db", "value": "b-secret"})[0] in (200, 201), "B stores one in its own")
-        st, r = http("GET", "/v1/vault/entries?ns=tenant-a", token=tb)
-        ok(st == 403 and "a-secret" not in json.dumps(r), "B cannot read A's namespace", st)
-        st, r = http("GET", "/v1/vault/entries?ns=tenant-b", token=ta)
-        ok(st == 403 and "b-secret" not in json.dumps(r), "A cannot read B's namespace", st)
-        st, r = http("POST", "/v1/vault/entry", token=ta, body={"namespace": "tenant-b", "key": "planted", "value": "x"})
-        ok(st == 403, "A cannot write into B's namespace", st)
-        st, r = http("POST", "/v1/tools/vault_list", token=tb, body={})
-        ok(st == 200 and "tenant-a" not in json.dumps(r), "B's namespace list does not mention A's", (st, r))
-        # no administration, no mirrors, and the other tenant's token is not discoverable
-        for tool_name in ("admin_users", "admin_audit", "admin_settings", "admin_user_set", "kb_mirror", "vault_mirror"):
+        ok(st in (400, 403) and "read scope" in json.dumps(r), "B cannot read A's page", (st, r))
+        for tool_name in ("admin_users", "admin_audit", "admin_settings", "admin_user_set", "kb_mirror"):
             ok(http("POST", "/v1/tools/" + tool_name, token=ta, body={})[0] == 403, f"a tenant cannot use {tool_name}")
         st, r = http("GET", "/v1/me", token=ta)
         ok(st == 200 and r.get("name") == "tenant-a" and r.get("collections") == ["acme/kbw"] and tb not in json.dumps(r), "/v1/me tells a tenant who it is and nothing about the others", r)
-        st, r = http("POST", "/v1/tools/vault_grant", token=ta, body={"namespace": "tenant-a", "user": "tenant-b"})
-        ok(st in (400, 403) and http("GET", "/v1/vault/entries?ns=tenant-a", token=tb)[0] == 403, "a tenant cannot hand its namespace to another user (only an admin grants)", (st, r))
-        ok(http("POST", "/v1/tools/vault_grant", body={"namespace": "tenant-a", "user": "tenant-b"})[0] == 200 and http("GET", "/v1/vault/entries?ns=tenant-a", token=tb)[0] == 200, "an admin can share it, and only then B reads it")
-        st, r = http("POST", "/v1/tools/vault_revoke", token=ta, body={"namespace": "tenant-a", "user": "tenant-b"})
-        ok(st == 200 and http("GET", "/v1/vault/entries?ns=tenant-a", token=tb)[0] == 403, "the owner can revoke it again", (st, r))
-        # removing a tenant leaves the other untouched and keeps its secrets with the admin
         st, r = http("POST", "/v1/tools/admin_user_delete", body={"name": "tenant-b"})
-        ok(st == 200 and http("POST", "/v1/tools/semantic_status", token=ta, body={})[0] == 200 and http("GET", "/v1/vault/entries?ns=tenant-a", token=ta)[0] == 200, "deleting tenant B leaves A working", (st, r))
+        ok(st == 200 and http("POST", "/v1/tools/semantic_status", token=ta, body={})[0] == 200, "deleting tenant B leaves A working", (st, r))
         ok(http("GET", "/v1/me", token=tb)[0] == 401, "B's token stops working")
         http("POST", "/v1/tools/admin_user_delete", body={"name": "tenant-a"})
-
-        print("-- rmvault import / export (migrating .env files)")
-        envf = os.path.join(work, "legacy.env")
-        open(envf, "w").write('# comment\nDB_PASSWORD="pa$$word #1"\nAPI_KEY=abc123\nEMPTY=\n')
-        code, out, _ = rmv("import", "--ns", "legacy", "--env-file", envf)
-        out = out.decode()
-        ok(code != 0 and "REFUSED  EMPTY" in out and "empty value" in out and "nothing written" in out, "import refuses an empty value and writes nothing", out)
-        ok(http("GET", "/v1/vault/entries?ns=legacy")[0] == 403, "...the namespace was not created")
-        open(envf, "w").write('# comment\nDB_PASSWORD="pa$$word #1"\nAPI_KEY=abc123\n')
-        code, out, _ = rmv("import", "--ns", "legacy", "--env-file", envf, "--dry-run")
-        ok(code == 0 and b"dry run" in out and b"create   DB_PASSWORD" in out and b"pa$$word" not in out, "import --dry-run shows the plan by key name only")
-        ok(http("GET", "/v1/vault/entries?ns=legacy")[0] == 403, "...and writes nothing")
-        code, out, _ = rmv("import", "--ns", "legacy", "--env-file", envf, "--tag", "legacy", "--consumer", "web/.env")
-        ok(code == 0 and b"verified 2 entries by fingerprint" in out, "import writes and verifies by fingerprint", out)
-        st, r = http("GET", "/v1/vault/entries?ns=legacy")
-        got = {e["key"]: e for e in r["entries"]}
-        ok(got["DB_PASSWORD"]["value"] == "pa$$word #1" and got["API_KEY"]["meta"]["tags"] == ["legacy"], "values and tags arrived exactly")
-        code, out, _ = rmv("import", "--ns", "legacy", "--env-file", envf)
-        ok(code == 0 and b"0 create, 0 update, 2 same" in out, "importing again changes nothing (idempotent)", out)
-        code, out, _ = rmv("diff-env", "--ns", "legacy", "--env-file", envf)
-        ok(code == 0 and b"0 different" in out, "diff-env agrees with the source file")
-        code, out, _ = rmv("fetch", "--ns", "legacy", "--env-out", "-")
-        exported = out.decode()
-        ok(code == 0 and 'DB_PASSWORD="pa\\$\\$word #1"' in exported and "API_KEY=" in exported, "export (fetch --env-out -) writes compose-safe lines to stdout", exported)
 
         print("-- read-only registry (the quickstart default): clear errors, nothing changes")
         name3 = name + "-ro"
         sh("docker", "run", "-d", "--name", name3, "--network", net, "-p", "127.0.0.1::8000",
            "-e", "GITEA_TOKEN=dummy", "-e", "GIT_REPOS=acme/none", "-e", "EMBED_URL=http://127.0.0.1:1/v1/embeddings",
            "-e", "REDIS_URL=redis://redis:6379/2", "-e", "USERS_FILE=/run/users.json",
-           "-e", "VAULT_DB=/data/vault3.sqlite3", "-e", "ALLOWED_HOSTS=127.0.0.1,localhost",
+           "-e", "AUDIT_DB=/data/audit3.sqlite3", "-e", "ALLOWED_HOSTS=127.0.0.1,localhost",
            "-e", "POLL_SECONDS=3600", "--user", f"{os.getuid()}:{os.getgid()}",
            "-v", f"{users}:/run/users.json:ro", "-v", f"{work}/data:/data", image)
         port3 = sh("docker", "port", name3, "8000/tcp").stdout.strip().split(":")[-1]
@@ -958,7 +841,7 @@ def main():
         r = sh("docker", "run", "-d", "--name", name2, "--network", net, "-p", "127.0.0.1::8000",
                "-e", "GITEA_TOKEN=dummy", "-e", "GIT_REPOS=acme/none", "-e", "EMBED_URL=http://127.0.0.1:1/v1/embeddings",
                "-e", "REDIS_URL=redis://redis:6379/1", "-e", "USERS_FILE=/run/users.json",
-               "-e", "VAULT_DB=/data/vault2.sqlite3", "-e", "ALLOWED_HOSTS=127.0.0.1,localhost",
+               "-e", "AUDIT_DB=/data/audit2.sqlite3", "-e", "ALLOWED_HOSTS=127.0.0.1,localhost",
                "-e", "MODULES=kb-read", "-e", "POLL_SECONDS=3600", "--user", f"{os.getuid()}:{os.getgid()}",
                "-v", f"{users}:/run/users.json:ro", "-v", f"{work}/data:/data", image)
         port2 = sh("docker", "port", name2, "8000/tcp").stdout.strip().split(":")[-1]
@@ -973,9 +856,9 @@ def main():
         ok(tool_names("/mcp", admin) and all(t in ("semantic_search", "list_memories", "kb_read_page", "kb_browse", "kb_grep", "semantic_status", "kb_cleanup_report") for t in tool_names("/mcp", admin)),
            "only kb-read tools exist, even for an admin")
         ok(mcp("/mcp/vault", admin, "tools/list")[0] == 404, "disabled modules have no endpoint")
-        st, r = http("POST", "/v1/tools/vault_get", body={"namespace": "x", "key": "y"})
+        st, r = http("POST", "/v1/tools/dist_list", body={})
         ok(st == 403 and "not enabled" in json.dumps(r), "a disabled module is refused (403, not enabled)", (st, r))
-        ok(http("GET", "/v1/vault/entries")[0] == 403, "the vault REST routes are closed too")
+        ok(http("GET", "/v1/vault/entries")[0] == 404, "the removed vault REST routes are gone")
         ok(http("POST", "/v1/tools/admin_user_set", body={"name": "x"})[0] == 403, "the admin module is off here too")
         st, r = http("GET", "/v1/modules")
         ok([m["name"] for m in r["modules"] if m["enabled"]] == ["kb-read"], "/v1/modules reports what is enabled")
@@ -1019,7 +902,7 @@ def main():
         def browser_login(identity, reauth=False, tamper=None, drop_login_cookie=False):
             """Walk the authorization code flow like a browser would. Returns (callback status, session Set-Cookie or None, body)."""
             idp["identity"], idp["tamper"] = identity, tamper
-            st, h, _ = raw("GET", base + "/auth/login?return=/ui/%23vault" + ("&reauth=1" if reauth else ""))
+            st, h, _ = raw("GET", base + "/auth/login?return=/ui/%23settings" + ("&reauth=1" if reauth else ""))
             assert st == 302, st
             login_cookie = cookie_of(h, "rm_login")
             st2, h2, _ = raw("GET", h["Location"].replace("host.docker.internal", "127.0.0.1"))
@@ -1078,22 +961,24 @@ def main():
         forged_payload = base64.urlsafe_b64encode(base64.urlsafe_b64decode(payload + "==").replace(b"admin", b"bobby")).rstrip(b"=").decode()
         for label, c in (("tampered payload", f"x={forged_payload}.{sig}"), ("no signature", f"x={payload}"), ("garbage", "x=garbage")):
             ok(with_session("/v1/me", c)[0] == 401, f"a {label} session cookie is rejected")
-        # step-up: a secret can be shown right after signing in, not minutes later
-        http("POST", "/v1/tools/vault_put", body={"namespace": "admin", "key": "STEP", "value": "stepval"})
-        st, r, _ = with_session("/v1/tools/vault_get", sess_cookie, "POST", {"namespace": "admin", "key": "STEP"}, csrf=csrf)
-        ok(st == 200 and r.get("value") == "stepval", "a fresh session may show a secret", (st, r))
-        st, r, _ = with_session("/v1/tools/vault_list", sess_cookie, "POST", {"namespace": "admin"}, csrf=csrf)
-        ok(st == 200, "listing does not need a recent login")
+        st, r = http("POST", "/v1/tools/admin_user_set", body={"name": "stepup-target", "operator": True})
+        ok(st == 200 and r.get("token"), "create a disposable operator for step-up")
+        # step-up: changing access needs a recent login, not minutes later
+        st, r, _ = with_session("/v1/tools/admin_elevate", sess_cookie, "POST", {"user": "stepup-target", "minutes": 10, "note": "smoke"}, csrf=csrf)
+        ok(st == 200, "a fresh session may grant an elevation", (st, r))
+        st, r, _ = with_session("/v1/tools/admin_users", sess_cookie, "POST", {}, csrf=csrf)
+        ok(st == 200, "reading does not need a recent login")
         time.sleep(5)
-        st, r, _ = with_session("/v1/tools/vault_get", sess_cookie, "POST", {"namespace": "admin", "key": "STEP"}, csrf=csrf)
-        ok(st == 401 and r.get("reauth") is True and "stepval" not in json.dumps(r), "after the step-up window, showing a secret asks for reauthentication", (st, r))
+        st, r, _ = with_session("/v1/tools/admin_elevate", sess_cookie, "POST", {"user": "stepup-target", "minutes": 10, "note": "smoke"}, csrf=csrf)
+        ok(st == 401 and r.get("reauth") is True, "after the step-up window, granting an elevation asks for reauthentication", (st, r))
         ok(with_session("/v1/tools/admin_user_rotate", sess_cookie, "POST", {"name": "bob"}, csrf=csrf)[0] == 401, "so does rotating a token")
-        ok(with_session("/v1/tools/vault_list", sess_cookie, "POST", {"namespace": "admin"}, csrf=csrf)[0] == 200, "non-risky calls keep working")
+        ok(with_session("/v1/tools/admin_users", sess_cookie, "POST", {}, csrf=csrf)[0] == 200, "non-risky calls keep working")
         st, sess2, text, hdrs2 = browser_login({"sub": "admin-sub"}, reauth=True)
         ok("prompt=login" in hdrs2["Location"] and "max_age=0" in hdrs2["Location"], "reauthentication asks the IdP to prompt (prompt=login, max_age=0)", hdrs2["Location"])
         csrf2 = with_session("/auth/status", sess2)[1]["session"]["csrf"]
-        st, r, _ = with_session("/v1/tools/vault_get", sess2, "POST", {"namespace": "admin", "key": "STEP"}, csrf=csrf2)
-        ok(st == 200 and r.get("value") == "stepval", "after reauthenticating the secret can be shown again", (st, r))
+        st, r, _ = with_session("/v1/tools/admin_elevate", sess2, "POST", {"user": "stepup-target", "minutes": 10, "note": "smoke"}, csrf=csrf2)
+        ok(st == 200, "after reauthenticating the elevation works again", (st, r))
+        http("POST", "/v1/tools/admin_user_delete", body={"name": "stepup-target"})
         # mapping and refusal
         st, none_cookie, text, _ = browser_login({"sub": "stranger", "email": "stranger@example.com"})
         ok(st == 403 and none_cookie is None and "no registry user is mapped" in text, "an identity that maps to no registry user is refused", (st, text[:120]))
@@ -1177,10 +1062,10 @@ def main():
         st2, dl = http("POST", "/v1/tools/dist_list", body={})
         ok(st == 200 and "extra" in [b["name"] for b in dl.get("bundles", [])], "a new bundle is served as soon as it is saved", dl)
         # restart-only settings are saved and flagged
-        st, r = http("POST", "/v1/tools/admin_setting_set", body={"key": "MODULES", "value": "kb-read,vault"})
+        st, r = http("POST", "/v1/tools/admin_setting_set", body={"key": "MODULES", "value": "kb-read,dist"})
         _, r2, sv = settings_view()
         ok(st == 200 and r.get("restart_required") is True and r2["pending_restart"] == ["MODULES"] and sv["MODULES"]["pending_restart"] is True, "a setting that needs a restart says so", (r, r2["pending_restart"]))
-        ok(http("GET", "/v1/modules")[1]["modules"][0]["enabled"] is True and len(http("GET", "/v1/modules")[1]["modules"]) == 8, "...and the running modules do not change until then")
+        ok(http("GET", "/v1/modules")[1]["modules"][0]["enabled"] is True and len(http("GET", "/v1/modules")[1]["modules"]) == 7, "...and the running modules do not change until then")
         http("POST", "/v1/tools/admin_setting_unset", body={"key": "MODULES"})
         _, r2, sv = settings_view()
         ok(r2["pending_restart"] == [], "putting it back clears the pending restart")
@@ -1270,10 +1155,10 @@ def main():
         ok(st == 400 and "lock you out" in json.dumps(r), "a forwarded address from a proxy that is not trusted is not believed (it cannot be used to claim an allowed address)", (st, r))
         http_h("POST", "/v1/tools/admin_setting_unset", body={"key": "TRUSTED_PROXIES"})
         ok(http_h("POST", "/v1/tools/admin_setting_set", body={"key": "ADMIN_ALLOWED_CIDRS", "value": "not-a-range"})[0] == 400, "an invalid range is refused")
-        st, r = http_h("POST", "/v1/tools/admin_setting_set", body={"key": "VAULT_ALLOWED_CIDRS", "value": "198.51.100.0/24"})
-        ok(st == 200 and http_h("POST", "/v1/tools/vault_list", body={}, headers=spoof("203.0.113.5"))[0] == 403 and http_h("POST", "/v1/tools/vault_list", body={}, headers=spoof("198.51.100.5"))[0] == 200,
-           "the vault can have its own address range", st)
-        http_h("POST", "/v1/tools/admin_setting_unset", body={"key": "VAULT_ALLOWED_CIDRS"})
+        st, r = http_h("POST", "/v1/tools/admin_setting_set", body={"key": "MIRROR_ALLOWED_CIDRS", "value": "198.51.100.0/24"})
+        ok(st == 200 and http_h("POST", "/v1/tools/kb_mirror", body={}, headers=spoof("203.0.113.5"))[0] == 403 and http_h("POST", "/v1/tools/kb_mirror", body={}, headers=spoof("198.51.100.5"))[0] != 403,
+           "the kb mirror can have its own address range", st)
+        http_h("POST", "/v1/tools/admin_setting_unset", body={"key": "MIRROR_ALLOWED_CIDRS"})
         # the admin module only for a signed-in session
         st, r = http_h("POST", "/v1/tools/admin_setting_set", body={"key": "ADMIN_REQUIRE_SESSION", "value": "true"})
         ok(st == 400 and "signed-in session" in json.dumps(r), "switching on 'admin needs a session' from a token is refused", (st, r))
@@ -1285,7 +1170,7 @@ def main():
         ok(st == 200 and len(r.get("users", [])) >= 3, "after that a token can still READ the admin module", (st, r))
         st, r = http_h("POST", "/v1/tools/admin_user_set", body={"name": "bob", "write_repos": []})
         ok(st == 403 and "signed-in session" in json.dumps(r), "...but no longer change anything with it", (st, r))
-        ok(http_h("POST", "/v1/tools/kb_scan", body={"text": "x"})[0] == 200 and http_h("POST", "/v1/tools/vault_list", body={})[0] == 200, "...while the knowledge base and the vault still work with it")
+        ok(http_h("POST", "/v1/tools/kb_scan", body={"text": "x"})[0] == 200 and http_h("POST", "/v1/tools/kb_grep", body={"pattern": "x"})[0] == 200, "...while the knowledge base still works with it")
         st, r, _ = with_session("/v1/tools/admin_users", ck, "POST", {}, csrf=csrf3)
         ok(st == 200 and len(r.get("users", [])) >= 3, "the session still administers", (st, r))
         st, mods_doc, _ = with_session("/v1/modules", ck)
@@ -1340,7 +1225,7 @@ def main():
             st, r = http_h("POST", "/v1/tools/admin_user_set", token=ops, body=bad)
             ok(st == 400, "...but cannot " + why, (st, r))
         for tool_name, body in (("admin_user_rotate", {"name": "ops-peer"}), ("admin_user_delete", {"name": "ops-peer"}),
-                                ("admin_elevate", {"user": "ops-bot", "minutes": 600}), ("vault_rewrap", {"action": "abort", "user": "ops-peer"})):
+                                ("admin_elevate", {"user": "ops-bot", "minutes": 600})):
             st, r = http_h("POST", "/v1/tools/" + tool_name, token=ops, body=body)
             ok(st in (400, 403), "...and cannot " + tool_name, (st, r))
         ok(http_h("POST", "/v1/tools/kb_mirror", token=ops, body={})[0] in (400, 403), "an operator is not an admin: the mirrors stay closed")
@@ -1375,7 +1260,7 @@ def main():
         print("-- container identity: PUID, PGID, UMASK and TZ")
         ident_env = ["-e", f"GITEA_URL=http://host.docker.internal:{fake_port}", "-e", "GITEA_TOKEN=dummy", "-e", "GIT_REPOS=acme/none",
                      "-e", "EMBED_URL=http://127.0.0.1:1/v1/embeddings", "-e", "REDIS_URL=redis://redis:6379/0", "-e", "USERS_FILE=/run/users.json",
-                     "-e", "VAULT_DB=/data/vault.sqlite3", "-e", "ALLOWED_HOSTS=127.0.0.1,localhost", "-e", "POLL_SECONDS=3600"]
+                     "-e", "AUDIT_DB=/data/audit.sqlite3", "-e", "ALLOWED_HOSTS=127.0.0.1,localhost", "-e", "POLL_SECONDS=3600"]
 
         def variant(vname, env, data_dir, extra=()):
             sh("docker", "rm", "-f", vname)
@@ -1414,7 +1299,7 @@ def main():
         rt = cfgd.get("runtime", {})
         ok(rt.get("uid") == 1234 and rt.get("gid") == 2345, "the service runs as PUID:PGID", rt)
         ok(rt.get("tz") == "Asia/Tokyo" and rt.get("utc_offset") == "+09:00", "TZ sets the time zone (offset +09:00)", rt)
-        stv = os.stat(os.path.join(ident_dir, "vault.sqlite3"))
+        stv = os.stat(os.path.join(ident_dir, "audit.sqlite3"))
         ok((stv.st_uid, stv.st_gid) == (1234, 2345), "files the service creates belong to PUID:PGID", (stv.st_uid, stv.st_gid))
         ok(stat.S_IMODE(stv.st_mode) & 0o007 == 0, "UMASK=027 keeps 'other' out of the files it creates", oct(stat.S_IMODE(stv.st_mode)))
         pre = os.stat(os.path.join(ident_dir, "preexisting.txt"))
@@ -1445,17 +1330,15 @@ def main():
         sh("docker", "rm", "-f", name + "-user")
 
         print("-- token rotation")
-        http("POST", "/v1/vault/entry", token=bob, body={"key": "mine", "value": "bobs-secret"})
         script = os.path.join(ROOT, "tools", "ops", "rotate-token.py")
         # the script edits users.json in place, so give it a writable copy the container also sees
         os.chmod(users, 0o666)
-        r = subprocess.run([sys.executable, script, "bob", "--users-file", users, "--url", base, "--admin", "admin",
-                            "--no-vault-entry"], capture_output=True, text=True, timeout=120)
+        r = subprocess.run([sys.executable, script, "bob", "--users-file", users, "--url", base, "--admin", "admin"],
+                           capture_output=True, text=True, timeout=120)
         ok(r.returncode == 0 and "verified" in r.stdout, "rotate-token.py succeeds", r.stdout[-300:] + r.stderr[-300:])
         new_bob = {u["name"]: u["token"] for u in json.load(open(users))["users"]}["bob"]
-        st, r2 = http("GET", "/v1/vault/entries?ns=bob", token=new_bob)
-        ok(st == 200 and any(x["value"] == "bobs-secret" for x in r2.get("entries", [])), "namespace readable with the new token")
-        ok(http("GET", "/v1/vault/entries?ns=bob", token=bob)[0] == 401, "old token rejected")
+        ok(http("GET", "/v1/me", token=new_bob)[0] == 200, "new token authenticates")
+        ok(http("GET", "/v1/me", token=bob)[0] == 401, "old token rejected")
     finally:
         sh("docker", "rm", "-f", name, name + "-redis", name + "-ident", name + "-bad", name + "-user")
         sh("docker", "network", "rm", net)

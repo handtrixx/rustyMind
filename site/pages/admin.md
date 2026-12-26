@@ -30,7 +30,7 @@ elevation answers with the reason.
 
 An **operator** is a user with `"operator": true` (`rmctl users set agent-ops --operator`, the Operator
 box in the GUI, or the field in the registry file). It is meant for the agent or pipeline that looks
-after rustyMind. It is not an admin: no full read scope, no vault grants, no mirrors. Only an admin can
+after rustyMind. It is not an admin: no full read scope and no mirrors. Only an admin can
 make a user an operator.
 
 ## Elevations
@@ -64,9 +64,9 @@ It may not:
 - change the `admin` or `operator` flag of anyone, change an admin or operator user, or map OIDC
   identities to a user;
 - change the settings that decide who gets in: `OIDC_*`, `AUTH_FAIL_*`, `MODULES`, `ADMIN_HOSTS`,
-  `VAULT_HOSTS`, `ADMIN_ALLOWED_CIDRS`, `VAULT_ALLOWED_CIDRS`, `TRUSTED_PROXIES` and
+  `MIRROR_HOSTS`, `ADMIN_ALLOWED_CIDRS`, `MIRROR_ALLOWED_CIDRS`, `TRUSTED_PROXIES` and
   `ADMIN_REQUIRE_SESSION` (the Settings page marks them **session only**);
-- rotate tokens or delete users, re-wrap vault keys, or grant an elevation;
+- rotate tokens or delete users, or grant an elevation;
 - use the mirrors, which stay admin only.
 
 Those need an admin in a signed-in session, so a stolen operator token can never widen its own power
@@ -77,7 +77,7 @@ or switch off the rule that protects it.
 1. Keep `ADMIN_REQUIRE_SESSION=true`. Admins sign in through your identity provider (with its second
    factor); no admin token is stored anywhere.
 2. Create one operator per automation, for example `agent-ops`, and store its token in the place your
-   secrets live (the vault is a good one). It can read everything it needs to answer questions about
+   secrets live (your approved credential manager). It can read everything it needs to answer questions about
    the system.
 3. When the agent needs to change something, the human elevates it for as long as the task takes.
 4. Afterwards, check the audit log: `rmctl audit --user agent-ops`.
@@ -86,7 +86,7 @@ or switch off the rule that protects it.
 
 If the identity provider is down or the only admin has lost access, edit the files on the host:
 
-- remove `ADMIN_REQUIRE_SESSION` from the settings file (`settings.json`, next to the vault
+- remove `ADMIN_REQUIRE_SESSION` from the settings file (`settings.json`, next to the audit
   database); it is picked up within a few seconds and token administration works again;
 - or edit the user registry to add an admin or an operator, or to rotate a token (see
   [Users and tokens](users.html)).

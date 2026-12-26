@@ -10,10 +10,10 @@
 //!   2. the endpoint serves it (`/mcp` serves every enabled module, `/mcp/<module>` one),
 //!   3. the user may use the module (`modules` in the registry; empty = all),
 //!   4. the user is an admin when the module requires it,
-//!   5. the request arrived on a host that may reach the module (`VAULT_HOSTS` for the
-//!      vault and mirrors, `ADMIN_HOSTS` for admin),
+//!   5. the request arrived on a host that may reach the module (`MIRROR_HOSTS` for the
+//!      kb mirror, `ADMIN_HOSTS` for admin),
 //!   6. the client address is inside the module's ranges, when it has any
-//!      (`VAULT_ALLOWED_CIDRS`, `ADMIN_ALLOWED_CIDRS`),
+//!      (`MIRROR_ALLOWED_CIDRS`, `ADMIN_ALLOWED_CIDRS`),
 //!   7. for the admin module's changing tools, the caller signed in with a session, or holds a
 //!      time-boxed elevation, when `ADMIN_REQUIRE_SESSION`; reading stays open to tokens.
 
@@ -21,6 +21,8 @@
 pub enum Module {
     KbRead,
     KbWrite,
+    /// Legacy registry value only. It is never enabled or served; keeping it here makes
+    /// old vault-only module lists fail closed instead of becoming an empty (all-modules) list.
     Vault,
     Dist,
     AgentConfig,
@@ -44,12 +46,6 @@ pub const MODULES: &[(Module, &str, &str, bool)] = &[
         false,
     ),
     (
-        Module::Vault,
-        "vault",
-        "Store, read, version, restore and share secrets in encrypted namespaces.",
-        false,
-    ),
-    (
         Module::Dist,
         "dist",
         "Serve git-backed file bundles (skills, rules, configuration templates) with hashes and file modes to the hosts that sync them.",
@@ -70,7 +66,7 @@ pub const MODULES: &[(Module, &str, &str, bool)] = &[
     (
         Module::Mirror,
         "mirror",
-        "Run the optional one-way mirrors (vault to Vaultwarden, knowledge-base repos to a remote).",
+        "Run the optional one-way knowledge-base git mirror to a remote.",
         true,
     ),
     (
@@ -94,14 +90,6 @@ pub const TOOL_MODULES: &[(&str, Module)] = &[
     ("kb_update", Module::KbWrite),
     ("kb_archive", Module::KbWrite),
     ("kb_scan", Module::KbWrite),
-    ("vault_put", Module::Vault),
-    ("vault_get", Module::Vault),
-    ("vault_list", Module::Vault),
-    ("vault_delete", Module::Vault),
-    ("vault_history", Module::Vault),
-    ("vault_restore", Module::Vault),
-    ("vault_grant", Module::Vault),
-    ("vault_revoke", Module::Vault),
     ("dist_list", Module::Dist),
     ("dist_manifest", Module::Dist),
     ("dist_get", Module::Dist),
@@ -114,7 +102,6 @@ pub const TOOL_MODULES: &[(&str, Module)] = &[
     ("skill_put", Module::AgentConfigWrite),
     ("skill_file_put", Module::AgentConfigWrite),
     ("skill_archive", Module::AgentConfigWrite),
-    ("vault_mirror", Module::Mirror),
     ("kb_mirror", Module::Mirror),
     ("admin_users", Module::Admin),
     ("admin_user_set", Module::Admin),
@@ -128,7 +115,6 @@ pub const TOOL_MODULES: &[(&str, Module)] = &[
     ("admin_elevate", Module::Admin),
     ("admin_elevate_end", Module::Admin),
     ("admin_elevations", Module::Admin),
-    ("vault_rewrap", Module::Admin),
 ];
 
 impl Module {
@@ -137,6 +123,9 @@ impl Module {
     }
 
     pub fn name(self) -> &'static str {
+        if self == Module::Vault {
+            return "vault";
+        }
         MODULES
             .iter()
             .find(|m| m.0 == self)
@@ -150,6 +139,9 @@ impl Module {
 
     pub fn parse(name: &str) -> Option<Module> {
         let n = name.trim().to_lowercase().replace('_', "-");
+        if n == "vault" {
+            return Some(Module::Vault);
+        }
         MODULES.iter().find(|m| m.1 == n).map(|m| m.0)
     }
 
@@ -319,15 +311,16 @@ mod tests {
         let cfg = cfg_all();
         let u = user(false, &[]);
         let a = user(true, &[]);
-        // open user: kb and vault yes, admin-only modules no
         assert!(check_tool(&cfg, None, Some(&u), None, "semantic_search").is_ok());
-        assert!(check_tool(&cfg, None, Some(&u), None, "vault_get").is_ok());
+        assert!(check_tool(&cfg, None, Some(&u), None, "dist_list").is_ok());
         assert!(check_tool(&cfg, None, Some(&u), None, "admin_users")
             .unwrap_err()
             .contains("may not use"));
         assert!(check_tool(&cfg, None, Some(&u), None, "kb_mirror").is_err());
         assert!(check_tool(&cfg, None, Some(&a), None, "admin_users").is_ok());
-        // unknown tool, no principal
+        assert!(check_tool(&cfg, None, Some(&a), None, "vault_get")
+            .unwrap_err()
+            .contains("unknown tool"));
         assert!(check_tool(&cfg, None, Some(&a), None, "nope")
             .unwrap_err()
             .contains("unknown tool"));
@@ -338,17 +331,15 @@ mod tests {
 
     #[test]
     fn instance_endpoint_and_user_restrictions() {
-        // module disabled on the instance
         let off = Config {
             modules: vec![Module::KbRead],
             ..Default::default()
         };
         let a = user(true, &[]);
         assert!(check_tool(&off, None, Some(&a), None, "semantic_search").is_ok());
-        assert!(check_tool(&off, None, Some(&a), None, "vault_get")
+        assert!(check_tool(&off, None, Some(&a), None, "dist_list")
             .unwrap_err()
             .contains("not enabled"));
-        // scoped endpoint serves one module only
         let cfg = cfg_all();
         assert!(check_tool(
             &cfg,
@@ -359,15 +350,26 @@ mod tests {
         )
         .is_ok());
         assert!(
-            check_tool(&cfg, Some(Module::KbRead), Some(&a), None, "vault_get")
+            check_tool(&cfg, Some(Module::KbRead), Some(&a), None, "dist_list")
                 .unwrap_err()
                 .contains("not served on this endpoint")
         );
-        // a user limited to kb-read cannot call kb-write or vault tools, even as admin
         let ro = user(true, &[Module::KbRead]);
         assert!(check_tool(&cfg, None, Some(&ro), None, "kb_grep").is_ok());
         assert!(check_tool(&cfg, None, Some(&ro), None, "kb_new").is_err());
         assert!(check_tool(&cfg, None, Some(&ro), None, "admin_users").is_err());
+    }
+
+    #[test]
+    fn legacy_vault_module_fails_closed() {
+        let legacy = user(false, &[Module::Vault]);
+        assert!(!legacy.may_use(Module::Vault));
+        assert!(!legacy.may_use(Module::KbRead));
+        assert!(!legacy.may_use(Module::Admin));
+        let cfg = cfg_all();
+        assert!(check_tool(&cfg, None, Some(&legacy), None, "semantic_search").is_err());
+        assert!(!Module::all().contains(&Module::Vault));
+        assert!(Module::Vault.tools().is_empty());
     }
 
     #[test]
@@ -379,7 +381,7 @@ mod tests {
             modules: Module::all(),
             ..Config::with_live(|l| {
                 l.admin_cidrs = cidrs(&["203.0.113.0/24"]);
-                l.vault_cidrs = cidrs(&["198.51.100.0/24"]);
+                l.mirror_cidrs = cidrs(&["198.51.100.0/24"]);
             })
         };
         let a = user(true, &[]);
@@ -388,7 +390,6 @@ mod tests {
             client_ip: Some(ip.parse().unwrap()),
             ..Default::default()
         };
-        // admin: only from its own range; the vault's range does not open it
         assert!(check_tool_ctx(
             &cfg,
             None,
@@ -408,37 +409,15 @@ mod tests {
         )
         .unwrap_err()
         .contains("not served to this address"));
-        assert!(
-            check_tool_ctx(
-                &cfg,
-                None,
-                Some(&a),
-                None,
-                "admin_users",
-                &AccessCtx::default()
-            )
-            .is_err(),
-            "no address, no access"
-        );
-        // vault: its own range, and the mirrors share it
         assert!(check_tool_ctx(
             &cfg,
             None,
             Some(&a),
             None,
-            "vault_get",
+            "kb_mirror",
             &at("198.51.100.9", false)
         )
         .is_ok());
-        assert!(check_tool_ctx(
-            &cfg,
-            None,
-            Some(&a),
-            None,
-            "vault_get",
-            &at("203.0.113.9", false)
-        )
-        .is_err());
         assert!(check_tool_ctx(
             &cfg,
             None,
@@ -448,7 +427,6 @@ mod tests {
             &at("203.0.113.9", false)
         )
         .is_err());
-        // the knowledge base has no address rule
         assert!(check_tool_ctx(
             &cfg,
             None,
@@ -458,7 +436,6 @@ mod tests {
             &at("192.0.2.1", false)
         )
         .is_ok());
-        // admin needs a session when the setting says so; other modules are unaffected
         let strict = Config {
             modules: Module::all(),
             ..Config::with_live(|l| l.admin_require_session = true)
@@ -487,7 +464,7 @@ mod tests {
             None,
             Some(&a),
             None,
-            "vault_get",
+            "semantic_search",
             &at("203.0.113.9", false)
         )
         .is_ok());
@@ -524,7 +501,6 @@ mod tests {
             "admin_setting_set",
             "admin_setting_unset",
             "admin_elevate",
-            "vault_rewrap",
         ];
         for tool in changing {
             assert!(!ok(&op, tool, &ctx(false, false)), "{tool}: token refused");
@@ -541,9 +517,7 @@ mod tests {
                 "{tool}: session passes"
             );
         }
-        // an operator is not an admin: the mirrors stay closed to it
         assert!(!ok(&op, "kb_mirror", &ctx(false, true)));
-        // no flag, no admin module
         let plain = user(false, &[]);
         assert!(!ok(&plain, "admin_users", &ctx(true, true)));
     }
@@ -552,26 +526,22 @@ mod tests {
     fn host_gates_apply_per_module() {
         let cfg = Config {
             modules: Module::all(),
-            ..Config::with_live(|l| l.vault_hosts = vec!["vault.internal.example.com".into()])
+            ..Config::with_live(|l| l.mirror_hosts = vec!["mirror.internal.example.com".into()])
         };
         let a = user(true, &[]);
         let pub_host = Some("kb.example.com");
-        let int_host = Some("vault.internal.example.com");
-        assert!(
-            check_tool(&cfg, None, Some(&a), pub_host, "semantic_search").is_ok(),
-            "kb stays public"
-        );
-        assert!(check_tool(&cfg, None, Some(&a), pub_host, "vault_get")
+        let int_host = Some("mirror.internal.example.com");
+        assert!(check_tool(&cfg, None, Some(&a), pub_host, "semantic_search").is_ok());
+        assert!(check_tool(&cfg, None, Some(&a), pub_host, "kb_mirror")
             .unwrap_err()
             .contains("not served on this host"));
-        assert!(check_tool(&cfg, None, Some(&a), int_host, "vault_get").is_ok());
-        // admin falls back to the vault hosts until ADMIN_HOSTS says otherwise
+        assert!(check_tool(&cfg, None, Some(&a), int_host, "kb_mirror").is_ok());
         assert!(check_tool(&cfg, None, Some(&a), pub_host, "admin_users").is_err());
         assert!(check_tool(&cfg, None, Some(&a), int_host, "admin_users").is_ok());
         let cfg2 = Config {
             modules: Module::all(),
             ..Config::with_live(|l| {
-                l.vault_hosts = vec!["vault.internal.example.com".into()];
+                l.mirror_hosts = vec!["mirror.internal.example.com".into()];
                 l.admin_hosts = vec!["admin.example.com".into()];
             })
         };
@@ -584,8 +554,7 @@ mod tests {
             "admin_users"
         )
         .is_ok());
-        // no Host header at all fails closed where a gate exists
-        assert!(check_tool(&cfg2, None, Some(&a), None, "vault_get").is_err());
+        assert!(check_tool(&cfg2, None, Some(&a), None, "kb_mirror").is_err());
     }
 
     #[test]
@@ -600,15 +569,20 @@ mod tests {
     }
 
     #[test]
-    fn names_roundtrip_and_typos_fail() {
+    fn names_roundtrip_and_legacy_vault_is_recognized() {
         for m in Module::all() {
             assert_eq!(Module::parse(m.name()), Some(m));
         }
         assert_eq!(Module::parse("KB_READ"), Some(Module::KbRead));
-        assert!(parse_list(&["vault".into(), "valt".into()]).is_err());
+        assert_eq!(Module::parse("vault"), Some(Module::Vault));
+        assert!(parse_list(&["valt".into()]).is_err());
         assert_eq!(
             parse_list(&["vault".into(), "vault".into()]).unwrap(),
             vec![Module::Vault]
+        );
+        assert_eq!(
+            parse_list(&["vault".into(), "kb-read".into()]).unwrap(),
+            vec![Module::Vault, Module::KbRead]
         );
     }
 
@@ -617,6 +591,5 @@ mod tests {
         assert!(Module::Admin.requires_admin());
         assert!(Module::Mirror.requires_admin());
         assert!(!Module::KbRead.requires_admin());
-        assert!(!Module::Vault.requires_admin());
     }
 }

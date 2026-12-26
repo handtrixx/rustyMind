@@ -28,7 +28,7 @@ pub struct UserEntry {
     /// Write scope for the kb write tools: repo names. Empty = no writes.
     #[serde(default)]
     pub write_repos: Vec<String>,
-    /// Vault admin + full status detail + global namespace management.
+    /// Full read scope and admin tools.
     #[serde(default)]
     pub admin: bool,
     /// Modules this user may use (see `modules.rs`). Empty = every enabled module.
@@ -40,8 +40,8 @@ pub struct UserEntry {
     /// OIDC identities allowed to sign in as this user: `sub:<subject>` or `email:<address>`.
     #[serde(default)]
     pub oidc: Vec<String>,
-    /// An operator may use the admin module's operational tools (never as an admin: no vault
-    /// bypass, no full read scope). With `ADMIN_REQUIRE_SESSION` it can change things only
+    /// An operator may use the admin module's operational tools (never as an admin: no full
+    /// read scope). With `ADMIN_REQUIRE_SESSION` it can change things only
     /// while an administrator has granted it a time-boxed elevation.
     #[serde(default)]
     pub operator: bool,
@@ -85,6 +85,10 @@ impl Principal {
 
     /// May this principal use `module` (user allow-list and the admin requirement)?
     pub fn may_use(&self, module: Module) -> bool {
+        // The removed vault module is a disabled legacy value, never a usable module.
+        if module == Module::Vault {
+            return false;
+        }
         // The admin module is open to operators as well; the mirrors stay admin-only.
         let allowed = if module == Module::Admin {
             self.admin || self.operator
@@ -173,8 +177,8 @@ pub fn generate_token() -> String {
     hex::encode(b)
 }
 
-/// User names: 1-64 of letters, digits, `.`, `_`, `-` (they appear in logs, audit rows
-/// and as vault namespace names, so no separators or control characters).
+/// User names: 1-64 of letters, digits, `.`, `_`, `-` (they appear in logs and audit rows,
+/// so no separators or control characters).
 pub fn valid_user_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -426,8 +430,7 @@ impl Registry {
         Ok(true)
     }
 
-    /// Swap a user's token (the vault re-wrap is the caller's job: stage before this,
-    /// commit after).
+    /// Swap a user's token. The old token stops working as soon as the registry is persisted.
     pub async fn replace_token(&self, name: &str, new_token: &str) -> Result<(), String> {
         self.entries().await;
         let mut state = self.state.lock().await;
@@ -467,16 +470,6 @@ impl Registry {
     /// A copy of the registry entries (for OIDC identity mapping).
     pub async fn snapshot(&self) -> Vec<UserEntry> {
         self.entries().await
-    }
-
-    /// The raw token of a user by name - needed only for vault grants (wrapping the
-    /// namespace data key for the grantee). Never log or expose the result.
-    pub async fn token_of(&self, name: &str) -> Option<String> {
-        self.entries()
-            .await
-            .into_iter()
-            .find(|u| u.name == name)
-            .map(|u| u.token)
     }
 
     pub async fn user_names(&self) -> Vec<String> {
@@ -691,7 +684,10 @@ mod admin_tests {
         assert_eq!(p.modules, vec![Module::KbRead, Module::Vault]);
         assert!(!p.admin);
         assert!(
-            p.may_use(Module::Vault) && !p.may_use(Module::KbWrite) && !p.may_use(Module::Admin)
+            !p.may_use(Module::Vault)
+                && p.may_use(Module::KbRead)
+                && !p.may_use(Module::KbWrite)
+                && !p.may_use(Module::Admin)
         );
         // updating keeps the token and changes only what was given
         assert!(reg

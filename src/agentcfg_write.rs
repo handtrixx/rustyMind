@@ -308,7 +308,7 @@ impl RustyMind {
         {
             Ok(created) => {
                 self.config_changed(&repo);
-                self.vault
+                self.audit
                     .audit_action(&principal.name, "rules-set", "rules/agents.md");
                 json!({"ok": true, "path": "rules/agents.md", "created": created}).to_string()
             }
@@ -350,7 +350,7 @@ impl RustyMind {
         {
             Ok(created) => {
                 self.config_changed(&repo);
-                self.vault
+                self.audit
                     .audit_action(&principal.name, "host-note-set", &host);
                 json!({"ok": true, "path": path, "created": created}).to_string()
             }
@@ -436,7 +436,7 @@ impl RustyMind {
         {
             Ok(created) => {
                 self.config_changed(&repo);
-                self.vault.audit_action(&principal.name, "skill-put", &name);
+                self.audit.audit_action(&principal.name, "skill-put", &name);
                 json!({"ok": true, "path": path, "created": created,
                        "audience": if audience.is_empty() { json!("everyone") } else { json!(audience) }})
                 .to_string()
@@ -497,7 +497,7 @@ impl RustyMind {
         {
             Ok(created) => {
                 self.config_changed(&repo);
-                self.vault.audit_action(
+                self.audit.audit_action(
                     &principal.name,
                     "skill-file-put",
                     &format!("{name}/{rel}"),
@@ -574,7 +574,7 @@ impl RustyMind {
         {
             Ok(_) => {
                 self.config_changed(&repo);
-                self.vault
+                self.audit
                     .audit_action(&principal.name, "skill-archive", &name);
                 json!({"ok": true, "archived": name}).to_string()
             }

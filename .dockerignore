@@ -3,7 +3,6 @@
 .git
 target
 data
-vault-data
 .env
 users.json
 *.log

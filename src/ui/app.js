@@ -4,7 +4,7 @@
      goes through textContent, so a page or a secret cannot inject markup;
    - no inline handlers or inline styles; events are attached with addEventListener;
    - the token lives in sessionStorage only and is sent as a bearer header, never a cookie.
-   Everything here calls the same REST door (/v1/tools, /v1/vault, /v1/modules) that CI
+   Everything here calls the same REST door (/v1/tools, /v1/modules) that CI
    and scripts use, so the interface can never do anything the API cannot. */
 "use strict";
 
@@ -59,13 +59,6 @@ function confirmDialog(title, body, actionLabel, danger) {
   });
 }
 
-function download(name, bytes, type) {
-  const url = URL.createObjectURL(new Blob([bytes], { type: type || "application/octet-stream" }));
-  const a = h("a", { href: url, download: name });
-  document.body.append(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 // ---------------------------------------------------------------- API
 
 class ApiError extends Error { constructor(status, message, body) { super(message); this.status = status; this.body = body; } }
@@ -106,17 +99,11 @@ async function run(label, fn) {
   catch (e) { toast((label ? label + ": " : "") + e.message, true); return undefined; }
 }
 
-const b64 = {
-  enc: (u8) => { let s = ""; u8.forEach((b) => { s += String.fromCharCode(b); }); return btoa(s); },
-  dec: (s) => Uint8Array.from(atob(s.trim()), (c) => c.charCodeAt(0)),
-};
-
 // ---------------------------------------------------------------- shell
 
 const PAGES = [
   { id: "dashboard", label: "Dashboard", module: null },
   { id: "kb", label: "Knowledge base", module: "kb-read" },
-  { id: "vault", label: "Vault", module: "vault" },
   { id: "files", label: "Files", module: "dist" },
   { id: "rules", label: "Rules", module: "agent-config" },
   { id: "skills", label: "Skills", module: "agent-config" },
@@ -336,136 +323,6 @@ async function kbView() {
       h("div", {}, h("button", { class: "primary", on: { click: go } }, "Search")),
       usable("kb-write") ? h("div", {}, h("button", { on: { click: newPage } }, "New page")) : null),
     results, pageBox);
-}
-
-// ---------------------------------------------------------------- vault
-
-async function vaultView() {
-  const ns = h("input", { type: "text", id: "ns", placeholder: "namespace, for example proj-web", "aria-label": "Namespace" });
-  const out = h("div", {});
-  const admin = usable("admin");
-  async function load(name) {
-    if (!name) return;
-    location.hash = "#vault/" + encodeURIComponent(name);
-    clear(out).append(h("p", { class: "muted", text: "Loading..." }));
-    try {
-      const r = await tool("vault_list", { namespace: name, include_retired: true });
-      clear(out).append(h("div", { class: "row" },
-        h("h2", { text: name }),
-        h("button", { on: { click: () => entryDialog(name) } }, "New entry"),
-        admin ? h("button", { on: { click: () => grantDialog(name) } }, "Share") : null),
-        r.entries.length ? entriesTable(name, r.entries) : h("p", { class: "muted", text: "No entries in this namespace." }));
-    } catch (e) {
-      if (e.status === 403 && /no access/i.test(e.message)) {
-        // A namespace that does not exist yet reads as "no access" on purpose (strict fetch);
-        // saving a first entry creates it when the caller is allowed to.
-        clear(out).append(h("div", { class: "row" }, h("h2", { text: name }),
-          h("button", { on: { click: () => entryDialog(name) } }, "New entry")),
-          h("p", { class: "muted" }, "This namespace does not exist yet, or you cannot read it. Saving a first entry creates it when you are allowed to."));
-      } else { clear(out).append(h("div", { class: "notice error", text: e.message })); }
-    }
-  }
-  function entriesTable(name, entries) {
-    return h("div", { class: "tablewrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, ["Key", "Version", "Tags", "Updated", ""].map((c) => h("th", { scope: "col" }, c)))),
-      h("tbody", {}, entries.map((e) => h("tr", {},
-        h("td", {}, h("code", { text: e.key }), e.meta && e.meta.kind === "file" ? h("span", { class: "chip" }, "file") : null,
-          e.meta && e.meta.status === "retired" ? h("span", { class: "chip warn" }, "retired") : null),
-        h("td", { text: "v" + e.version }),
-        h("td", {}, ((e.meta && e.meta.tags) || []).map((t) => h("span", { class: "chip", text: t }))),
-        h("td", { class: "small muted", text: (e.updated || "").replace("T", " ").slice(0, 19) + " by " + e.updated_by }),
-        h("td", { class: "actions" },
-          h("button", { on: { click: () => reveal(name, e) } }, e.meta && e.meta.kind === "file" ? "Download" : "Show"), " ",
-          h("button", { on: { click: () => historyDialog(name, e.key) } }, "History"), " ",
-          h("button", { class: "danger", on: { click: () => remove(name, e.key) } }, "Delete")))))));
-  }
-  async function reveal(name, e) {
-    await run("Read", async () => {
-      const r = await tool("vault_get", { namespace: name, key: e.key });
-      if (r.meta && r.meta.kind === "file") { download(r.meta.file_name || e.key, b64.dec(r.value), "application/octet-stream"); toast("Downloaded " + (r.meta.file_name || e.key)); return; }
-      const pre = h("pre", { text: r.value });
-      const dlg = h("dialog", {}, h("h2", { text: name + " / " + e.key }),
-        h("p", { class: "small muted" }, "Version " + r.version + ", fingerprint ", h("code", { text: r.fp }), ". This window closes itself after 30 seconds."),
-        pre, h("div", { class: "row" },
-          h("button", { on: { click: () => copy(r.value) } }, "Copy"), h("button", { class: "primary", on: { click: () => dlg.close() } }, "Close")));
-      const timer = setTimeout(() => dlg.close(), 30000);
-      dlg.addEventListener("close", () => { clearTimeout(timer); pre.textContent = ""; dlg.remove(); });
-      document.body.append(dlg); dlg.showModal();
-    });
-  }
-  async function remove(name, key) {
-    if (!(await confirmDialog("Delete entry?", name + " / " + key + " is deleted. Its last state stays in the history and can be restored.", "Delete", true))) return;
-    await run("Delete", async () => { await tool("vault_delete", { namespace: name, key }); toast("Deleted"); await load(name); });
-  }
-  function entryDialog(name) {
-    const key = h("input", { type: "text", id: "ek" }), val = h("textarea", { id: "ev" }), file = h("input", { type: "file", id: "ef" });
-    const tags = h("input", { type: "text", id: "et", placeholder: "comma, separated" }), cons = h("input", { type: "text", id: "ec", placeholder: "who uses it" });
-    const dlg = h("dialog", {}, h("h2", { text: "New or changed entry in " + name }),
-      h("div", { class: "field" }, h("label", { for: "ek" }, "Key"), key),
-      h("div", { class: "field" }, h("label", { for: "ev" }, "Value"), val),
-      h("div", { class: "field" }, h("label", { for: "ef" }, "Or a file (stored as a file entry, up to 1 MiB)"), file),
-      h("div", { class: "field" }, h("label", { for: "et" }, "Tags"), tags),
-      h("div", { class: "field" }, h("label", { for: "ec" }, "Consumers (plaintext note, never put secrets here)"), cons),
-      h("div", { class: "row" },
-        h("button", { class: "primary", on: { click: async () => {
-          const meta = {}; const t = tags.value.split(",").map((x) => x.trim()).filter(Boolean); if (t.length) meta.tags = t;
-          const c = cons.value.split(",").map((x) => x.trim()).filter(Boolean); if (c.length) meta.consumers = c;
-          let value = val.value;
-          if (file.files && file.files[0]) {
-            value = b64.enc(new Uint8Array(await file.files[0].arrayBuffer()));
-            meta.kind = "file"; meta.file_name = file.files[0].name; meta.file_mode = "0600";
-          }
-          if (!key.value.trim() || !value) { toast("Key and value are required", true); return; }
-          const ok = await run("Save", async () => { const r = await tool("vault_put", { namespace: name, key: key.value.trim(), value, meta: Object.keys(meta).length ? meta : undefined }); toast("Saved as version " + r.version); return true; });
-          if (ok) { dlg.close(); await load(name); } } } }, "Save"),
-        h("button", { on: { click: () => dlg.close() } }, "Cancel")));
-    dlg.addEventListener("close", () => { val.value = ""; dlg.remove(); });
-    document.body.append(dlg); dlg.showModal();
-  }
-  async function historyDialog(name, key) {
-    await run("History", async () => {
-      const r = await tool("vault_history", { namespace: name, key });
-      const dlg = h("dialog", {}, h("h2", { text: "History of " + key }),
-        h("p", { class: "small muted" }, "The number is a fingerprint of the value, never the value. Restoring makes a version current as a new version."),
-        h("div", { class: "tablewrap" }, h("table", {},
-          h("thead", {}, h("tr", {}, ["Version", "State", "Fingerprint", "When", ""].map((c) => h("th", { scope: "col" }, c)))),
-          h("tbody", {}, r.versions.map((v) => h("tr", {},
-            h("td", { text: "v" + v.version }), h("td", {}, h("span", { class: "chip" + (v.state === "current" ? " ok" : "") }, v.state)),
-            h("td", { class: "mono small", text: v.fp }), h("td", { class: "small muted", text: (v.saved || "").replace("T", " ").slice(0, 19) + " by " + v.saved_by }),
-            h("td", { class: "actions" }, v.state === "current" ? null : h("button", { on: { click: async () => {
-              const ok = await run("Restore", async () => { const x = await tool("vault_restore", { namespace: name, key, version: v.version }); toast("Restored as version " + x.version); return true; });
-              if (ok) { dlg.close(); await load(name); } } } }, "Restore"))))))),
-        h("div", { class: "row" }, h("button", { class: "primary", on: { click: () => dlg.close() } }, "Close")));
-      dlg.addEventListener("close", () => dlg.remove());
-      document.body.append(dlg); dlg.showModal();
-    });
-  }
-  function grantDialog(name) {
-    const user = h("input", { type: "text", id: "gu", placeholder: "user name" });
-    const dlg = h("dialog", {}, h("h2", { text: "Share " + name }),
-      h("p", { class: "small muted" }, "Admin only. The namespace key is wrapped for the user's token; revoke removes it again."),
-      h("div", { class: "field" }, h("label", { for: "gu" }, "User"), user),
-      h("div", { class: "row" },
-        h("button", { class: "primary", on: { click: async () => { const ok = await run("Grant", async () => { await tool("vault_grant", { namespace: name, user: user.value.trim() }); toast("Granted"); return true; }); if (ok) dlg.close(); } } }, "Grant"),
-        h("button", { class: "danger", on: { click: async () => { const ok = await run("Revoke", async () => { const r = await tool("vault_revoke", { namespace: name, user: user.value.trim() }); toast(r.revoked ? "Revoked" : "Nothing to revoke"); return true; }); if (ok) dlg.close(); } } }, "Revoke"),
-        h("button", { on: { click: () => dlg.close() } }, "Cancel")));
-    dlg.addEventListener("close", () => dlg.remove());
-    document.body.append(dlg); dlg.showModal();
-  }
-
-  const view = h("div", {}, h("h1", { text: "Vault" }),
-    h("p", { class: "sub", text: "Secrets live in namespaces. Open one to see its entries, their versions and who can use it. Values are hidden until you ask." }),
-    h("div", { class: "row" }, h("div", { class: "grow" }, h("label", { for: "ns" }, "Namespace"), ns),
-      h("div", {}, h("button", { class: "primary", on: { click: () => load(ns.value.trim()) } }, "Open"))),
-    out);
-  ns.addEventListener("keydown", (e) => { if (e.key === "Enter") load(ns.value.trim()); });
-  const wanted = decodeURIComponent((location.hash.split("/")[1] || "")) || state.me || "";
-  if (wanted) { ns.value = wanted; setTimeout(() => load(wanted), 0); }
-  else if (admin) {
-    // Admins can see every namespace through the user list: offer the users' own namespaces.
-    out.append(h("p", { class: "small muted" }, "Open a namespace by name. Each user has one named like themselves."));
-  }
-  return view;
 }
 
 // ---------------------------------------------------------------- files (dist)
@@ -705,12 +562,12 @@ async function usersView() {
     secret.scrollIntoView({ behavior: "smooth", block: "start" });
   }
   async function rotate(name) {
-    if (!(await confirmDialog("Rotate token?", "A new token is issued for " + name + " and the old one stops working. Their vault namespaces stay readable.", "Rotate", false))) return;
+    if (!(await confirmDialog("Rotate token?", "A new token is issued for " + name + " and the old one stops working.", "Rotate", false))) return;
     await run("Rotate", async () => { const x = await tool("admin_user_rotate", { name }); pendingToken = { title: "New token", name, token: x.token }; if (x.warning) toast(x.warning); render(); });
   }
   async function del(name) {
-    if (!(await confirmDialog("Delete user?", name + " is removed. You take over their vault namespaces, so nothing is orphaned.", "Delete", true))) return;
-    await run("Delete", async () => { const x = await tool("admin_user_delete", { name }); toast("Deleted; took over " + x.namespaces_taken_over.length + " namespace(s)"); render(); });
+    if (!(await confirmDialog("Delete user?", name + " is removed. Their tokens and elevations stop working.", "Delete", true))) return;
+    await run("Delete", async () => { await tool("admin_user_delete", { name }); toast("Deleted"); render(); });
   }
   async function endElevation(user) {
     await run("End elevation", async () => { await tool("admin_elevate_end", { user }); toast("Elevation of " + user + " ended"); render(); });
@@ -746,7 +603,7 @@ async function usersView() {
     const split = (s) => s.split(",").map((x) => x.trim()).filter(Boolean);
     const dlg = h("dialog", {}, h("h2", { text: u ? "Edit " + u.name : "New user" }),
       h("div", { class: "field" }, h("label", { for: "un" }, "Name"), f.name),
-      h("div", { class: "field" }, h("label", { class: "check" }, f.admin, "Admin (full read scope, vault grants, admin tools)")),
+      h("div", { class: "field" }, h("label", { class: "check" }, f.admin, "Admin (full read scope and admin tools)")),
       h("div", { class: "field" }, h("label", { class: "check" }, f.operator, "Operator (reads the admin module; changes only while elevated)")),
       h("div", { class: "field" }, h("label", { for: "uc" }, "Read scope (repositories)"), f.cols),
       h("div", { class: "field" }, h("label", { for: "uw" }, "Write scope (repositories)"), f.writes),
@@ -908,7 +765,7 @@ async function toolsView() {
     h("div", {}, form, result));
 }
 
-const VIEWS = { dashboard: dashboardView, kb: kbView, vault: vaultView, files: filesView, rules: rulesView, skills: skillsView, users: usersView, audit: auditView, settings: settingsView, tools: toolsView };
+const VIEWS = { dashboard: dashboardView, kb: kbView, files: filesView, rules: rulesView, skills: skillsView, users: usersView, audit: auditView, settings: settingsView, tools: toolsView };
 
 // ---------------------------------------------------------------- start
 

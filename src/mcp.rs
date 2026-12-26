@@ -1,10 +1,10 @@
-//! MCP tool surface: read tools , the kb write point,
-//! and the per-user vault.
+//! MCP tool surface: read tools and the audited kb write point.
 //!
-//! Every tool resolves the caller's principal from the task-local set by the auth
+//! Every tool resolves the caller's principal from the request extensions set by the auth
 //! middleware and FAILS CLOSED without one. Read scope (collections) and write scope
-//! (repos) are enforced per principal here; the vault enforces its own namespace ACLs.
+//! (repos) are enforced per principal here.
 
+use crate::audit::Audit;
 use crate::cleanup::Cleanup;
 use crate::config::Config;
 use crate::git::Git;
@@ -12,12 +12,10 @@ use crate::identity::Registry;
 use crate::identity::{doc_repo, scoped_collection, scoped_repos, Principal};
 use crate::indexer::Indexer;
 use crate::kbmirror::KbMirror;
-use crate::mirror::VaultwardenMirror;
 use crate::modules::{self, Module};
 use crate::scan::scan_text;
 use crate::search::Searcher;
 use crate::store::Store;
-use crate::vault::{EntryFilter, EntryMeta, Vault};
 use crate::write::Writer;
 use axum::http::request::Parts;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -37,8 +35,7 @@ pub struct RustyMind {
     pub searcher: Searcher,
     pub indexer: Arc<Indexer>,
     pub writer: Option<Writer>,
-    pub vault: Arc<Vault>,
-    pub mirror: Arc<VaultwardenMirror>,
+    pub audit: Arc<Audit>,
     pub kbmirror: Arc<KbMirror>,
     pub registry: Arc<Registry>,
     /// The parsed agent-config repository (see `agentcfg.rs`).
@@ -196,114 +193,6 @@ pub struct KbGrepParams {
 pub struct KbScanParams {
     /// Text to scan for secret-shaped values (findings report line numbers only).
     pub text: String,
-}
-
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-pub struct VaultPutParams {
-    /// Namespace; default = your own user namespace.
-    #[serde(default)]
-    pub namespace: Option<String>,
-    /// Entry key (e.g. "gitea/token").
-    pub key: String,
-    /// Secret value (stored encrypted; never logged).
-    pub value: String,
-    /// Keep this entry OUT of the Vaultwarden mirror (default false). Mirroring
-    /// puts the plaintext into Vaultwarden - opt out for anything that should
-    /// not live there.
-    #[serde(default)]
-    pub no_mirror: bool,
-    /// Descriptors: kind ("text"|"file"; a file's value is base64), tags, status
-    /// ("active"|"retired"), consumers, note, file_name, file_mode. Stored in
-    /// PLAINTEXT - never put a secret in there. Omitted = keep the existing ones.
-    #[serde(default)]
-    pub meta: Option<EntryMeta>,
-}
-
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-pub struct VaultGetParams {
-    /// Namespace; default = your own user namespace.
-    #[serde(default)]
-    pub namespace: Option<String>,
-    /// Entry key.
-    pub key: String,
-}
-
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-pub struct VaultListParams {
-    /// Namespace; default = your own user namespace.
-    #[serde(default)]
-    pub namespace: Option<String>,
-    /// Only entries carrying this tag.
-    #[serde(default)]
-    pub tag: Option<String>,
-    /// Only keys starting with this prefix.
-    #[serde(default)]
-    pub prefix: Option<String>,
-    /// Include entries with status "retired" (default: hidden).
-    #[serde(default)]
-    pub include_retired: bool,
-}
-
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-pub struct VaultHistoryParams {
-    /// Namespace; default = your own user namespace.
-    #[serde(default)]
-    pub namespace: Option<String>,
-    pub key: String,
-}
-
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-pub struct VaultRestoreParams {
-    /// Namespace; default = your own user namespace.
-    #[serde(default)]
-    pub namespace: Option<String>,
-    pub key: String,
-    /// A previous version number from vault_history.
-    pub version: i64,
-}
-
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-pub struct VaultRewrapParams {
-    /// Registry user whose token is being rotated.
-    pub user: String,
-    /// "stage" (wrap their keys for new_token), "commit" (promote after the
-    /// users.json swap) or "abort" (drop the staged copies).
-    pub action: String,
-    /// The new token (stage only). Treat like any secret.
-    #[serde(default)]
-    pub new_token: Option<String>,
-}
-
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-pub struct VaultDeleteParams {
-    /// Namespace; default = your own user namespace.
-    #[serde(default)]
-    pub namespace: Option<String>,
-    /// Entry key.
-    pub key: String,
-}
-
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-pub struct VaultGrantParams {
-    /// Namespace to grant access to (admin only).
-    pub namespace: String,
-    /// User name from the registry to grant (admin only).
-    pub user: String,
-}
-
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-pub struct VaultRevokeParams {
-    /// Namespace (admin or the namespace owner).
-    pub namespace: String,
-    /// User whose access is revoked.
-    pub user: String,
-}
-
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-pub struct VaultMirrorParams {
-    /// Only read and report; write nothing to Vaultwarden.
-    #[serde(default)]
-    pub dry_run: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -483,11 +372,11 @@ impl RustyMind {
                 // Which registry entries are in use: last seen,
                 // request count, last client address/agent; entries that never
                 // authenticated since tracking started are listed separately.
-                let activity = self.vault.client_activity();
+                let activity = self.audit.client_activity();
                 let seen: std::collections::HashSet<&str> =
                     activity.iter().map(|a| a.0.as_str()).collect();
                 let never: Vec<String> = self
-                    .vault
+                    .audit
                     .registry_names()
                     .await
                     .into_iter()
@@ -598,7 +487,7 @@ impl RustyMind {
             .await
         {
             Ok(v) => {
-                self.vault
+                self.audit
                     .audit_kb(&principal.name, "kb_new", &format!("{repo}:{}", p.id));
                 v.to_string()
             }
@@ -643,7 +532,7 @@ impl RustyMind {
             .await
         {
             Ok(v) => {
-                self.vault
+                self.audit
                     .audit_kb(&principal.name, "kb_update", &format!("{repo}:{}", p.id));
                 v.to_string()
             }
@@ -676,7 +565,7 @@ impl RustyMind {
             .await
         {
             Ok(v) => {
-                self.vault
+                self.audit
                     .audit_kb(&principal.name, "kb_archive", &format!("{repo}:{}", p.id));
                 v.to_string()
             }
@@ -717,268 +606,7 @@ impl RustyMind {
         }
     }
 
-    // --- vault ---
-
-    #[tool(
-        description = "Store a secret in your encrypted vault namespace (ChaCha20-Poly1305 envelope; values are never logged). Default namespace = your own user name."
-    )]
-    async fn vault_put(
-        &self,
-        Parameters(p): Parameters<VaultPutParams>,
-        McpExtension(parts): McpExtension<Parts>,
-    ) -> String {
-        let principal = match principal_of(&parts) {
-            Ok(p) => p,
-            Err(e) => return error_json(&e),
-        };
-        let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
-        match self
-            .vault
-            .put_with_meta(
-                &principal,
-                &namespace,
-                &p.key,
-                &p.value,
-                p.no_mirror,
-                p.meta,
-            )
-            .await
-        {
-            Ok(version) => {
-                json!({"ok": true, "namespace": namespace, "key": p.key, "no_mirror": p.no_mirror, "version": version})
-                    .to_string()
-            }
-            Err(e) => error_json(&format!("{e:#}")),
-        }
-    }
-
-    #[tool(description = "Read a secret from the vault (your namespace or one granted to you).")]
-    async fn vault_get(
-        &self,
-        Parameters(p): Parameters<VaultGetParams>,
-        McpExtension(parts): McpExtension<Parts>,
-    ) -> String {
-        let principal = match principal_of(&parts) {
-            Ok(p) => p,
-            Err(e) => return error_json(&e),
-        };
-        let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
-        match self.vault.get_full(&principal, &namespace, &p.key).await {
-            Ok(Some(e)) => json!({
-                "namespace": namespace, "key": p.key, "value": e.value,
-                "version": e.version, "meta": e.meta, "fp": e.fp
-            })
-            .to_string(),
-            Ok(None) => error_json(&format!("no entry {namespace}/{}/{}", namespace, p.key)),
-            Err(e) => error_json(&format!("{e:#}")),
-        }
-    }
-
-    #[tool(
-        description = "List vault entries (key, no_mirror flag, updated stamp - never values) in a namespace you can access."
-    )]
-    async fn vault_list(
-        &self,
-        Parameters(p): Parameters<VaultListParams>,
-        McpExtension(parts): McpExtension<Parts>,
-    ) -> String {
-        let principal = match principal_of(&parts) {
-            Ok(p) => p,
-            Err(e) => return error_json(&e),
-        };
-        let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
-        let filter = EntryFilter {
-            namespaces: None,
-            tag: p.tag.clone().filter(|t| !t.is_empty()),
-            prefix: p.prefix.clone().filter(|t| !t.is_empty()),
-            include_retired: p.include_retired,
-        };
-        match self
-            .vault
-            .list_detailed(&principal, &namespace, &filter)
-            .await
-        {
-            Ok(entries) => json!({
-                "namespace": namespace,
-                "entries": entries.iter().map(|e| json!({
-                    "key": e.key, "no_mirror": e.no_mirror, "updated": e.updated,
-                    "updated_by": e.updated_by, "version": e.version, "meta": e.meta
-                })).collect::<Vec<_>>()
-            })
-            .to_string(),
-            Err(e) => error_json(&format!("{e:#}")),
-        }
-    }
-
-    #[tool(description = "Delete a vault entry.")]
-    async fn vault_delete(
-        &self,
-        Parameters(p): Parameters<VaultDeleteParams>,
-        McpExtension(parts): McpExtension<Parts>,
-    ) -> String {
-        let principal = match principal_of(&parts) {
-            Ok(p) => p,
-            Err(e) => return error_json(&e),
-        };
-        let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
-        match self.vault.delete(&principal, &namespace, &p.key).await {
-            Ok(deleted) => json!({"ok": true, "deleted": deleted}).to_string(),
-            Err(e) => error_json(&format!("{e:#}")),
-        }
-    }
-
-    #[tool(
-        description = "Versions of a vault entry, newest first (version, who/when, state current|previous|deleted, value fingerprint, meta - never values). The last 10 previous versions are kept."
-    )]
-    async fn vault_history(
-        &self,
-        Parameters(p): Parameters<VaultHistoryParams>,
-        McpExtension(parts): McpExtension<Parts>,
-    ) -> String {
-        let principal = match principal_of(&parts) {
-            Ok(p) => p,
-            Err(e) => return error_json(&e),
-        };
-        let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
-        match self.vault.history(&principal, &namespace, &p.key).await {
-            Ok(items) => json!({
-                "namespace": namespace, "key": p.key,
-                "versions": items.iter().map(|h| json!({
-                    "version": h.version, "saved": h.saved, "saved_by": h.saved_by,
-                    "state": h.state, "fp": h.fp, "meta": h.meta
-                })).collect::<Vec<_>>()
-            })
-            .to_string(),
-            Err(e) => error_json(&format!("{e:#}")),
-        }
-    }
-
-    #[tool(
-        description = "Make a previous version of a vault entry (or a deleted entry's last state) current again, as a NEW version. History is never rewritten."
-    )]
-    async fn vault_restore(
-        &self,
-        Parameters(p): Parameters<VaultRestoreParams>,
-        McpExtension(parts): McpExtension<Parts>,
-    ) -> String {
-        let principal = match principal_of(&parts) {
-            Ok(p) => p,
-            Err(e) => return error_json(&e),
-        };
-        let namespace = p.namespace.unwrap_or_else(|| principal.name.clone());
-        match self
-            .vault
-            .restore(&principal, &namespace, &p.key, p.version)
-            .await
-        {
-            Ok(version) => {
-                json!({"ok": true, "namespace": namespace, "key": p.key, "restored": p.version, "version": version}).to_string()
-            }
-            Err(e) => error_json(&format!("{e:#}")),
-        }
-    }
-
-    #[tool(
-        description = "Token rotation (admin only): stage re-wraps every namespace key a user holds for their NEW token, commit promotes the staged copies once users.json carries the new token, abort drops them. Never lock-out: the staged copy works as a read-only fallback in between."
-    )]
-    async fn vault_rewrap(
-        &self,
-        Parameters(p): Parameters<VaultRewrapParams>,
-        McpExtension(parts): McpExtension<Parts>,
-    ) -> String {
-        let principal = match principal_of(&parts) {
-            Ok(p) => p,
-            Err(e) => return error_json(&e),
-        };
-        if !principal.admin {
-            return error_json("requires admin");
-        }
-        let out = match p.action.as_str() {
-            "stage" => match p.new_token.as_deref() {
-                Some(t) => self
-                    .vault
-                    .rewrap_stage(&principal, &p.user, t)
-                    .await
-                    .map(|r| json!({"namespaces": r.namespaces, "failed": r.failed})),
-                None => return error_json("stage needs new_token"),
-            },
-            "commit" => self
-                .vault
-                .rewrap_commit(&principal, &p.user)
-                .await
-                .map(|r| json!({"namespaces": r.namespaces, "failed": r.failed})),
-            "abort" => self
-                .vault
-                .rewrap_abort(&principal, &p.user)
-                .await
-                .map(|n| json!({"dropped": n})),
-            other => return error_json(&format!("unknown action {other:?} (stage|commit|abort)")),
-        };
-        match out {
-            Ok(v) => v.to_string(),
-            Err(e) => error_json(&format!("{e:#}")),
-        }
-    }
-
-    #[tool(
-        description = "Grant a user access to a vault namespace (admin only; wraps the namespace data key for their token)."
-    )]
-    async fn vault_grant(
-        &self,
-        Parameters(p): Parameters<VaultGrantParams>,
-        McpExtension(parts): McpExtension<Parts>,
-    ) -> String {
-        let principal = match principal_of(&parts) {
-            Ok(p) => p,
-            Err(e) => return error_json(&e),
-        };
-        match self.vault.grant(&principal, &p.namespace, &p.user).await {
-            Ok(()) => json!({"ok": true, "namespace": p.namespace, "granted": p.user}).to_string(),
-            Err(e) => error_json(&format!("{e:#}")),
-        }
-    }
-
-    #[tool(description = "Revoke a user's access to a vault namespace (admin or namespace owner).")]
-    async fn vault_revoke(
-        &self,
-        Parameters(p): Parameters<VaultRevokeParams>,
-        McpExtension(parts): McpExtension<Parts>,
-    ) -> String {
-        let principal = match principal_of(&parts) {
-            Ok(p) => p,
-            Err(e) => return error_json(&e),
-        };
-        match self.vault.revoke(&principal, &p.namespace, &p.user).await {
-            Ok(existed) => json!({"ok": true, "revoked": existed}).to_string(),
-            Err(e) => error_json(&format!("{e:#}")),
-        }
-    }
-
-    // --- mirrors (admin-triggered on-demand runs; the interval tasks run them too) ---
-
-    #[tool(
-        description = "Run the Vaultwarden mirror now (admin only; one way vault -> Vaultwarden org). dry_run=true only reads and reports. Entries with no_mirror are never mirrored; deleted entries go to the vault trash. One login per run - do not call frequently."
-    )]
-    async fn vault_mirror(
-        &self,
-        Parameters(p): Parameters<VaultMirrorParams>,
-        McpExtension(parts): McpExtension<Parts>,
-    ) -> String {
-        let principal = match principal_of(&parts) {
-            Ok(p) => p,
-            Err(e) => return error_json(&e),
-        };
-        if !principal.admin {
-            return error_json("mirror runs require admin");
-        }
-        let dry_run = p.dry_run.unwrap_or(self.cfg.mirror_dry_run);
-        match self.mirror.run(dry_run).await {
-            Ok(summary) => {
-                serde_json::to_string_pretty(&summary).unwrap_or_else(|_| error_json("serialize"))
-            }
-            Err(e) => error_json(&format!("{e:#}")),
-        }
-    }
+    // --- kb git mirror (admin-triggered on-demand runs; the interval task runs it too) ---
 
     #[tool(
         description = "Run the kb git mirror now (admin only; Gitea -> external remote, push --mirror). dry_run=true pushes with --dry-run. The remote must be a dedicated mirror repo."
@@ -1113,16 +741,6 @@ impl RustyMind {
             "kb_update" => run!(kb_update),
             "kb_archive" => run!(kb_archive),
             "kb_scan" => run!(kb_scan),
-            "vault_put" => run!(vault_put),
-            "vault_get" => run!(vault_get),
-            "vault_list" => run!(vault_list),
-            "vault_delete" => run!(vault_delete),
-            "vault_history" => run!(vault_history),
-            "vault_restore" => run!(vault_restore),
-            "vault_grant" => run!(vault_grant),
-            "vault_revoke" => run!(vault_revoke),
-            "vault_rewrap" => run!(vault_rewrap),
-            "vault_mirror" => run!(vault_mirror),
             "kb_mirror" => run!(kb_mirror),
             "rules_get" => run!(rules_get),
             "host_note_get" => run!(host_note_get),
@@ -1156,7 +774,7 @@ impl RustyMind {
 #[tool_handler(
     router = self.router,
     name = "rustymind",
-    instructions = "rustyMind: a knowledge base (semantic search, exact grep, an audited write point) and an encrypted, versioned secret vault, split into modules (kb-read, kb-write, vault, mirror, admin); you see only the tools your user and this endpoint may use. Every call is scoped to the authenticated user: read tools enforce the read scope, write tools require write scope, vault tools enforce namespace access. Archived/superseded pages are excluded by default; pass include_archived=true only when history is wanted. Vault values are stored encrypted and never logged."
+    instructions = "rustyMind: a knowledge base (semantic search, exact grep, an audited write point), with optional kb git mirror and admin modules; you see only the tools your user and this endpoint may use. Every call is scoped to the authenticated user: read tools enforce the read scope and write tools require write scope. Archived/superseded pages are excluded by default; pass include_archived=true only when history is wanted."
 )]
 impl ServerHandler for RustyMind {
     async fn list_tools(

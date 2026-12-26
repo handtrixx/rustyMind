@@ -31,17 +31,9 @@ use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// REST tools a cookie session may only call shortly after it authenticated: they reveal
-/// secret values, change who may read them, or mint access. Token clients are not affected.
+/// REST tools a cookie session may only call shortly after it authenticated: they change
+/// access or mint access. Token clients are not affected.
 pub const STEPUP_TOOLS: &[&str] = &[
-    "vault_get",
-    "vault_put",
-    "vault_delete",
-    "vault_restore",
-    "vault_grant",
-    "vault_revoke",
-    "vault_rewrap",
-    "vault_mirror",
     "kb_mirror",
     "admin_user_set",
     "admin_user_rotate",
@@ -207,9 +199,6 @@ impl Session {
 
 /// Does a cookie-authenticated request to this REST path need a recent authentication?
 pub fn needs_stepup(path: &str) -> bool {
-    if path.starts_with("/v1/vault/") {
-        return true;
-    }
     path.strip_prefix("/v1/tools/")
         .is_some_and(|t| STEPUP_TOOLS.contains(&t))
 }
@@ -795,11 +784,10 @@ mod tests {
 
     #[test]
     fn risky_paths_need_a_recent_login_and_every_listed_tool_exists() {
-        assert!(needs_stepup("/v1/tools/vault_get"));
         assert!(needs_stepup("/v1/tools/admin_user_rotate"));
-        assert!(needs_stepup("/v1/vault/entries"));
         assert!(!needs_stepup("/v1/tools/semantic_search"));
-        assert!(!needs_stepup("/v1/tools/vault_list"));
+        assert!(!needs_stepup("/v1/tools/vault_get"));
+        assert!(!needs_stepup("/v1/vault/entries"));
         assert!(!needs_stepup("/v1/me"));
         for t in STEPUP_TOOLS {
             assert!(crate::modules::module_of(t).is_some(), "{t} is not a tool");
@@ -808,7 +796,7 @@ mod tests {
 
     #[test]
     fn return_paths_stay_on_this_site() {
-        assert_eq!(safe_return_path("/ui/#vault"), "/ui/#vault");
+        assert_eq!(safe_return_path("/ui/#settings"), "/ui/#settings");
         for bad in [
             "//evil.example.com",
             "https://evil.example.com/",

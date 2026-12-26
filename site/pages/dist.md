@@ -42,7 +42,7 @@ bundles in the user's registry entry; an empty or missing list means every confi
 rmctl users set host-a --modules dist --bundles skills,rules
 ```
 
-A host that only keeps skills in step needs nothing else: no knowledge-base scope, no vault.
+A host that only keeps skills in step needs nothing else: no knowledge-base scope or admin access.
 
 ## Sync a bundle
 
@@ -112,5 +112,5 @@ raw bytes so that a client can verify it before it writes.
 - **Binaries and large files.** Compiled programs, archives, disk images and media belong to tools
   built for them (a release registry, a file-sync client, backups). `dist` has no cache of its own and
   reads the whole repository archive for each bundle, which suits configuration, not artifacts.
-- **Secrets.** Do not commit them into a bundle. Use the [vault](vault.html); a configuration template
-  can contain `{{vault:NS/KEY}}` placeholders that `rmvault render` fills on the host.
+- **Secrets.** Do not commit them into a bundle. Use your approved secret manager; configuration
+  templates should be filled by your deployment process, not by rustyMind.
