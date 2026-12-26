@@ -77,6 +77,10 @@ The registry is part of the backup because wrapped keys are useless without the 
 and for the same reason **the backup directory is as sensitive as the secrets**. Send it only
 to encrypted storage.
 
+For the in-memory KB backend, back up both `KB_MEMORY_PATH` and the `KB_ENCRYPTION_KEY` secret.
+The encrypted snapshot cannot be recovered without its key. Optional Markdown Git exports are
+plaintext and need their own access controls; they are not a substitute for the encrypted backup.
+
 ## Restore drill
 
 A backup you have not restored is a hope. The drill boots a throwaway instance from a

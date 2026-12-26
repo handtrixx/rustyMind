@@ -58,7 +58,7 @@ search without write.
 
 Writes go through one endpoint so that they can be checked and audited:
 
-- `kb_new`, `kb_update` and `kb_archive` write through the git host's contents API. The
+- In the default Git backend, `kb_new`, `kb_update` and `kb_archive` write through the git host's contents API. The
   page is rendered in a fixed shape, committed with a conventional message
   (`kb: add <id>`, `kb: update <id>`, `kb: archive <id>`), and attributed in the audit log. The git
   author is the shared writer account, so each commit also ends with a trailer
@@ -68,12 +68,27 @@ Writes go through one endpoint so that they can be checked and audited:
   on arbitrary text.
 - Nothing is ever deleted: archiving marks a page, it does not remove it.
 
-Writes are **off** unless `WRITE_GITEA_TOKEN` and `WRITE_REPOS` (or its single-repo alias
-`WRITE_REPO`) are both set. A user can write only to repositories that are both in the server's
-`WRITE_REPOS` and in their own `write_repos`. When a user can write to exactly one repository the
-write tools need no more; when several are possible the tools take `repo` (`rmctl new --repo R`),
-and without it the error lists the choices. Use a dedicated git identity with write access to
-those repositories only.
+In the Git backend, writes are **off** unless `WRITE_GITEA_TOKEN` and `WRITE_REPOS` (or its
+single-repo alias `WRITE_REPO`) are both set. A user can write only to repositories that are both
+in the server's `WRITE_REPOS` and in their own `write_repos`. When a user can write to exactly one
+repository the write tools need no more; when several are possible the tools take `repo`
+(`rmctl new --repo R`), and without it the error lists the choices. Use a dedicated git identity
+with write access to those repositories only.
+
+## Storage backends
+
+`KB_STORAGE_BACKEND=git` selects the existing Gitea adapter. `KB_STORAGE_BACKEND=memory` selects
+the in-memory KB store. In memory mode, `GIT_REPOS` supplies logical collection names rather than
+a required Gitea connection. `KB_MEMORY_PATH` names the encrypted snapshot and `KB_ENCRYPTION_KEY`
+supplies its secret through the compose environment. Every accepted write is persisted to the
+encrypted snapshot before success is returned; startup fails closed on a missing key, wrong key,
+or damaged snapshot. Back up both the snapshot and its key.
+
+The admin-only `kb_mirror` tool can optionally export the in-memory KB as plaintext Markdown into
+a dedicated Git worktree under `KB_MIRROR_DIR`. `KB_MIRROR_REMOTE` is optional for a local export
+and can be set to push the worktree. These exports are formatted for Obsidian-compatible tools and
+are **not encrypted**; they are a separate export path, not a substitute for the encrypted snapshot
+or its backup.
 
 ## Staleness report
 

@@ -3,6 +3,15 @@
 All notable changes to rustyMind are listed here, newest first. Versions follow Cargo
 (`0.x`: the interface may still change between minor versions).
 
+## Unreleased
+
+- New: an optional in-memory KB backend with immediate, atomic encrypted snapshot persistence. The
+  encryption key comes from the compose environment. Git remains the default compatibility backend;
+  memory mode uses logical collection names and does not require a Gitea connection. The admin-only
+  `kb_mirror` tool can optionally export plaintext, Obsidian-compatible Markdown to a dedicated Git
+  worktree, with an optional remote push. Encrypted snapshots and plaintext exports are separate
+  persistence paths and need separate backup and access controls.
+
 ## 0.13.0
 
 - Change: the host binding no longer gates access to host notes. Any token may read any host's note

@@ -393,7 +393,7 @@ impl RustyMind {
         }
         let fetched: Result<Arc<ConfigSnapshot>, String> = async {
             let raw = self
-                .git
+                .git_adapter
                 .tarball(&repo)
                 .await
                 .map_err(|e| format!("{repo}: {e:#}"))?

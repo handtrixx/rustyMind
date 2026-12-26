@@ -17,17 +17,20 @@ mod config;
 mod dist;
 mod embed;
 mod git;
+mod git_export;
 mod header;
 mod identity;
 mod indexer;
 mod kbmirror;
 mod mcp;
+mod memory_kb;
 mod mirror;
 mod modules;
 mod oidc;
 mod scan;
 mod search;
 mod settings;
+mod source;
 mod store;
 mod ui;
 mod vault;
@@ -1002,7 +1005,31 @@ async fn main() -> anyhow::Result<()> {
     let vault = Arc::new(Vault::open(&cfg.vault_db, registry.clone())?);
 
     let store = store::Store::connect(&cfg).await?;
-    let git = git::Git::new((*cfg).clone());
+    let git_writer = if cfg.write_gitea_token.is_some() {
+        Some(write::Writer::new((*cfg).clone(), Some(store.clone())))
+    } else {
+        None
+    };
+    let (git, kb_writer) = match cfg.kb_storage_backend {
+        config::KbStorageBackend::Git => {
+            let source = source::KbSource::Git(Box::new(git::Git::new((*cfg).clone())));
+            let writer = git_writer
+                .clone()
+                .map(|writer| memory_kb::KbWriter::Git(Box::new(writer)));
+            (source, writer)
+        }
+        config::KbStorageBackend::Memory => {
+            let memory = memory_kb::MemoryKb::from_env(
+                (*cfg).clone(),
+                cfg.kb_memory_path.clone(),
+                "KB_ENCRYPTION_KEY",
+            )
+            .await?;
+            let writer = Some(memory_kb::KbWriter::Memory(memory.clone()));
+            (source::KbSource::Memory(memory), writer)
+        }
+    };
+    let writer = git_writer;
     let embedder = embed::Embedder::new((*cfg).clone());
     let searcher = search::Searcher::new(store.clone(), embedder.clone(), (*cfg).clone());
     let indexer = Arc::new(indexer::Indexer::new(
@@ -1012,12 +1039,6 @@ async fn main() -> anyhow::Result<()> {
         (*cfg).clone(),
     ));
     tokio::spawn(indexer.clone().run());
-
-    let writer = if cfg.write_gitea_token.is_some() {
-        Some(write::Writer::new((*cfg).clone(), Some(store.clone())))
-    } else {
-        None
-    };
 
     // Optional mirrors (both off by default; configured through the environment).
     let mirror = Arc::new(VaultwardenMirror::new(
@@ -1094,9 +1115,11 @@ async fn main() -> anyhow::Result<()> {
     let server = mcp::RustyMind {
         store,
         git,
+        git_adapter: git::Git::new((*cfg).clone()),
         searcher,
         indexer,
         writer,
+        kb_writer,
         vault: vault.clone(),
         mirror: mirror.clone(),
         kbmirror: kbmirror.clone(),

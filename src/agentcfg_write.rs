@@ -240,7 +240,7 @@ impl RustyMind {
 
     /// After a write: the next read must see it.
     fn config_changed(&self, repo: &str) {
-        self.git.forget(repo);
+        self.git_adapter.forget(repo);
         self.agentcfg.invalidate();
     }
 

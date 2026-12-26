@@ -4,7 +4,8 @@
 use crate::chunker::chunk_document;
 use crate::config::Config;
 use crate::embed::Embedder;
-use crate::git::{Doc, Git};
+use crate::git::Doc;
+use crate::source::KbSource;
 use crate::store::Store;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -32,7 +33,7 @@ pub struct PageText {
 
 pub struct Indexer {
     store: Store,
-    git: Git,
+    git: KbSource,
     embedder: Embedder,
     cfg: Config,
     status: Mutex<IndexerStatus>,
@@ -40,7 +41,7 @@ pub struct Indexer {
 }
 
 impl Indexer {
-    pub fn new(store: Store, git: Git, embedder: Embedder, cfg: Config) -> Self {
+    pub fn new(store: Store, git: KbSource, embedder: Embedder, cfg: Config) -> Self {
         Indexer {
             store,
             git,

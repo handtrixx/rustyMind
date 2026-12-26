@@ -40,6 +40,7 @@ VAULT_HOSTS=vault.internal.example.com</code></pre>
 <pre class="lang-bash"><code>python3 tools/ops/vault-backup.py --db ./data/vault.sqlite3 --users ./users.json --dir ./backup --keep 14</code></pre>
 <p>Each run writes a snapshot of the database, a copy of the registry, and a manifest with their SHA-256 sums, checks the snapshot with <code>PRAGMA integrity_check</code>, prunes to the newest <code>--keep</code> sets and updates a <code>LAST-OK</code> timestamp you can monitor. Run it from your scheduler a few times a day, before your regular volume backup.</p>
 <p>The registry is part of the backup because wrapped keys are useless without the tokens in it, and for the same reason <strong>the backup directory is as sensitive as the secrets</strong>. Send it only to encrypted storage.</p>
+<p>For the in-memory KB backend, back up both <code>KB_MEMORY_PATH</code> and the <code>KB_ENCRYPTION_KEY</code> secret. The encrypted snapshot cannot be recovered without its key. Optional Markdown Git exports are plaintext and need their own access controls; they are not a substitute for the encrypted backup.</p>
 <h2 id="restore-drill"><a class="anchor" href="#restore-drill" aria-label="Link to this section">#</a>Restore drill</h2>
 <p>A backup you have not restored is a hope. The drill boots a throwaway instance from a snapshot and compares what it serves with the live vault, entry by entry, using fingerprints (values stay in memory):</p>
 <pre class="lang-bash"><code>python3 tools/ops/vault-restore-drill.py --backup-dir ./backup --live-url http://127.0.0.1:8000 \

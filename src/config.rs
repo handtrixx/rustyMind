@@ -237,6 +237,22 @@ impl std::fmt::Debug for Live {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KbStorageBackend {
+    #[default]
+    Git,
+    Memory,
+}
+
+impl KbStorageBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Git => "git",
+            Self::Memory => "memory",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     // --- Git source (Gitea) ---
@@ -245,6 +261,10 @@ pub struct Config {
     pub git_repos: Vec<String>,
     pub git_ref: String,
     pub git_prefix: String,
+    // --- KB storage backend (Git compatibility or in-memory encrypted store) ---
+    pub kb_storage_backend: KbStorageBackend,
+    pub kb_memory_path: String,
+    pub kb_encryption_key: Option<String>,
     // --- Write point (single writer for the kb; disabled when unset) ---
     /// Token for writes. Separate from the read token so the read path can stay
     /// read-only forever. Unset => all write tools refuse.
@@ -328,6 +348,23 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
+        let kb_storage_backend = match env_str("KB_STORAGE_BACKEND", "git")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "git" => KbStorageBackend::Git,
+            "memory" => KbStorageBackend::Memory,
+            other => anyhow::bail!("KB_STORAGE_BACKEND must be git or memory, got {other}"),
+        };
+        let kb_memory_path = env_str("KB_MEMORY_PATH", "/data/kb-memory.snapshot");
+        let kb_encryption_key = {
+            let value = env_str("KB_ENCRYPTION_KEY", "");
+            if value.is_empty() {
+                None
+            } else {
+                Some(value)
+            }
+        };
         let cfg = Config {
             gitea_url: env_str("GITEA_URL", "http://localhost:3000")
                 .trim_end_matches('/')
@@ -336,6 +373,9 @@ impl Config {
             git_repos: env_list("GIT_REPOS", ""),
             git_ref: env_str("GIT_REF", "main"),
             git_prefix: env_str("GIT_PREFIX", "kb"),
+            kb_storage_backend,
+            kb_memory_path,
+            kb_encryption_key,
             write_gitea_token: {
                 let v = env_str("WRITE_GITEA_TOKEN", "");
                 if v.is_empty() {
@@ -441,11 +481,14 @@ impl Config {
             prefix: "kb:",
             meta_prefix: "meta:",
         };
-        if cfg.gitea_token.is_empty() {
-            anyhow::bail!("GITEA_TOKEN is required (read-only token on the kb repos)");
+        if cfg.kb_storage_backend == KbStorageBackend::Git && cfg.gitea_token.is_empty() {
+            anyhow::bail!("GITEA_TOKEN is required for the Git storage backend");
+        }
+        if cfg.kb_storage_backend == KbStorageBackend::Memory && cfg.kb_encryption_key.is_none() {
+            anyhow::bail!("KB_ENCRYPTION_KEY is required for the memory storage backend");
         }
         if cfg.git_repos.is_empty() {
-            anyhow::bail!("GIT_REPOS is required (comma separated Gitea repos)");
+            anyhow::bail!("GIT_REPOS is required (comma separated logical KB collections)");
         }
         if cfg.mirror_enabled
             && (cfg.vaultwarden_account.is_empty() || cfg.vaultwarden_password.is_none())
@@ -454,8 +497,11 @@ impl Config {
                 "VAULTWARDEN_MIRROR_ENABLED=true requires VAULTWARDEN_ACCOUNT and VAULTWARDEN_PASSWORD"
             );
         }
-        if cfg.kb_mirror_enabled && cfg.kb_mirror_remote.is_none() {
-            anyhow::bail!("KB_MIRROR_ENABLED=true requires KB_MIRROR_REMOTE");
+        if cfg.kb_storage_backend == KbStorageBackend::Git
+            && cfg.kb_mirror_enabled
+            && cfg.kb_mirror_remote.is_none()
+        {
+            anyhow::bail!("KB_MIRROR_ENABLED=true requires KB_MIRROR_REMOTE for the Git backend");
         }
         Ok(cfg)
     }
@@ -500,7 +546,11 @@ impl Config {
     }
 
     pub fn writes_enabled(&self) -> bool {
-        self.write_gitea_token.is_some() && !self.live.get().write_repos.is_empty()
+        let backend_ready = match self.kb_storage_backend {
+            KbStorageBackend::Git => self.write_gitea_token.is_some(),
+            KbStorageBackend::Memory => self.kb_encryption_key.is_some(),
+        };
+        backend_ready && !self.live.get().write_repos.is_empty()
     }
 
     pub fn module_enabled(&self, m: crate::modules::Module) -> bool {
@@ -559,6 +609,12 @@ impl Config {
             plain("GIT_REPOS", list(&self.git_repos)),
             plain("GIT_REF", self.git_ref.clone()),
             plain("GIT_PREFIX", self.git_prefix.clone()),
+            plain(
+                "KB_STORAGE_BACKEND",
+                self.kb_storage_backend.as_str().to_string(),
+            ),
+            plain("KB_MEMORY_PATH", self.kb_memory_path.clone()),
+            secret("KB_ENCRYPTION_KEY", self.kb_encryption_key.is_some()),
             secret("WRITE_GITEA_TOKEN", self.write_gitea_token.is_some()),
             plain("WRITE_REPOS", list(&live.write_repos)),
             plain("WRITE_REPO", "(alias of WRITE_REPOS)".to_string()),
@@ -792,6 +848,7 @@ mod tests {
             embed_api_key: Some("embed-secret-value".into()),
             vaultwarden_password: Some("vw-secret-value".into()),
             kb_mirror_token: Some("mirror-secret-value".into()),
+            kb_encryption_key: Some("secret-value".into()),
             ..Default::default()
         };
         let described = cfg.describe();

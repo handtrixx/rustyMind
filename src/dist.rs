@@ -262,7 +262,7 @@ impl RustyMind {
 
     async fn snapshot_of(&self, b: &Bundle) -> Result<Snapshot, String> {
         let raw = self
-            .git
+            .git_adapter
             .tarball(&b.repo)
             .await
             .map_err(|e| format!("{}: {e:#}", b.repo))?

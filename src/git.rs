@@ -226,43 +226,47 @@ impl Git {
     /// level. A wrong name answers with the page's headings (JSON) so the caller can
     /// pick one - same contract as the sidecar.
     pub fn section_text(&self, text: &str, wanted: &str) -> String {
-        let wanted_lower = wanted.to_lowercase();
-        let lines: Vec<&str> = text.lines().collect();
-        for (index, line) in lines.iter().enumerate() {
-            let trimmed = line.trim_start_matches('#');
-            if !line.starts_with('#') || !trimmed.trim().to_lowercase().contains(&wanted_lower) {
-                continue;
-            }
-            let level = line.len() - line.trim_start_matches('#').len();
-            let mut out = vec![*line];
-            for following in &lines[index + 1..] {
-                if following.starts_with('#') {
-                    let flevel = following.len() - following.trim_start_matches('#').len();
-                    if flevel <= level {
-                        break;
-                    }
-                }
-                out.push(following);
-            }
-            return out.join("\n").trim().to_string();
-        }
-        serde_json::json!({
-            "error": format!("no section {wanted:?}"),
-            "headings": Self::headings(text).into_iter().take(40).collect::<Vec<_>>(),
-        })
-        .to_string()
-    }
-
-    pub fn headings(text: &str) -> Vec<String> {
-        text.lines()
-            .filter(|l| l.starts_with('#'))
-            .map(|l| l.trim_start_matches('#').trim().to_string())
-            .collect()
+        section_text(text, wanted)
     }
 }
 
+pub(crate) fn section_text(text: &str, wanted: &str) -> String {
+    let wanted_lower = wanted.to_lowercase();
+    let lines: Vec<&str> = text.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start_matches('#');
+        if !line.starts_with('#') || !trimmed.trim().to_lowercase().contains(&wanted_lower) {
+            continue;
+        }
+        let level = line.len() - line.trim_start_matches('#').len();
+        let mut out = vec![*line];
+        for following in &lines[index + 1..] {
+            if following.starts_with('#') {
+                let flevel = following.len() - following.trim_start_matches('#').len();
+                if flevel <= level {
+                    break;
+                }
+            }
+            out.push(following);
+        }
+        return out.join("\n").trim().to_string();
+    }
+    serde_json::json!({
+        "error": format!("no section {wanted:?}"),
+        "headings": headings(text).into_iter().take(40).collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+pub(crate) fn headings(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|l| l.starts_with('#'))
+        .map(|l| l.trim_start_matches('#').trim().to_string())
+        .collect()
+}
+
 /// Body without the leading `--- ... ---` block (front matter is metadata).
-fn strip_leading_front_matter(text: &str) -> String {
+pub(crate) fn strip_leading_front_matter(text: &str) -> String {
     use regex::Regex;
     use std::sync::OnceLock;
     static RE: OnceLock<Regex> = OnceLock::new();

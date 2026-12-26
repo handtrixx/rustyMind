@@ -7,18 +7,18 @@
 //! are configuration.
 
 use crate::config::Config;
-use crate::git::Git;
 use crate::header::header_fields;
+use crate::source::KbSource;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 pub struct Cleanup {
-    git: Git,
+    git: KbSource,
     cfg: Config,
 }
 
 impl Cleanup {
-    pub fn new(git: Git, cfg: Config) -> Self {
+    pub fn new(git: KbSource, cfg: Config) -> Self {
         Cleanup { git, cfg }
     }
 

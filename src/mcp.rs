@@ -7,15 +7,17 @@
 
 use crate::cleanup::Cleanup;
 use crate::config::Config;
-use crate::git::Git;
+use crate::git_export::GitExport;
 use crate::identity::Registry;
 use crate::identity::{doc_repo, scoped_collection, scoped_repos, Principal};
 use crate::indexer::Indexer;
-use crate::kbmirror::KbMirror;
+use crate::kbmirror::{KbMirror, KbMirrorConfig};
+use crate::memory_kb::KbWriter;
 use crate::mirror::VaultwardenMirror;
 use crate::modules::{self, Module};
 use crate::scan::scan_text;
 use crate::search::Searcher;
+use crate::source::KbSource;
 use crate::store::Store;
 use crate::vault::{EntryFilter, EntryMeta, Vault};
 use crate::write::Writer;
@@ -33,10 +35,12 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct RustyMind {
     pub store: Store,
-    pub git: Git,
+    pub git: KbSource,
+    pub git_adapter: crate::git::Git,
     pub searcher: Searcher,
     pub indexer: Arc<Indexer>,
     pub writer: Option<Writer>,
+    pub kb_writer: Option<KbWriter>,
     pub vault: Arc<Vault>,
     pub mirror: Arc<VaultwardenMirror>,
     pub kbmirror: Arc<KbMirror>,
@@ -575,7 +579,7 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        let Some(writer) = &self.writer else {
+        let Some(writer) = &self.kb_writer else {
             return error_json("writes are disabled on this instance");
         };
         let repo = match resolve_write_repo(&self.cfg.write_repos(), &principal, p.repo.as_deref())
@@ -618,7 +622,7 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        let Some(writer) = &self.writer else {
+        let Some(writer) = &self.kb_writer else {
             return error_json("writes are disabled on this instance");
         };
         let repo = match resolve_write_repo(&self.cfg.write_repos(), &principal, p.repo.as_deref())
@@ -663,7 +667,7 @@ impl RustyMind {
             Ok(p) => p,
             Err(e) => return error_json(&e),
         };
-        let Some(writer) = &self.writer else {
+        let Some(writer) = &self.kb_writer else {
             return error_json("writes are disabled on this instance");
         };
         let repo = match resolve_write_repo(&self.cfg.write_repos(), &principal, p.repo.as_deref())
@@ -710,7 +714,7 @@ impl RustyMind {
         if principal_of(&parts).is_err() {
             return error_json("unauthenticated: no principal for this request");
         }
-        let cleanup = Cleanup::new(Git::new(self.cfg.clone()), self.cfg.clone());
+        let cleanup = Cleanup::new(self.git.clone(), self.cfg.clone());
         match cleanup.report().await {
             Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| error_json("serialize")),
             Err(e) => error_json(&format!("{e:#}")),
@@ -996,6 +1000,20 @@ impl RustyMind {
             return error_json("mirror runs require admin");
         }
         let dry_run = p.dry_run.unwrap_or(self.cfg.kb_mirror_dry_run);
+        if let KbSource::Memory(memory) = &self.git {
+            let export = GitExport::new(KbMirrorConfig {
+                enabled: self.cfg.kb_mirror_enabled,
+                remote: self.cfg.kb_mirror_remote.clone(),
+                token: self.cfg.kb_mirror_token.clone(),
+                dir: self.cfg.kb_mirror_dir.clone(),
+                dry_run: self.cfg.kb_mirror_dry_run,
+            });
+            return match export.run(memory, p.repo.as_deref(), dry_run).await {
+                Ok(results) => serde_json::to_string_pretty(&results)
+                    .unwrap_or_else(|_| error_json("serialize")),
+                Err(e) => error_json(&format!("{e:#}")),
+            };
+        }
         match self.kbmirror.run(dry_run, p.repo.as_deref()).await {
             Ok(results) => {
                 serde_json::to_string_pretty(&results).unwrap_or_else(|_| error_json("serialize"))

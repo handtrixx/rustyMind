@@ -119,7 +119,12 @@ impl KbMirror {
 
     /// Run git with the askpass credential helper. `secret` None = no helper
     /// (anonymous remote). Output is scrubbed of the secret.
-    fn git(&self, args: &[&str], cwd: Option<&Path>, secret: Option<&str>) -> Result<String> {
+    pub(crate) fn git(
+        &self,
+        args: &[&str],
+        cwd: Option<&Path>,
+        secret: Option<&str>,
+    ) -> Result<String> {
         let askpass = self.askpass_path()?;
         let mut cmd = Command::new("git");
         cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
