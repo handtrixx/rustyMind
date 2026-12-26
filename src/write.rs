@@ -15,7 +15,9 @@ use anyhow::Context;
 use base64::Engine;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 const HEADER_KEYS: [&str; 7] = [
     "kb-id",
@@ -27,18 +29,51 @@ const HEADER_KEYS: [&str; 7] = [
     "superseded-by",
 ];
 
+#[derive(Default)]
+struct RepoLocks {
+    by_repo: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl RepoLocks {
+    fn get(&self, repo: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.by_repo.lock().unwrap_or_else(|p| p.into_inner());
+        locks
+            .entry(repo.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+}
+
 #[derive(Clone)]
 pub struct Writer {
     http: reqwest::Client,
     cfg: Config,
     /// The search index: resolves a kb-id to its file when the two differ.
     store: Option<Store>,
+    /// Shared by clones so every write path on this service uses the same repo locks.
+    locks: Arc<RepoLocks>,
 }
 
 /// The commit message with the requesting user as a trailer, e.g.
 /// `kb: update memory-system` + blank line + `Written-by: sandbox-agent`.
 fn commit_message(message: &str, by: &str) -> String {
     format!("{message}\n\nWritten-by: {by}")
+}
+
+fn is_ref_mismatch(status: reqwest::StatusCode, body: &str) -> bool {
+    if !matches!(
+        status,
+        reqwest::StatusCode::CONFLICT
+            | reqwest::StatusCode::FORBIDDEN
+            | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return false;
+    }
+    let body = body.to_ascii_lowercase();
+    body.contains("cannot lock ref")
+        || body.contains("ref-lock")
+        || body.contains("ref mismatch")
+        || (body.contains("expected") && body.contains("sha"))
 }
 
 fn id_re() -> &'static Regex {
@@ -52,7 +87,16 @@ impl Writer {
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .expect("reqwest client");
-        Writer { http, cfg, store }
+        Writer {
+            http,
+            cfg,
+            store,
+            locks: Arc::new(RepoLocks::default()),
+        }
+    }
+
+    pub(crate) async fn lock_repo(&self, repo: &str) -> OwnedMutexGuard<()> {
+        self.locks.get(repo).lock_owned().await
     }
 
     fn token(&self) -> anyhow::Result<&str> {
@@ -208,6 +252,9 @@ impl Writer {
 
     /// Commit one file. `by` is the rustyMind user who asked for it: the git author is the
     /// shared writer identity, so the user is recorded as a `Written-by` trailer.
+    /// A ref conflict is retried once only when the file still has the content this operation
+    /// read; a different concurrent edit is never overwritten.
+    #[allow(clippy::too_many_arguments)]
     async fn put_file(
         &self,
         by: &str,
@@ -216,34 +263,58 @@ impl Writer {
         content: &str,
         message: &str,
         sha: Option<&str>,
+        previous_content: Option<&str>,
     ) -> anyhow::Result<()> {
         let token = self.token()?;
         let url = format!(
             "{}/api/v1/repos/{}/contents/{}",
             self.cfg.gitea_url, repo, path
         );
-        let mut body = json!({
-            "content": base64::engine::general_purpose::STANDARD.encode(content),
-            "message": commit_message(message, by),
-            "branch": self.cfg.git_ref,
-        });
-        if let Some(sha) = sha {
-            body["sha"] = Value::String(sha.to_string());
-        }
-        let resp = self
-            .auth(self.http.put(&url), token)
-            .json(&body)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
+        let mut expected_sha = sha.map(str::to_string);
+        for attempt in 0..2 {
+            let mut body = json!({
+                "content": base64::engine::general_purpose::STANDARD.encode(content),
+                "message": commit_message(message, by),
+                "branch": self.cfg.git_ref,
+            });
+            if let Some(sha) = &expected_sha {
+                body["sha"] = Value::String(sha.clone());
+            }
+            let resp = self
+                .auth(self.http.put(&url), token)
+                .json(&body)
+                .send()
+                .await?;
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "Gitea contents PUT -> HTTP {status}: {}",
-                text.chars().take(200).collect::<String>()
-            );
+            if status.is_success() {
+                return Ok(());
+            }
+            let retry = attempt == 0
+                && sha.is_some()
+                && previous_content.is_some()
+                && is_ref_mismatch(status, &text);
+            if !retry {
+                anyhow::bail!(
+                    "Gitea contents PUT -> HTTP {status}: {}",
+                    text.chars().take(200).collect::<String>()
+                );
+            }
+            let Some((latest_content, latest_sha)) = self.get_file(repo, path).await? else {
+                anyhow::bail!(
+                    "Gitea contents PUT -> HTTP {status}: {}",
+                    text.chars().take(200).collect::<String>()
+                );
+            };
+            if latest_content != previous_content.unwrap() {
+                anyhow::bail!(
+                    "Gitea contents PUT -> HTTP {status}: {}",
+                    text.chars().take(200).collect::<String>()
+                );
+            }
+            expected_sha = Some(latest_sha);
         }
-        Ok(())
+        unreachable!("the retry loop returns or fails")
     }
 
     /// Scan the rendered page; refuse on findings (line numbers only, never content).
@@ -278,6 +349,19 @@ impl Writer {
         content: &str,
         message: &str,
     ) -> anyhow::Result<bool> {
+        let _guard = self.lock_repo(repo).await;
+        self.put_text_file_locked(by, repo, path, content, message)
+            .await
+    }
+
+    pub(crate) async fn put_text_file_locked(
+        &self,
+        by: &str,
+        repo: &str,
+        path: &str,
+        content: &str,
+        message: &str,
+    ) -> anyhow::Result<bool> {
         self.gate(content)?;
         let current = self.get_file(repo, path).await?;
         if current.as_ref().is_some_and(|(c, _)| c == content) {
@@ -290,6 +374,7 @@ impl Writer {
             content,
             message,
             current.as_ref().map(|(_, sha)| sha.as_str()),
+            current.as_ref().map(|(current, _)| current.as_str()),
         )
         .await?;
         Ok(current.is_none())
@@ -311,6 +396,7 @@ impl Writer {
         origin: &str,
     ) -> anyhow::Result<Value> {
         let repo = self.repo(repo)?.to_string();
+        let _guard = self.lock_repo(&repo).await;
         let path = self.path_for(id)?;
         if let Some((existing, _, _)) = self.resolve_page(&repo, id).await? {
             anyhow::bail!("page {id} already exists at {existing} - use kb_update");
@@ -343,6 +429,7 @@ impl Writer {
             &content,
             &format!("kb: add {id} ({title})"),
             None,
+            None,
         )
         .await?;
         Ok(json!({"ok": true, "repo": repo, "path": path, "id": id}))
@@ -365,6 +452,7 @@ impl Writer {
         append: bool,
     ) -> anyhow::Result<Value> {
         let repo = self.repo(repo)?.to_string();
+        let _guard = self.lock_repo(&repo).await;
         let (path, content, sha) = self
             .resolve_page(&repo, id)
             .await?
@@ -420,6 +508,7 @@ impl Writer {
             &rendered,
             &format!("kb: update {kbid}"),
             Some(&sha),
+            Some(&content),
         )
         .await?;
         Ok(json!({"ok": true, "repo": repo, "path": path, "id": kbid}))
@@ -435,6 +524,7 @@ impl Writer {
         superseded_by: Option<&str>,
     ) -> anyhow::Result<Value> {
         let repo = self.repo(repo)?.to_string();
+        let _guard = self.lock_repo(&repo).await;
         let (path, content, sha) = self
             .resolve_page(&repo, id)
             .await?
@@ -477,8 +567,16 @@ impl Writer {
         if let Some(by) = superseded_by.filter(|b| !b.is_empty()) {
             message.push_str(&format!(" (superseded by {by})"));
         }
-        self.put_file(by, &repo, &path, &rendered, &message, Some(&sha))
-            .await?;
+        self.put_file(
+            by,
+            &repo,
+            &path,
+            &rendered,
+            &message,
+            Some(&sha),
+            Some(&content),
+        )
+        .await?;
         Ok(json!({"ok": true, "repo": repo, "path": path, "id": id, "archived": true}))
     }
 }
@@ -579,6 +677,7 @@ mod tests {
             http: reqwest::Client::new(),
             cfg,
             store: None,
+            locks: Arc::new(RepoLocks::default()),
         };
         assert!(w.path_for("good-slug-1").is_ok());
         assert!(w.path_for("Bad_Slug").is_err());
@@ -603,5 +702,40 @@ mod tests {
             Writer::normalize_id("git:bare"),
             (None, "git:bare".to_string())
         );
+    }
+
+    #[test]
+    fn ref_conflicts_are_classified_narrowly() {
+        assert!(is_ref_mismatch(
+            reqwest::StatusCode::FORBIDDEN,
+            "cannot lock ref refs/heads/main: is at abc but expected def"
+        ));
+        assert!(is_ref_mismatch(
+            reqwest::StatusCode::CONFLICT,
+            "ref mismatch: expected sha"
+        ));
+        assert!(!is_ref_mismatch(
+            reqwest::StatusCode::FORBIDDEN,
+            "permission denied"
+        ));
+        assert!(!is_ref_mismatch(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            "cannot lock ref"
+        ));
+    }
+
+    #[tokio::test]
+    async fn cloned_writers_share_locks_but_not_across_repositories() {
+        let cfg = Config {
+            write_gitea_token: Some("t".into()),
+            ..Config::with_live(|l| l.write_repos = vec!["acme/a".into(), "acme/b".into()])
+        };
+        let writer = Writer::new(cfg, None);
+        let clone = writer.clone();
+        let guard = writer.lock_repo("acme/a").await;
+        assert!(clone.locks.get("acme/a").try_lock().is_err());
+        let independent = clone.locks.get("acme/b");
+        let _independent = independent.try_lock().unwrap();
+        drop(guard);
     }
 }

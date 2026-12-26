@@ -10,6 +10,7 @@ Exit code 0 = all checks passed.
 """
 import argparse
 import base64
+import concurrent.futures
 import hashlib
 import io
 import json
@@ -110,6 +111,7 @@ def main():
     puts = []  # every PUT the write point made: (path, body, Authorization header)
     contents2, puts2 = {}, []  # the same for a second write repository, acme/kbw2
     repo_stores = {"acme/kbw": (contents, puts), "acme/kbw2": (contents2, puts2), "acme/agentcfg": (cfg_contents, cfg_puts)}
+    ref_lock_once = {}  # (repo, path) -> inject one ref conflict without changing file content
 
     def split_contents(raw_path):
         for repo in repo_stores:
@@ -134,8 +136,12 @@ def main():
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             log.append((path, body, self.headers.get("Authorization", "")))
             old = store.get(path)
+            if ref_lock_once.pop((repo, path), False) and old is not None:
+                data, _ = old
+                store[path] = (data, "external-" + hashlib.sha1(data).hexdigest())
+                return self._json(403, {"message": "cannot lock ref refs/heads/main: expected an older sha"})
             if (old is None) != (body.get("sha") is None) or (old and old[1] != body.get("sha")):
-                return self._json(422, {"message": "sha does not match"})
+                return self._json(403, {"message": "cannot lock ref refs/heads/main: expected an older sha"})
             data = base64.b64decode(body["content"])
             store[path] = (data, hashlib.sha1(data).hexdigest())
             self._json(201 if old is None else 200, {"content": {"path": path}})
@@ -614,6 +620,29 @@ def main():
         st, r = http("POST", "/v1/tools/kb_update", token=scribe, body={"id": "smoke-page", "body": "second line\n", "append": True})
         ok(st == 200 and puts[-1][1].get("sha") and puts[-1][1]["message"] == "kb: update smoke-page\n\nWritten-by: scribe", "kb_update commits against the current blob sha", (st, r))
         ok(b"first line" in contents["kb/smoke-page.md"][0] and b"second line" in contents["kb/smoke-page.md"][0], "append keeps the earlier text")
+
+        print("-- kb write point: per-repository serialization and conflict retry")
+        st, r = http("POST", "/v1/tools/kb_new", token=scribe, body={"id": "parallel-page", "title": "Parallel", "body": "start\n"})
+        ok(st == 200, "parallel test page is created", (st, r))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(http, "POST", "/v1/tools/kb_update", token=scribe,
+                            body={"id": "parallel-page", "body": "parallel-a\n", "append": True}),
+                pool.submit(http, "POST", "/v1/tools/kb_update", token=scribe,
+                            body={"id": "parallel-page", "body": "parallel-b\n", "append": True}),
+            ]
+            results = [future.result() for future in futures]
+        ok(all(st == 200 for st, _ in results), "simultaneous updates to one repo are serialized", results)
+        parallel_text = contents.get("kb/parallel-page.md", (b"", ""))[0].decode()
+        ok("parallel-a" in parallel_text and "parallel-b" in parallel_text, "both serialized updates are retained")
+
+        st, r = http("POST", "/v1/tools/kb_new", token=scribe, body={"id": "retry-page", "title": "Retry", "body": "before\n"})
+        ok(st == 200, "retry test page is created", (st, r))
+        ref_lock_once[("acme/kbw", "kb/retry-page.md")] = True
+        st, r = http("POST", "/v1/tools/kb_update", token=scribe, body={"id": "retry-page", "body": "after retry\n", "append": True})
+        retry_text = contents.get("kb/retry-page.md", (b"", ""))[0].decode()
+        ok(st == 200 and "after retry" in retry_text, "a ref conflict retries once with a fresh sha", (st, r))
+
         before = len(puts)
         leak = "pass" + "word = " + "Zq8vN2kLx9Wm4TrPd7YbCc3Hs"
         st, r = http("POST", "/v1/tools/kb_new", token=scribe, body={"id": "leaky", "title": "Leaky", "body": leak + "\n"})
